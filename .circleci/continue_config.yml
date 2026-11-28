@@ -4,6 +4,29 @@
 # See docs/image-contract-tests.md.
 version: 2.1
 
+# Set by the setup (.circleci/config.yml, scripts/image_checks/pipeline_setup.py).
+parameters:
+  layer3_enabled:
+    description: Declared for the setup's parameter of the same name; the setup already removed the Layer 3 jobs when false
+    type: boolean
+    default: false
+  layer3_platforms:
+    description: Layer 3 platforms selected for this build, csv (empty = no Layer 3 jobs)
+    type: string
+    default: ""
+  layer3_connection_types:
+    description: Connection types to validate on the Layer 3 test agents, csv; "all" = every type with a test connection
+    type: string
+    default: ""
+  layer3_terraform_version:
+    description: Terraform CLI of the Layer 3 run job (the stacks need >= 1.11)
+    type: string
+    default: "1.12.2"
+  layer3_terraform_sha256:
+    description: sha256 of terraform_<version>_linux_amd64.zip from releases.hashicorp.com
+    type: string
+    default: "1eaed12ca41fcfe094da3d76a7e9aa0639ad3409c43be0103ee9f5a1ff4b7437"
+
 orbs:
   aws-cli: circleci/aws-cli@4.1.3
   aws-ecr: circleci/aws-ecr@9.0.4
@@ -54,6 +77,23 @@ commands:
           echo "VERSION_TAG=${TAG#v}" >> $BASH_ENV
           source $BASH_ENV
         name: Generate prod version number
+  # Layer 3: the release the test agent is reset to before the branch upgrade (C-IMG):
+  # the highest v* tag reachable from origin/main, so an old branch base doesn't matter.
+  layer3-release-version:
+    steps:
+    - run:
+        name: Release version to reset to
+        command: |
+          git fetch --quiet --tags origin "+refs/heads/main:refs/remotes/origin/main"
+          TAG=$(git describe --tags --abbrev=0 --match 'v*' origin/main)
+          echo "export L3_RELEASE=${TAG#v}" >> "$BASH_ENV"
+  # Layer 3: stop as soon as the background holder reports the agent lease lost.
+  layer3-lease-check:
+    steps:
+    - run:
+        name: Check the lease is still held
+        command: |
+          "$L3_PY" scripts/layer3/agent_lease.py check --lease "$L3_DIR/lease.json"
   setup-buildx:
     parameters:
       set_default:
@@ -179,7 +219,7 @@ jobs:
             /tmp/bare-venv/bin/pip install --no-cache-dir --quiet "$(grep -E '^pytest==' requirements-dev.txt)" \
               "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
             tests=$(find tests -maxdepth 1 \( -name 'test_image_checks*.py' -o -name 'test_impact_map*.py' \
-              -o -name 'test_agent_lease.py' -o -name 'test_mc_check.py' \) | sort)
+              -o -name 'test_agent_lease.py' -o -name 'test_mc_check.py' -o -name 'test_layer3*.py' \) | sort)
             # With no paths pytest would run all of tests/, which needs the agent's deps.
             if [ -z "$tests" ]; then echo "no CI script tests found"; exit 1; fi
             /tmp/bare-venv/bin/python -m pytest -p no:cacheprovider --noconftest $tests
@@ -362,6 +402,272 @@ jobs:
           image: apollo-check:<< parameters.target >>
           target: << parameters.target >>
           version: 0.0.0-ci,<< pipeline.number >>
+
+  # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
+  # its connections through Monte Carlo. Only on org feature branches with a packaging change,
+  # and only while the setup's layer3_enabled parameter is true; not part of build-ok.
+  # The logs and artifacts of this repo are public: account ids, ARNs, agent and connection
+  # ids must never reach them. So: no `set -x`, no `terraform plan`, terraform and docker
+  # output only in files under .l3/ (never stored as artifacts or workspace), printed as
+  # summary lines or redacted `Error:` blocks by scripts/layer3/ci_steps.py.
+  layer3-build-push:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      platform:
+        description: Cloud of the test agent; add gcp/azure here and below when they are wired
+        type: enum
+        enum: ["aws"]
+      target:
+        description: Dockerfile stage the platform's agent runs
+        type: enum
+        enum: ["lambda"]
+      build_role_env:
+        description: Context variable with the build role ARN (ECR push into the Layer 3 repository)
+        type: string
+      image_repository_env:
+        description: Context variable with the Layer 3 image repository, without a tag
+        type: string
+    environment:
+      L3_DIR: .l3
+    steps:
+      - checkout
+      - generate-version-number-dev
+      - layer3-release-version
+      - run:
+          name: Prepare
+          command: |
+            mkdir -p "$L3_DIR"
+            repo=$(printenv "<< parameters.image_repository_env >>" || true)
+            if [ -z "$repo" ]; then echo "<< parameters.image_repository_env >> is not set (context apollo-agent-layer3)"; exit 1; fi
+            echo "export L3_IMAGE_REPOSITORY='$repo'" >> "$BASH_ENV"
+            echo "branch image tag $NEXT_VERSION, release image tag $L3_RELEASE"
+      - when:
+          condition:
+            equal: [aws, << parameters.platform >>]
+          steps:
+            - run:
+                name: Assume the build role (CircleCI OIDC)
+                command: |
+                  python3 scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.build_role_env >>" \
+                    --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 3600 --env-file "$BASH_ENV"
+            - run:
+                name: Log in to the Layer 3 registry
+                command: |
+                  if ! { aws ecr get-login-password --region "$AWS_REGION" \
+                      | docker login --username AWS --password-stdin "${L3_IMAGE_REPOSITORY%%/*}"; } > "$L3_DIR/login.log" 2>&1; then
+                    echo "registry login failed:"; python3 scripts/layer3/ci_steps.py redact < "$L3_DIR/login.log" | tail -5; exit 1
+                  fi
+                  echo "logged in"
+      - run:
+          name: Build << parameters.target >> image
+          command: |
+            # A local tag: the registry name never shows in the build log.
+            docker build --target << parameters.target >> --provenance=false \
+              --build-arg code_version="$NEXT_VERSION" --build-arg build_number=<< pipeline.number >> \
+              --tag apollo-l3:branch .
+      - image-contract-checks:
+          image: apollo-l3:branch
+          target: << parameters.target >>
+          version: ${NEXT_VERSION},<< pipeline.number >>
+      - run:
+          name: Push the branch image
+          command: |
+            docker tag apollo-l3:branch "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
+            python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/push-branch.log" --summary 'digest: sha256:' \
+              -- docker push "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
+      # C-IMG release mirror: the run job resets the agent to the latest release first, from the
+      # same repository. Only this job's role can push, so the mirror is here. Idempotent.
+      - when:
+          condition:
+            equal: [aws, << parameters.platform >>]
+          steps:
+            - run:
+                name: Mirror the release image (if missing)
+                command: |
+                  if aws ecr describe-images --repository-name "${L3_IMAGE_REPOSITORY#*/}" \
+                      --image-ids "imageTag=$L3_RELEASE" > "$L3_DIR/describe.log" 2>&1; then
+                    echo "release $L3_RELEASE is already in the repository"; exit 0
+                  fi
+                  if ! grep -q ImageNotFoundException "$L3_DIR/describe.log"; then
+                    echo "could not look up the release tag:"; python3 scripts/layer3/ci_steps.py redact < "$L3_DIR/describe.log" | tail -3; exit 1
+                  fi
+                  # A FROM-only build is a copy of the published amd64 image (same layers and
+                  # config), written as the single-platform manifest Lambda requires.
+                  printf 'FROM docker.io/montecarlodata/agent:%s-<< parameters.target >>\n' "$L3_RELEASE" > "$L3_DIR/Dockerfile.release"
+                  python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/build-release.log" --summary '^$' \
+                    -- docker build --platform linux/amd64 --provenance=false --tag apollo-l3:release \
+                    --file "$L3_DIR/Dockerfile.release" "$L3_DIR"
+                  docker tag apollo-l3:release "$L3_IMAGE_REPOSITORY:$L3_RELEASE"
+                  python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/push-release.log" --summary 'digest: sha256:' \
+                    -- docker push "$L3_IMAGE_REPOSITORY:$L3_RELEASE"
+
+  layer3-run:
+    docker:
+      - image: cimg/python:3.13
+    resource_class: small
+    parameters:
+      platform:
+        description: Cloud of the test agent; add gcp/azure here and above when they are wired
+        type: enum
+        enum: ["aws"]
+      run_role_env:
+        description: Context variable with the run role ARN (lease items, image-only apply)
+        type: string
+      image_repository_env:
+        description: Context variable with the Layer 3 image repository, without a tag
+        type: string
+      agent_id_env:
+        description: Context variable with the test agent's Monte Carlo id (the lease key)
+        type: string
+      stack_dir_env:
+        description: Context variable with the test agent stack's folder in the stack repository
+        type: string
+      stack_ref:
+        description: Branch of the stack repository to apply
+        type: string
+        default: main
+      fail_on_warn:
+        description: "Fail the gate when a connection ends WARN (default: only FAIL fails)"
+        type: boolean
+        default: false
+      validate_attempts:
+        description: Validation runs before a FAIL fails the job (IAM changes take minutes to apply)
+        type: integer
+        default: 3
+      validate_retry_wait:
+        description: Seconds between validation runs
+        type: integer
+        default: 90
+    environment:
+      L3_DIR: .l3
+      L3_PY: /tmp/l3-venv/bin/python
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+    steps:
+      - checkout
+      - generate-version-number-dev
+      - layer3-release-version
+      - run:
+          name: Install Python deps and Terraform << pipeline.parameters.layer3_terraform_version >>
+          command: |
+            mkdir -p "$L3_DIR" /tmp/l3-bin
+            for name in L3_LEASE_TABLE TF_TOKEN_app_terraform_io MCD_DEFAULT_API_ID MCD_DEFAULT_API_TOKEN \
+                L3_STACK_REPO L3_STACK_DEPLOY_KEY << parameters.run_role_env >> << parameters.image_repository_env >> \
+                << parameters.agent_id_env >> << parameters.stack_dir_env >>; do
+              if [ -z "$(printenv "$name" || true)" ]; then echo "$name is not set (context apollo-agent-layer3)"; exit 1; fi
+            done
+            {
+              echo "export L3_IMAGE_REPOSITORY='$(printenv << parameters.image_repository_env >>)'"
+              echo "export L3_AGENT_ID='$(printenv << parameters.agent_id_env >>)'"
+              echo "export L3_STACK=\"\$L3_DIR/stack/$(printenv << parameters.stack_dir_env >>)\""
+              echo 'export PATH="/tmp/l3-bin:$PATH"'
+            } >> "$BASH_ENV"
+            python3 -m venv /tmp/l3-venv
+            "$L3_PY" -m pip install --no-cache-dir --quiet "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
+            version=<< pipeline.parameters.layer3_terraform_version >>
+            curl -fsSL -o /tmp/terraform.zip "https://releases.hashicorp.com/terraform/${version}/terraform_${version}_linux_amd64.zip"
+            echo "<< pipeline.parameters.layer3_terraform_sha256 >>  /tmp/terraform.zip" | sha256sum -c -
+            python3 -m zipfile -e /tmp/terraform.zip /tmp/terraform-unzip
+            install -m 0755 /tmp/terraform-unzip/terraform /tmp/l3-bin/terraform
+            /tmp/l3-bin/terraform version | head -1
+      - when:
+          condition:
+            equal: [aws, << parameters.platform >>]
+          steps:
+            - run:
+                name: Assume the run role (CircleCI OIDC)
+                # Long enough for the lease wait (45m), two applies, health and validation.
+                command: |
+                  "$L3_PY" scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.run_role_env >>" \
+                    --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
+      - run:
+          name: Acquire the test agent lease
+          no_output_timeout: 50m
+          command: |
+            "$L3_PY" scripts/layer3/agent_lease.py acquire --table "$L3_LEASE_TABLE" --agent-id "$L3_AGENT_ID" \
+              --holder "$CIRCLE_BUILD_URL" --branch "$CIRCLE_BRANCH" --wait 2700 --out "$L3_DIR/lease.json"
+      - run:
+          name: Hold the lease (background)
+          background: true
+          command: |
+            set +e
+            "$L3_PY" scripts/layer3/agent_lease.py hold --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json"
+            rc=$?
+            # Stopped by the release step: not a failure.
+            if [ -e "$L3_DIR/released" ]; then exit 0; fi
+            exit $rc
+      - run:
+          name: Fetch the test agent stack
+          command: |
+            key=$(mktemp)
+            printf '%s' "$L3_STACK_DEPLOY_KEY" | base64 -d > "$key"
+            export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+            git clone --quiet --depth 1 --filter=blob:none --sparse --branch "<< parameters.stack_ref >>" \
+              "$L3_STACK_REPO" "$L3_DIR/stack"
+            git -C "$L3_DIR/stack" sparse-checkout set "$(printenv << parameters.stack_dir_env >>)"
+            rm -f "$key"
+            echo "stack at commit $(git -C "$L3_DIR/stack" rev-parse --short HEAD)"
+            test -f "$L3_STACK/variables.tf"
+      - run:
+          name: Terraform init
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/init.log" \
+              -- terraform -chdir="$L3_STACK" init -input=false -no-color -lockfile=readonly
+      - layer3-lease-check
+      - run:
+          name: Reset the agent to the latest release image
+          no_output_timeout: 30m
+          command: |
+            echo "agent image tag -> $L3_RELEASE"
+            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/apply-reset.log" \
+              -- terraform -chdir="$L3_STACK" apply -auto-approve -input=false -no-color -lock-timeout=10m \
+              -var "agent_image=$L3_IMAGE_REPOSITORY:$L3_RELEASE"
+      - layer3-lease-check
+      - run:
+          name: Upgrade the agent to the branch image
+          no_output_timeout: 30m
+          command: |
+            echo "agent image tag -> $NEXT_VERSION"
+            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/apply-upgrade.log" \
+              -- terraform -chdir="$L3_STACK" apply -auto-approve -input=false -no-color -lock-timeout=10m \
+              -var "agent_image=$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
+      - run:
+          name: Read the stack outputs (file only)
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/output.log" --stdout "$L3_DIR/out.json" \
+              -- terraform -chdir="$L3_STACK" output -json -no-color
+            "$L3_PY" scripts/layer3/ci_steps.py check-stack --outputs "$L3_DIR/out.json" --platform << parameters.platform >> \
+              --agent-id-env << parameters.agent_id_env >> --image-repository-env << parameters.image_repository_env >>
+      - layer3-lease-check
+      - run:
+          name: Agent health (expect the branch version, build and image)
+          no_output_timeout: 20m
+          command: |
+            export MCD_API_ID="$MCD_DEFAULT_API_ID" MCD_API_TOKEN="$MCD_DEFAULT_API_TOKEN"
+            wait=$("$L3_PY" scripts/layer3/ci_steps.py output --outputs "$L3_DIR/out.json" --name health_initial_wait_seconds)
+            timeout=$("$L3_PY" scripts/layer3/ci_steps.py output --outputs "$L3_DIR/out.json" --name health_timeout_seconds)
+            "$L3_PY" scripts/layer3/mc_check.py health --agent-id "$L3_AGENT_ID" --expect-version "$NEXT_VERSION" \
+              --expect-build << pipeline.number >> --expect-image-tag "$NEXT_VERSION" --initial-wait "$wait" --timeout "$timeout"
+      - layer3-lease-check
+      - run:
+          name: Validate connections (gate)
+          no_output_timeout: 30m
+          command: |
+            export MCD_API_ID="$MCD_DEFAULT_API_ID" MCD_API_TOKEN="$MCD_DEFAULT_API_TOKEN"
+            "$L3_PY" scripts/layer3/ci_steps.py validate --outputs "$L3_DIR/out.json" \
+              --requested "<< pipeline.parameters.layer3_connection_types >>" --report "$L3_DIR/report.json" \
+              --attempts << parameters.validate_attempts >> --retry-wait << parameters.validate_retry_wait >> \
+              <<# parameters.fail_on_warn >>--fail-on-warn<</ parameters.fail_on_warn >>
+      - layer3-lease-check
+      - run:
+          name: Release the test agent lease
+          when: always
+          command: |
+            touch "$L3_DIR/released" 2>/dev/null || true
+            pkill -f 'agent_lease.py hold' || true
+            if [ ! -f "$L3_DIR/lease.json" ]; then echo "no lease held"; exit 0; fi
+            "$L3_PY" scripts/layer3/agent_lease.py release --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json"
 
   # Scans an image after it's pushed, with the Security team's scanner. Nothing requires this
   # job, so it never holds up the golden-agent checks, build-ok or the merge queue. Warn mode
@@ -707,6 +1013,48 @@ workflows:
                 - main
                 - /^gh-readonly-queue\/.*/
       # image-check:end azure
+      # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
+      # layer3_enabled is true and the impact map selects the platform on a feature branch.
+      # Not required by build-ok.
+      # layer3:begin aws
+      - layer3-build-push:
+          name: layer3-build-push-aws
+          platform: aws
+          target: lambda
+          build_role_env: L3_AWS_BUILD_ROLE_ARN
+          image_repository_env: L3_AWS_ECR_REPOSITORY
+          context:
+            - apollo-agent-layer3
+          requires:
+            - run-linter
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+                - /^pull\/.*/
+      - layer3-run:
+          name: layer3-run-aws
+          platform: aws
+          run_role_env: L3_AWS_RUN_ROLE_ARN
+          image_repository_env: L3_AWS_ECR_REPOSITORY
+          agent_id_env: L3_AWS_AGENT_ID
+          stack_dir_env: L3_AWS_STACK_DIR
+          # Gate: only FAIL fails; set true to fail on WARN as well.
+          fail_on_warn: false
+          context:
+            - apollo-agent-layer3
+          requires:
+            - layer3-build-push-aws
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+                - /^pull\/.*/
+      # layer3:end aws
       # dev and the merge queue (gh-readonly-queue/*) build the same images into different
       # repos. dev pushes to pre-release-agent (Docker Hub) and mcd-pre-release-agent (ECR),
       # including the latest-* / latest tags. The merge queue pushes to queue-agent and
