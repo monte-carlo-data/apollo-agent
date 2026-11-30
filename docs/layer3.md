@@ -30,8 +30,8 @@ Per platform (AWS shown), with context `apollo-agent-layer3`:
 
 | job | what it does |
 |---|---|
-| `layer3-build-push-aws` (after `run-linter`) | Assumes the build role with CircleCI OIDC (`$CIRCLE_OIDC_TOKEN_V2`). Builds the `lambda` image as `<next>rc<pipeline>` (the `generate-version-number-dev` version, `build_number` = pipeline number, `--provenance=false`: a single-platform manifest), runs the image contract checks on it and pushes it to the Layer 3 repository. Then mirrors the latest release (highest `v*` tag reachable from `origin/main`) as tag `<release>` if it is not there yet: a `FROM docker.io/montecarlodata/agent:<release>-lambda` build for `linux/amd64` with `--provenance=false`, so Lambda gets the single-platform manifest it requires. |
-| `layer3-run-aws` (after the build) | Assumes the run role (2 h session). Acquires the test agent's lease (`scripts/layer3/agent_lease.py`, waits up to 45 min for another branch) and renews it in a background step; every later step first checks it still holds the lease and fails at once if it was lost. Fetches the agent's Terraform stack from the private stack repository, installs Terraform 1.12.2 (sha256 pinned), `terraform init`, then applies twice: `agent_image=<repo>:<release>` (reset) and `agent_image=<repo>:<next>rc<pipeline>` (upgrade). Reads `terraform output -json` into a file, checks its `agent_id` and `image_repository` match the context, waits for agent health to report the branch version, build and image tag (`mc_check.py health`), runs the [gate](#the-gate), and releases the lease (`when: always`). |
+| `layer3-build-push-aws` (after `run-linter`) | Assumes the build role with CircleCI OIDC (`$CIRCLE_OIDC_TOKEN_V2`). Builds the `lambda` image as `<next>rc<pipeline>` (the `generate-version-number-dev` version, `build_number` = pipeline number, `--provenance=false`: a single-platform manifest), runs the image contract checks on it and pushes it to the Layer 3 repository. Then mirrors the latest release (highest `v*` tag reachable from `origin/main`) as tag `<release>` if it is not there yet ([release mirror](#the-release-mirror)). |
+| `layer3-run-aws` (after the build) | Assumes the run role (2 h session). Acquires the test agent's lease (`scripts/layer3/agent_lease.py`, waits up to 45 min for another branch) and renews it in a background step; every later step first checks it still holds the lease and fails at once if it was lost. Fetches the agent's Terraform stack from the private stack repository, installs Terraform 1.12.2 (sha256 pinned), `terraform init`, checks the release tag is the published image ([release mirror](#the-release-mirror)), then applies twice: `agent_image=<repo>:<release>` (reset) and `agent_image=<repo>:<next>rc<pipeline>` (upgrade). Reads `terraform output -json` into a file, checks its `agent_id` and `image_repository` match the context, waits for agent health to report the branch version, build and image tag (`mc_check.py health`), runs the [gate](#the-gate), and releases the lease (`when: always`). |
 
 The lease makes branches take turns on the single test agent. Terraform Cloud only stores
 the stack's state; Terraform runs in the job.
@@ -52,6 +52,30 @@ ARNs, agent, deployment or connection ids:
 - `mc_check.py` prints versions, connection types, validation names and outcomes only.
 
 The full Terraform log can only be seen by re-running locally ([below](#reproducing-a-run-locally)).
+
+## The release mirror
+
+The reset needs the latest release in the Layer 3 repository, tag `<release>`. Only the build
+role can push, so `layer3-build-push-aws` mirrors it (`ci_steps.py mirror-release`):
+
+- It reads the digest of the `linux/amd64` manifest of Docker Hub's
+  `montecarlodata/agent:<release>-lambda` (anonymous pull token), and copies that manifest
+  as is with `docker buildx imagetools create --prefer-index=false`: same bytes, same digest,
+  a single-platform manifest as Lambda requires. A rebuild (for example a `FROM`-only
+  `docker build`) would get a new config digest and re-compressed layer blobs, so nothing
+  could prove it is the published image.
+- Release tags are immutable in the repository (`rc` tags are not). Two pipelines can both
+  find the tag missing and both push; the second push fails. The job then looks the tag up
+  again and passes if it exists now, failing otherwise.
+- In every case it ends by comparing the tag's digest with Docker Hub's.
+
+Any branch can assume the build role, so any branch could push another image under a
+release tag nobody has mirrored yet, and immutability would keep it. Before the reset,
+`layer3-run-aws` checks again (`ci_steps.py verify-release`) that the tag's manifest digest
+equals Docker Hub's `linux/amd64` digest and fails with both digests otherwise. Fixing a
+wrong tag takes an admin: delete the tag (the roles cannot), then the next build mirrors it.
+This protects every honest branch's run; it does not stop a branch that edits these jobs
+from deploying what it wants to the test agent, which the run role's limits bound.
 
 ## The gate
 
@@ -80,9 +104,11 @@ within the stack's `health_timeout_seconds` (600 s on AWS).
 
 ## Context `apollo-agent-layer3`
 
-The jobs read these variables (names only; values are set in CircleCI by an org admin). The
-context must be restricted to this project and to org branches; fork pull requests must
-never get secrets.
+The jobs read these variables (names only; values are set in CircleCI by an org admin).
+Restrict the context to this project and to org branches so fork pull requests never get
+its secrets. That restriction only decides who can read these variables. It does not decide
+who can assume the roles: the role ARNs are not secret, and any job of an org branch can get
+an OIDC token the roles trust (see [Roles](#roles)).
 
 | variable | used by | what |
 |---|---|---|
@@ -98,10 +124,23 @@ never get secrets.
 | `TF_TOKEN_app_terraform_io` | run | Terraform Cloud token for the stack's state (secret) |
 | `MCD_DEFAULT_API_ID`, `MCD_DEFAULT_API_TOKEN` | run | Monte Carlo test account API key: the Terraform provider and `mc_check.py` (secret) |
 
-The roles trust only CircleCI OIDC V2 tokens of this project's branches; their policies are
-kept with the stack. The run role can change nothing but the test agent's image: any other
-change an apply would make (drift, connections) fails with AccessDenied and needs a human
-admin apply of the stack.
+### Roles
+
+Security owns and creates both roles; their policies are specified next to the stack.
+
+| role | job | can |
+|---|---|---|
+| `mc-apollo-agent-ci-layer3-build` | `layer3-build-push-*` | push and read images in the Layer 3 repository |
+| `mc-apollo-agent-ci-layer3-run` | `layer3-run-*` | lease items, refresh reads and an image-only apply of the test agent |
+
+Both trust CircleCI OIDC V2 tokens of this project for pushes to branches of this
+repository, excluding `pull/*` (fork pull requests); whether `dependabot/*` is excluded too
+is still open. So **anyone who can push a branch to this repository can assume them**, from a
+job they write themselves, whether or not Layer 3 is enabled and whatever the context's
+restrictions. What bounds that: the build role reaches one dev-only repository, release tags
+there are immutable and checked against Docker Hub before use, and the run role can change
+nothing but the test agent's image. Any other change an apply would make (drift,
+connections) fails with AccessDenied and needs a human admin apply of the stack.
 
 ## Enabling
 
@@ -162,7 +201,7 @@ is your own; keep it out of public places all the same.
 | `.circleci/config.yml` | `layer3_enabled`; passes the setup's selection to the continuation |
 | `.circleci/continue_config.yml` | jobs `layer3-build-push`, `layer3-run`, commands `layer3-release-version`, `layer3-lease-check` |
 | `scripts/image_checks/pipeline_setup.py` | which platforms and connection types run |
-| `scripts/layer3/ci_steps.py` | OIDC role assumption, quiet Terraform/docker runs with redaction, stack output checks, the gate |
+| `scripts/layer3/ci_steps.py` | OIDC role assumption, quiet Terraform/docker runs with redaction, release mirror and digest check, stack output checks, the gate |
 | `scripts/layer3/agent_lease.py`, `scripts/layer3/mc_check.py` | lease and Monte Carlo checks ([README](../scripts/layer3/README.md)) |
 
 Tests (`tests/test_layer3_*.py`, `tests/test_agent_lease.py`, `tests/test_mc_check.py`) run

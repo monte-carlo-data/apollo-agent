@@ -14,6 +14,9 @@ job with the bare CI Python. The CircleCI logs of this repo are public, so:
     redact        copy stdin to stdout through the redaction filter.
     output        print one non-identifying output of `terraform output -json`.
     check-stack   compare the stack's outputs with the context, printing no values.
+    mirror-release   copy the published release manifest into the Layer 3 repository
+                  (same digest) unless the tag is there, then check its digest.
+    verify-release   check the repository's release tag is the published image.
     validate      the validation gate: mc_check.py validate over the requested connection
                   types the stack has a test connection for, retried after a wait while it
                   reports FAIL (IAM changes of an apply take a couple of minutes to apply).
@@ -25,6 +28,7 @@ command's code.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -105,7 +109,7 @@ def error_blocks(lines: Iterable[str]) -> list[list[str]]:
     for raw in lines:
         raw = raw.rstrip("\n")
         text = _BOX.sub("", raw).rstrip()
-        if text.startswith("Error: "):
+        if re.match(r"(Error|ERROR|error): ", text):
             current = [text]
             blocks.append(current)
             continue
@@ -451,6 +455,251 @@ def validate(
 
 
 # ---------------------------------------------------------------------------------------
+# Release mirror (C-IMG): the test agent is reset to the published release before the
+# branch upgrade. The mirror is a carbon copy of Docker Hub's linux/amd64 manifest of
+# <release>-<variant>, so the Layer 3 repository's tag must have that exact manifest digest.
+# Any branch can assume the build role, so the run job checks the digest before using it.
+
+
+class RegistryError(Exception):
+    pass
+
+
+HUB_AUTH = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+HUB_MANIFEST = "https://registry-1.docker.io/v2/{repo}/manifests/{ref}"
+MANIFEST_ACCEPT = ", ".join(
+    (
+        "application/vnd.oci.image.index.v1+json",
+        "application/vnd.docker.distribution.manifest.list.v2+json",
+        "application/vnd.oci.image.manifest.v1+json",
+        "application/vnd.docker.distribution.manifest.v2+json",
+    )
+)
+INDEX_TYPES = (
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+)
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _get(
+    url: str, headers: dict[str, str], opener: Any
+) -> tuple[bytes, dict[str, str]]:
+    request = urllib.request.Request(url, headers=headers)
+    open_ = opener or (lambda r: urllib.request.urlopen(r, timeout=30))
+    try:
+        with open_(request) as response:
+            return response.read(), {k.lower(): v for k, v in response.headers.items()}
+    except urllib.error.HTTPError as error:
+        raise RegistryError(
+            f"HTTP {error.code} from {urllib.parse.urlsplit(url).hostname}"
+        )
+    except (urllib.error.URLError, OSError) as error:
+        raise RegistryError(
+            f"cannot reach {urllib.parse.urlsplit(url).hostname}: {type(error).__name__}"
+        )
+
+
+def hub_platform_digest(
+    repository: str, tag: str, platform: str = "linux/amd64", opener: Any = None
+) -> str:
+    """Digest of the `platform` image manifest of a public Docker Hub tag."""
+    body, _ = _get(HUB_AUTH.format(repo=repository), {}, opener)
+    try:
+        token = json.loads(body)["token"]
+    except (ValueError, KeyError, TypeError):
+        raise RegistryError("Docker Hub returned no pull token") from None
+    body, headers = _get(
+        HUB_MANIFEST.format(repo=repository, ref=urllib.parse.quote(tag)),
+        {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT},
+        opener,
+    )
+    try:
+        manifest = json.loads(body)
+    except ValueError:
+        raise RegistryError(f"{repository}:{tag} manifest is not JSON") from None
+    media_type = manifest.get("mediaType") or headers.get("content-type", "")
+    os_name, _, arch = platform.partition("/")
+    if media_type in INDEX_TYPES or "manifests" in manifest:
+        matches = [
+            m.get("digest")
+            for m in manifest.get("manifests", [])
+            if isinstance(m, dict)
+            and (m.get("platform") or {}).get("os") == os_name
+            and (m.get("platform") or {}).get("architecture") == arch
+        ]
+        if len(matches) != 1 or not isinstance(matches[0], str):
+            raise RegistryError(
+                f"{repository}:{tag} has {len(matches)} {platform} manifests"
+            )
+        digest = matches[0]
+    else:
+        # A single manifest: its digest is the sha256 of the bytes served.
+        digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    if not _DIGEST.match(digest):
+        raise RegistryError(f"{repository}:{tag} has a malformed digest")
+    return digest
+
+
+def split_repository(repository_url: str) -> tuple[str, str]:
+    """`<registry>/<name>` -> (registry, name)."""
+    registry, _, name = repository_url.partition("/")
+    if not registry or not name:
+        raise UsageError("the image repository must be <registry>/<name>")
+    return registry, name
+
+
+def ecr_image_digest(repository_url: str, tag: str) -> str | None:
+    """Manifest digest of an ECR tag, None when the tag is absent. Uses boto3 when it is
+    installed (run job), the AWS CLI otherwise (build job, machine image)."""
+    _, name = split_repository(repository_url)
+    try:
+        import boto3  # type: ignore[import-not-found]
+        from botocore.exceptions import BotoCoreError, ClientError  # type: ignore
+    except ImportError:
+        return _ecr_digest_cli(name, tag)
+    try:
+        response = boto3.client("ecr").describe_images(
+            repositoryName=name, imageIds=[{"imageTag": tag}]
+        )
+    except ClientError as error:
+        code = error.response.get("Error", {}).get("Code", "")
+        if code == "ImageNotFoundException":
+            return None
+        raise RegistryError(f"ECR DescribeImages: {code}") from None
+    except BotoCoreError as error:
+        raise RegistryError(f"ECR DescribeImages: {type(error).__name__}") from None
+    details = response.get("imageDetails") or [{}]
+    return details[0].get("imageDigest")
+
+
+def _ecr_digest_cli(name: str, tag: str) -> str | None:
+    proc = subprocess.run(
+        [
+            "aws",
+            "ecr",
+            "describe-images",
+            "--repository-name",
+            name,
+            "--image-ids",
+            f"imageTag={tag}",
+            "--query",
+            "imageDetails[0].imageDigest",
+            "--output",
+            "text",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        return proc.stdout.strip() or None
+    if "ImageNotFoundException" in proc.stderr:
+        return None
+    code = re.search(r"An error occurred \((\w+)\)", proc.stderr)
+    raise RegistryError(
+        f"ECR DescribeImages: {code.group(1) if code else 'aws CLI failed'}"
+    )
+
+
+def _source(args: argparse.Namespace) -> str:
+    return f"{args.source_repository}:{args.tag}-{args.variant}"
+
+
+def compare_release(
+    args: argparse.Namespace, current: str | None, published: str
+) -> int:
+    source = _source(args)
+    if current is None:
+        print(
+            f"release tag {args.tag} is not in the Layer 3 repository (the build job mirrors it)"
+        )
+        return EXIT_FAIL
+    if current != published:
+        print(
+            f"release tag {args.tag} in the Layer 3 repository is NOT the published image: "
+            f"{current} != {source} {args.platform} {published}. A wrong image was pushed "
+            "under the release tag; an admin must delete the tag (immutable) and re-mirror."
+        )
+        return EXIT_FAIL
+    print(f"release tag {args.tag} is {source} {args.platform} ({published})")
+    return EXIT_OK
+
+
+def verify_release(
+    args: argparse.Namespace,
+    hub: Callable[..., str] = hub_platform_digest,
+    describe: Callable[[str, str], str | None] = ecr_image_digest,
+) -> int:
+    repository = _repository(args)
+    try:
+        published = hub(
+            args.source_repository, f"{args.tag}-{args.variant}", args.platform
+        )
+        current = describe(repository, args.tag)
+    except RegistryError as error:
+        print(f"could not check the release image: {error}")
+        return EXIT_USAGE
+    return compare_release(args, current, published)
+
+
+def mirror_release(
+    args: argparse.Namespace,
+    hub: Callable[..., str] = hub_platform_digest,
+    describe: Callable[[str, str], str | None] = ecr_image_digest,
+    runner: Callable[..., int] | None = None,
+) -> int:
+    """Copy the published manifest into the repository unless the tag is there, then
+    check the tag's digest. Two pipelines can race to mirror the same release; with
+    immutable release tags the loser's push fails, and passes if the tag now exists."""
+    repository = _repository(args)
+    try:
+        published = hub(
+            args.source_repository, f"{args.tag}-{args.variant}", args.platform
+        )
+        current = describe(repository, args.tag)
+        if current is None:
+            # --prefer-index=false: push the source manifest as is (same digest), not a
+            # new index wrapping it. Lambda takes the single-platform manifest.
+            command = [
+                "docker",
+                "buildx",
+                "imagetools",
+                "create",
+                "--prefer-index=false",
+                "--tag",
+                f"{repository}:{args.tag}",
+                f"docker.io/{args.source_repository}@{published}",
+            ]
+            code = quiet(command, args.log, None, r"^$", runner)
+            current = describe(repository, args.tag)
+            if code != 0:
+                if current is None:
+                    print(
+                        f"mirroring release {args.tag} failed and the tag is still missing"
+                    )
+                    return code
+                print(
+                    f"push failed, but release tag {args.tag} exists now (mirrored concurrently)"
+                )
+        else:
+            print(f"release tag {args.tag} is already in the Layer 3 repository")
+    except RegistryError as error:
+        print(f"could not mirror the release image: {error}")
+        return EXIT_USAGE
+    return compare_release(args, current, published)
+
+
+def _repository(args: argparse.Namespace) -> str:
+    value = os.environ.get(args.repository_env, "")
+    if not value:
+        raise UsageError(
+            f"{args.repository_env} is not set (context apollo-agent-layer3?)"
+        )
+    split_repository(value)
+    return value
+
+
+# ---------------------------------------------------------------------------------------
 # CLI
 
 
@@ -505,6 +754,23 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--image-repository-env", help="env var with the expected repository"
     )
 
+    for name, help_ in (
+        ("mirror-release", "mirror the release image (build job)"),
+        ("verify-release", "check the mirrored release image (run job)"),
+    ):
+        p = sub.add_parser(name, help=help_)
+        p.add_argument(
+            "--repository-env", required=True, help="env var: <registry>/<name>"
+        )
+        p.add_argument("--tag", required=True, help="release version, e.g. 1.14.8")
+        p.add_argument(
+            "--variant", required=True, help="Docker Hub tag suffix, e.g. lambda"
+        )
+        p.add_argument("--platform", default="linux/amd64")
+        p.add_argument("--source-repository", default="montecarlodata/agent")
+        if name == "mirror-release":
+            p.add_argument("--log", required=True, type=Path)
+
     p = sub.add_parser("validate", help="the validation gate")
     p.add_argument("--outputs", required=True, type=Path)
     p.add_argument("--requested", required=True, help=f"csv of types, or '{ALL_TYPES}'")
@@ -552,6 +818,10 @@ def main(argv: list[str] | None = None) -> int:
                 return EXIT_FAIL
             print("stack outputs match the context")
             return EXIT_OK
+        if args.command == "mirror-release":
+            return mirror_release(args)
+        if args.command == "verify-release":
+            return verify_release(args)
         return validate(args)
     except UsageError as error:
         log(f"error: {error}")

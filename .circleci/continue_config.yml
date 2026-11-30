@@ -477,7 +477,10 @@ jobs:
             python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/push-branch.log" --summary 'digest: sha256:' \
               -- docker push "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
       # C-IMG release mirror: the run job resets the agent to the latest release first, from the
-      # same repository. Only this job's role can push, so the mirror is here. Idempotent.
+      # same repository. Only this job's role can push, so the mirror is here. It copies Docker
+      # Hub's linux/amd64 manifest as is (same digest; Lambda needs a single-platform manifest)
+      # and checks the tag's digest. Idempotent; a push lost to a concurrent pipeline passes when
+      # the tag exists afterwards (release tags are immutable).
       - when:
           condition:
             equal: [aws, << parameters.platform >>]
@@ -485,22 +488,8 @@ jobs:
             - run:
                 name: Mirror the release image (if missing)
                 command: |
-                  if aws ecr describe-images --repository-name "${L3_IMAGE_REPOSITORY#*/}" \
-                      --image-ids "imageTag=$L3_RELEASE" > "$L3_DIR/describe.log" 2>&1; then
-                    echo "release $L3_RELEASE is already in the repository"; exit 0
-                  fi
-                  if ! grep -q ImageNotFoundException "$L3_DIR/describe.log"; then
-                    echo "could not look up the release tag:"; python3 scripts/layer3/ci_steps.py redact < "$L3_DIR/describe.log" | tail -3; exit 1
-                  fi
-                  # A FROM-only build is a copy of the published amd64 image (same layers and
-                  # config), written as the single-platform manifest Lambda requires.
-                  printf 'FROM docker.io/montecarlodata/agent:%s-<< parameters.target >>\n' "$L3_RELEASE" > "$L3_DIR/Dockerfile.release"
-                  python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/build-release.log" --summary '^$' \
-                    -- docker build --platform linux/amd64 --provenance=false --tag apollo-l3:release \
-                    --file "$L3_DIR/Dockerfile.release" "$L3_DIR"
-                  docker tag apollo-l3:release "$L3_IMAGE_REPOSITORY:$L3_RELEASE"
-                  python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/push-release.log" --summary 'digest: sha256:' \
-                    -- docker push "$L3_IMAGE_REPOSITORY:$L3_RELEASE"
+                  python3 scripts/layer3/ci_steps.py mirror-release --repository-env L3_IMAGE_REPOSITORY \
+                    --tag "$L3_RELEASE" --variant << parameters.target >> --log "$L3_DIR/mirror-release.log"
 
   layer3-run:
     docker:
@@ -517,6 +506,10 @@ jobs:
       image_repository_env:
         description: Context variable with the Layer 3 image repository, without a tag
         type: string
+      image_variant:
+        description: Docker Hub tag suffix of the platform's release image
+        type: enum
+        enum: ["lambda"]
       agent_id_env:
         description: Context variable with the test agent's Monte Carlo id (the lease key)
         type: string
@@ -614,6 +607,13 @@ jobs:
           command: |
             "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/init.log" \
               -- terraform -chdir="$L3_STACK" init -input=false -no-color -lockfile=readonly
+      - run:
+          # Any branch can push with the build role: never reset the agent to a release tag that
+          # is not Docker Hub's published image (same manifest digest).
+          name: Check the release image is the published one
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py verify-release --repository-env L3_IMAGE_REPOSITORY \
+              --tag "$L3_RELEASE" --variant << parameters.image_variant >>
       - layer3-lease-check
       - run:
           name: Reset the agent to the latest release image
@@ -1038,6 +1038,7 @@ workflows:
           name: layer3-run-aws
           platform: aws
           run_role_env: L3_AWS_RUN_ROLE_ARN
+          image_variant: lambda
           image_repository_env: L3_AWS_ECR_REPOSITORY
           agent_id_env: L3_AWS_AGENT_ID
           stack_dir_env: L3_AWS_STACK_DIR

@@ -679,3 +679,291 @@ def test_validate_cli_with_a_stub_mc_check(tmp_path):
     )
     assert proc.returncode == 0, proc.stderr
     assert "sql-server: PASS" in proc.stdout and "gate: PASS" in proc.stdout
+
+
+# -- release mirror and check ----------------------------------------------------------
+
+PUBLISHED = "sha256:" + "a" * 64
+SWAPPED = "sha256:" + "b" * 64
+
+
+def _index(platforms):
+    return {
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": [
+            {"digest": digest, "platform": {"os": os_, "architecture": arch}}
+            for digest, os_, arch in platforms
+        ],
+    }
+
+
+def _hub_opener(manifest_body, content_type="application/vnd.oci.image.index.v1+json"):
+    seen = []
+
+    class Response(FakeResponse):
+        def __init__(self, body, headers):
+            super().__init__(body)
+            self.headers = headers
+
+    def open_(request):
+        seen.append(request)
+        if "auth.docker.io" in request.full_url:
+            return Response(b'{"token": "t"}', {})
+        return Response(manifest_body, {"Content-Type": content_type})
+
+    open_.seen = seen
+    return open_
+
+
+def test_hub_platform_digest_picks_amd64_from_the_index():
+    body = json.dumps(
+        _index(
+            [
+                (PUBLISHED, "linux", "amd64"),
+                ("sha256:" + "c" * 64, "unknown", "unknown"),  # attestation manifest
+            ]
+        )
+    ).encode()
+    opener = _hub_opener(body)
+    assert (
+        steps.hub_platform_digest(
+            "montecarlodata/agent", "1.14.8-lambda", opener=opener
+        )
+        == PUBLISHED
+    )
+    manifest_request = opener.seen[1]
+    assert manifest_request.full_url.endswith(
+        "/montecarlodata/agent/manifests/1.14.8-lambda"
+    )
+    assert manifest_request.get_header("Authorization") == "Bearer t"
+
+
+def test_hub_platform_digest_of_a_single_manifest_is_the_body_hash():
+    body = b'{"mediaType": "application/vnd.oci.image.manifest.v1+json", "layers": []}'
+    digest = steps.hub_platform_digest(
+        "r", "t", opener=_hub_opener(body, "application/vnd.oci.image.manifest.v1+json")
+    )
+    import hashlib
+
+    assert digest == "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "platforms",
+    [
+        [],
+        [(PUBLISHED, "linux", "arm64")],
+        [(PUBLISHED, "linux", "amd64"), (SWAPPED, "linux", "amd64")],
+    ],
+)
+def test_hub_platform_digest_needs_exactly_one_match(platforms):
+    with pytest.raises(steps.RegistryError):
+        steps.hub_platform_digest(
+            "r", "t", opener=_hub_opener(json.dumps(_index(platforms)).encode())
+        )
+
+
+def test_hub_platform_digest_http_error_names_no_url():
+    def open_(request):
+        raise urllib.error.HTTPError(
+            request.full_url, 429, "Too Many", {}, io.BytesIO(b"")
+        )
+
+    with pytest.raises(steps.RegistryError, match="HTTP 429 from auth.docker.io"):
+        steps.hub_platform_digest("r", "t", opener=open_)
+
+
+def _release_args(tmp_path, **overrides):
+    values = {
+        "repository_env": "L3_IMAGE_REPOSITORY",
+        "tag": "1.14.8",
+        "variant": "lambda",
+        "platform": "linux/amd64",
+        "source_repository": "montecarlodata/agent",
+        "log": tmp_path / "mirror.log",
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+@pytest.fixture
+def repo_env(monkeypatch):
+    monkeypatch.setenv("L3_IMAGE_REPOSITORY", REPO)
+
+
+class Registry:
+    """ECR tag state: describe() answers from `states`, one per call (last one repeats)."""
+
+    def __init__(self, *states):
+        self.states = list(states)
+        self.calls = 0
+
+    def __call__(self, repository, tag):
+        assert repository == REPO and tag == "1.14.8"
+        state = self.states[min(self.calls, len(self.states) - 1)]
+        self.calls += 1
+        return state
+
+
+def _hub(repository, tag, platform):
+    assert (repository, tag, platform) == (
+        "montecarlodata/agent",
+        "1.14.8-lambda",
+        "linux/amd64",
+    )
+    return PUBLISHED
+
+
+def _copy(code, stderr=""):
+    commands = []
+
+    def run(command, out, err):
+        commands.append(command)
+        err.write(stderr)
+        return code
+
+    run.commands = commands
+    return run
+
+
+def test_mirror_copies_the_published_manifest_when_missing(tmp_path, repo_env, capsys):
+    copy = _copy(0)
+    code = steps.mirror_release(
+        _release_args(tmp_path), _hub, Registry(None, PUBLISHED), copy
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert copy.commands == [
+        [
+            "docker",
+            "buildx",
+            "imagetools",
+            "create",
+            "--prefer-index=false",
+            "--tag",
+            f"{REPO}:1.14.8",
+            f"docker.io/montecarlodata/agent@{PUBLISHED}",
+        ]
+    ]
+    assert "is montecarlodata/agent:1.14.8-lambda linux/amd64" in out
+    assert ACCOUNT not in out
+
+
+def test_mirror_skips_an_existing_tag(tmp_path, repo_env, capsys):
+    copy = _copy(0)
+    assert (
+        steps.mirror_release(_release_args(tmp_path), _hub, Registry(PUBLISHED), copy)
+        == 0
+    )
+    assert copy.commands == []
+    assert "already in the Layer 3 repository" in capsys.readouterr().out
+
+
+def test_mirror_race_lost_push_passes_when_the_tag_exists_now(
+    tmp_path, repo_env, capsys
+):
+    stderr = (
+        f"ERROR: failed to push {REPO}:1.14.8: ImageTagAlreadyExistsException: tag invalid: "
+        f"The image tag '1.14.8' already exists in the 'apollo-agent-ci' repository and cannot be "
+        f"overwritten because the repository is immutable. registry {ACCOUNT}\n"
+    )
+    registry = Registry(None, PUBLISHED)
+    code = steps.mirror_release(
+        _release_args(tmp_path), _hub, registry, _copy(1, stderr)
+    )
+    out = capsys.readouterr().out
+    assert code == 0
+    assert registry.calls == 2
+    assert "mirrored concurrently" in out
+    assert ACCOUNT not in out and "<account-id>.dkr.ecr" in out
+
+
+def test_mirror_failed_push_fails_when_the_tag_is_still_missing(
+    tmp_path, repo_env, capsys
+):
+    stderr = (
+        f"ERROR: failed to push {REPO}:1.14.8: denied: User arn:aws:sts::{ACCOUNT}:x\n"
+    )
+    code = steps.mirror_release(
+        _release_args(tmp_path), _hub, Registry(None, None), _copy(1, stderr)
+    )
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "failed and the tag is still missing" in out
+    assert "ERROR: failed to push <account-id>" in out  # redacted, not hidden
+    assert ACCOUNT not in out and "arn:aws" not in out
+
+
+def test_mirror_race_won_by_a_swapped_image_fails(tmp_path, repo_env, capsys):
+    code = steps.mirror_release(
+        _release_args(tmp_path), _hub, Registry(None, SWAPPED), _copy(1)
+    )
+    assert code == 1
+    assert "NOT the published image" in capsys.readouterr().out
+
+
+def test_mirror_existing_swapped_tag_fails(tmp_path, repo_env, capsys):
+    copy = _copy(0)
+    assert (
+        steps.mirror_release(_release_args(tmp_path), _hub, Registry(SWAPPED), copy)
+        == 1
+    )
+    assert copy.commands == []
+
+
+def test_mirror_registry_error(tmp_path, repo_env, capsys):
+    def describe(repository, tag):
+        raise steps.RegistryError("ECR DescribeImages: AccessDeniedException")
+
+    assert steps.mirror_release(_release_args(tmp_path), _hub, describe, _copy(0)) == 2
+    assert "AccessDeniedException" in capsys.readouterr().out
+
+
+def test_verify_release_passes_on_the_published_digest(tmp_path, repo_env, capsys):
+    assert steps.verify_release(_release_args(tmp_path), _hub, Registry(PUBLISHED)) == 0
+    assert PUBLISHED in capsys.readouterr().out
+
+
+def test_verify_release_fails_on_a_swapped_image(tmp_path, repo_env, capsys):
+    assert steps.verify_release(_release_args(tmp_path), _hub, Registry(SWAPPED)) == 1
+    out = capsys.readouterr().out
+    assert "NOT the published image" in out and SWAPPED in out and PUBLISHED in out
+    assert ACCOUNT not in out and "amazonaws" not in out
+
+
+def test_verify_release_fails_on_a_missing_tag(tmp_path, repo_env, capsys):
+    assert steps.verify_release(_release_args(tmp_path), _hub, Registry(None)) == 1
+    assert "not in the Layer 3 repository" in capsys.readouterr().out
+
+
+def test_release_needs_the_repository(tmp_path, monkeypatch):
+    monkeypatch.delenv("L3_IMAGE_REPOSITORY", raising=False)
+    with pytest.raises(steps.UsageError):
+        steps.verify_release(_release_args(tmp_path), _hub, Registry(PUBLISHED))
+
+
+def test_ecr_digest_cli_fallback(monkeypatch):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        tag = command[command.index("--image-ids") + 1]
+        if tag == "imageTag=1.14.8":
+            return subprocess.CompletedProcess(command, 0, PUBLISHED + "\n", "")
+        if tag == "imageTag=0.0.1":
+            return subprocess.CompletedProcess(
+                command,
+                254,
+                "",
+                "An error occurred (ImageNotFoundException) when calling...",
+            )
+        return subprocess.CompletedProcess(
+            command, 254, "", f"An error occurred (AccessDeniedException) ... {ACCOUNT}"
+        )
+
+    monkeypatch.setattr(steps.subprocess, "run", fake_run)
+    assert steps._ecr_digest_cli("apollo-agent-ci", "1.14.8") == PUBLISHED
+    assert steps._ecr_digest_cli("apollo-agent-ci", "0.0.1") is None
+    with pytest.raises(steps.RegistryError, match="AccessDeniedException$"):
+        steps._ecr_digest_cli("apollo-agent-ci", "x")
+    assert calls[0][:4] == ["aws", "ecr", "describe-images", "--repository-name"]
