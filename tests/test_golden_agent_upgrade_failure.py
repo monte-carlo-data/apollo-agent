@@ -81,23 +81,26 @@ def test_import_failure_wins_over_a_retryable_line():
     )
 
 
-def _run(monkeypatch, capsys, output: str) -> list[str]:
-    monkeypatch.setattr(sys, "stdin", io.StringIO(output))
+def _run(monkeypatch, capsys, output: bytes) -> tuple[list[str], list[str]]:
+    """Run main with `output` on stdin; returns its stdout and stderr lines."""
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(output), "ascii"))
     assert upgrade_failure.main([]) == 0
-    return capsys.readouterr().out.splitlines()
+    captured = capsys.readouterr()
+    return captured.out.splitlines(), captured.err.splitlines()
 
 
 def test_main_explains_import_failure(monkeypatch, capsys):
-    out = _run(monkeypatch, capsys, IMPORT_FAILED)
-    assert out[-1] == upgrade_failure.IMPORT_FAILED
-    # The whole message, exactly as written in the script.
-    assert out[:-1] == upgrade_failure.EXPLANATION.splitlines()
-    assert out[0].startswith("golden-agent-import-failed: ")
-    assert sum("golden-agent-import-failed" in line for line in out) == 1
-    # What the reader must know: a rerun is useless, a new build is the way out.
-    text = "\n".join(out[:-1])
+    out, err = _run(monkeypatch, capsys, IMPORT_FAILED.encode())
+    # stdout carries the decision alone: the job reads it and doesn't copy it to the log.
+    assert out == [upgrade_failure.IMPORT_FAILED]
+    # stderr, which the job log shows: the whole message, exactly as written in the script.
+    assert err == upgrade_failure.EXPLANATION.splitlines()
+    assert err[0].startswith("golden-agent-import-failed: ")
+    assert sum("golden-agent-import-failed" in line for line in err) == 1
+    # What the reader must know: a rerun is useless, a new pipeline is the way out.
+    text = "\n".join(err)
     assert "Rerunning this job cannot help" in text
-    assert "A new build is needed" in text
+    assert "A new pipeline is needed" in text
 
 
 @pytest.mark.parametrize(
@@ -109,9 +112,14 @@ def test_main_explains_import_failure(monkeypatch, capsys):
         ("", "fail"),
     ],
 )
-def test_main_other_decisions_have_no_marker(monkeypatch, capsys, output, decision):
-    out = _run(monkeypatch, capsys, output)
-    assert out == [decision]
+def test_main_other_decisions_print_nothing_else(monkeypatch, capsys, output, decision):
+    assert _run(monkeypatch, capsys, output.encode()) == ([decision], [])
+
+
+def test_main_survives_undecodable_output(monkeypatch, capsys):
+    # A byte that is no valid UTF-8 (or ASCII, the stdin encoding here) must not cost the retry.
+    raw = b"\xff\xfe caf\xc3\xa9\n" + NOT_FOUND.encode()
+    assert _run(monkeypatch, capsys, raw) == (["retry"], [])
 
 
 def _update_agent_step() -> str:
@@ -127,3 +135,5 @@ def test_update_agent_step_fails_at_once_on_import_failure():
     # The 400 used to exit 0 and surface 5 minutes later as "Failed to find expected version".
     assert "leaving it to the version health check" not in step
     assert 'if [ "$decision" != "retry" ]' in step
+    # Only the decision is captured; the explanation reaches the log through stderr.
+    assert "upgrade_failure.py) || decision=fail" in step

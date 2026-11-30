@@ -632,8 +632,8 @@ jobs:
                         --image-tag "$tag" </dev/null 2>&1 | tee /dev/stderr; exit "${PIPESTATUS[0]}") || rc=$?
                     if [ "$rc" -eq 0 ]; then exit 0; fi
                     if [ "$rc" -eq 124 ]; then echo "montecarlo agents upgrade did not finish within 300s"; fi
-                    decision=$(printf '%s\n' "$out" | python3 scripts/golden_agent/upgrade_failure.py \
-                      | tee /dev/stderr | tail -1) || decision=fail
+                    decision=$(printf '%s\n' "$out" \
+                      | python3 scripts/golden_agent/upgrade_failure.py) || decision=fail
                     if [ "$decision" != "retry" ] || [ $SECONDS -ge $deadline ]; then
                       exit 1
                     fi
