@@ -12,7 +12,7 @@ exits 0; the job reads that line:
 - `import_failed`: `Update failed: 400 Container import failed`. Cloud Run resolved the
   tag, created a revision and could not import the image. Asking again with the same
   image creates no new revision and returns the same error, so the job fails at once.
-  Preceded by lines that say so, the first one with the marker `golden-agent-import-failed`.
+  Preceded by `EXPLANATION`, whose first line has the marker `golden-agent-import-failed`.
 - `fail`: anything else (a timeout, a rejected downgrade, an unknown error).
 
 Stdlib only.
@@ -31,7 +31,7 @@ MARKER = "golden-agent-import-failed"
 _IMPORT_FAILED = "Update failed: 400 Container import failed"
 _RETRYABLE = re.compile(r"Update failed: (404|429) ")
 
-_EXPLANATION = f"""\
+EXPLANATION = f"""\
 {MARKER}: Cloud Run could not import the new image (400 Container import failed).
 Likely cause: Cloud Run pulls Docker Hub images through Google's mirror.gcr.io, which
 throttles its reads from Docker Hub while it fetches a freshly pushed tag. The image itself
@@ -54,7 +54,7 @@ def classify(output: str) -> str:
 def main(argv: list[str] | None = None) -> int:
     decision = classify(sys.stdin.read())
     if decision == IMPORT_FAILED:
-        print(_EXPLANATION)
+        print(EXPLANATION)
     print(decision)
     return 0
 
