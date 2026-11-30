@@ -550,6 +550,10 @@ jobs:
         description: Dev only. End the job successfully, without upgrading or validating, when the agent already runs a version newer than agent_version (a newer dev pipeline upgraded it first); see README "Dev golden agents"
         type: boolean
         default: false
+      simulate_import_failed:
+        description: TEMPORARY (YET-3751), to be reverted. Replace the real upgrade call with a canned Cloud Run "400 Container import failed" response; the agent is not touched
+        type: boolean
+        default: false
     steps:
       - jq/install
       - run:
@@ -628,8 +632,21 @@ jobs:
                     # CircleCI's 10m no-output limit (green calls take under 2 minutes). tee: output shows
                     # live; $out still gets it for the checks below.
                     rc=0
+                    if [ "<< parameters.simulate_import_failed >>" = "true" ]; then
+                      # TEMPORARY (YET-3751), to be reverted: no upgrade call is made. The text is
+                      # what the CLI printed on dev pipelines 4011, 4014 and 4020.
+                      echo "SIMULATED response (YET-3751): montecarlo agents upgrade was NOT called"
+                      out=$(printf '%s\n' \
+                        "Upgrading agent with image 'docker.io/montecarlodata/<< parameters.image_repo >>:$tag'" \
+                        "GraphQL request timed out" \
+                        "GraphQL request failed with 1 errors" \
+                        "Error - Update failed: 400 Container import failed. 3: Container import failed." \
+                        "Aborted!" | tee /dev/stderr)
+                      rc=1
+                    else
                     out=$(timeout 300 montecarlo agents upgrade --agent-id << parameters.agent_uuid >> \
                         --image-tag "$tag" </dev/null 2>&1 | tee /dev/stderr; exit "${PIPESTATUS[0]}") || rc=$?
+                    fi
                     if [ "$rc" -eq 0 ]; then exit 0; fi
                     if [ "$rc" -eq 124 ]; then echo "montecarlo agents upgrade did not finish within 300s"; fi
                     decision=$(printf '%s\n' "$out" \
@@ -877,6 +894,7 @@ workflows:
           # golden agent at once; see README "Dev golden agents" (YET-3662).
           name: gcp-dev-update-and-validate-golden-agent
           serial-group: << pipeline.project.slug >>/dev-golden-agent-gcp
+          simulate_import_failed: true  # TEMPORARY (YET-3751), to be reverted
           image_variant: cloudrun
           upgrade_retry_minutes: 30
           agent_uuid: ${MCD_AGENT_UUID_WITH_GCP_AGENT}
