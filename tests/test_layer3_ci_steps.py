@@ -1,4 +1,4 @@
-"""Tests for scripts/layer3/ci_steps.py (no network, no AWS, no terraform)."""
+"""Tests for scripts/layer3/ci_steps.py (no network, no AWS)."""
 
 import argparse
 import importlib.util
@@ -66,8 +66,8 @@ REPO = f"{ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/apollo-agent-ci"
             "12345678901 1234567890123 1.14.8rc4242",
         ),
         (
-            "Apply complete! Resources: 0 added, 1 changed, 0 destroyed.",
-            "Apply complete! Resources: 0 added, 1 changed, 0 destroyed.",
+            "1.14.9rc1: digest: sha256:abc size: 1234",
+            "1.14.9rc1: digest: sha256:abc size: 1234",
         ),
     ],
 )
@@ -85,150 +85,96 @@ def test_redact_arn_inside_url_and_json():
     assert "https://" not in out
 
 
-# -- error blocks ----------------------------------------------------------------------
+# -- error lines -----------------------------------------------------------------------
 
-PLAIN_LOG = f"""\
-module.agent.aws_lambda_function.mcd_agent_service: Modifying... [id=mcd-agent-service-ab12]
-
-Error: updating Lambda Function (mcd-agent-service-ab12) code: operation error Lambda: UpdateFunctionCode, https response error StatusCode: 403, RequestID: {AGENT}, api error AccessDeniedException: User: arn:aws:sts::{ACCOUNT}:assumed-role/run/x is not authorized
-
-  with module.agent.aws_lambda_function.mcd_agent_service,
-  on .terraform/modules/agent/main.tf line 40, in resource "aws_lambda_function" "mcd_agent_service":
-  40: resource "aws_lambda_function" "mcd_agent_service" {{
-
-Warning: Argument is deprecated
-
-  something {ACCOUNT}
-
-Error: No valid credential sources found
-
-Please see https://registry.terraform.io/providers/hashicorp/aws for more information
-"""
-
-BOXED_LOG = f"""\
-Plan: 0 to add, 1 to change, 0 to destroy.
-╷
-│ Error: reading ECR Image ({REPO}:9.9.9): couldn't find resource
-│
-│   with data.aws_ecr_image.agent,
-│   on main.tf line 15, in data "aws_ecr_image" "agent":
-│   15: data "aws_ecr_image" "agent" {{
-│
-╵
-some trailing line {ACCOUNT}
+PUSH_LOG = f"""\
+The push refers to repository [{REPO}]
+5f70bf18a086: Preparing
+denied {REPO}
+ERROR: failed to push {REPO}:1.14.9rc1: unexpected status from PUT request to https://{ACCOUNT}.dkr.ecr.us-east-1.amazonaws.com/v2/apollo-agent-ci/manifests/1.14.9rc1: 403 Forbidden
+Error response from daemon: User: arn:aws:sts::{ACCOUNT}:assumed-role/build/x is not authorized, request id {AGENT}
 """
 
 
-def test_error_blocks_plain():
-    blocks = steps.error_blocks(PLAIN_LOG.splitlines())
-    assert len(blocks) == 2
-    assert blocks[0][0].startswith("Error: updating Lambda Function")
-    assert any("line 40" in line for line in blocks[0])
-    assert not any("deprecated" in line for line in blocks[0])
-    assert blocks[1][0] == "Error: No valid credential sources found"
+def test_error_lines():
+    lines = steps.error_lines(PUSH_LOG.splitlines())
+    assert len(lines) == 2
+    assert lines[0].startswith("ERROR: failed to push")
+    assert lines[1].startswith("Error response from daemon")
 
 
-def test_error_blocks_boxed():
-    blocks = steps.error_blocks(BOXED_LOG.splitlines())
-    assert len(blocks) == 1
-    assert blocks[0][0].startswith("Error: reading ECR Image")
-    assert blocks[0][-1].startswith("  15: data")
-    assert not any("trailing" in line for line in blocks[0])
+def test_error_lines_are_capped():
+    lines = steps.error_lines([f"ERROR: e{i}" for i in range(50)])
+    assert len(lines) == steps.MAX_ERROR_LINES
 
 
-def test_error_blocks_are_capped():
-    log = "\n".join(f"Error: e{i}\n" + "x\n" * 100 for i in range(20))
-    blocks = steps.error_blocks(log.splitlines())
-    assert len(blocks) == steps.MAX_BLOCKS
-    assert len(blocks[0]) == steps.MAX_BLOCK_LINES + 1
-
-
-def test_error_blocks_none():
-    assert steps.error_blocks(["Apply complete!", "all good"]) == []
+def test_error_lines_none():
+    assert steps.error_lines(["5f70bf18a086: Pushed", "errors were not found"]) == []
 
 
 # -- quiet -----------------------------------------------------------------------------
 
 
-def _fake(code, stdout="", stderr=""):
+def _fake(code, output=""):
     def run(command, out, err):
-        out.write(stdout)
-        err.write(stderr)
+        out.write(output)
         return code
 
     return run
 
 
 def test_quiet_success_prints_only_the_summary(tmp_path, capsys):
-    log = tmp_path / ".l3" / "apply.log"
+    log = tmp_path / ".l3" / "push.log"
     text = (
-        f'  ~ image_uri = "{REPO}:1.14.8" -> "{REPO}:1.14.9rc1"\n'
-        "Apply complete! Resources: 0 added, 1 changed, 0 destroyed.\n"
+        f"The push refers to repository [{REPO}]\n"
+        "5f70bf18a086: Pushed\n"
+        "1.14.9rc1: digest: sha256:abc size: 1234\n"
     )
     code = steps.quiet(
-        ["terraform", "apply"], log, None, steps.DEFAULT_SUMMARY, _fake(0, text)
+        ["docker", "push", f"{REPO}:1.14.9rc1"],
+        log,
+        steps.DEFAULT_SUMMARY,
+        _fake(0, text),
     )
-    out = capsys.readouterr().out
     assert code == 0
-    assert out == "Apply complete! Resources: 0 added, 1 changed, 0 destroyed.\n"
+    assert capsys.readouterr().out == "1.14.9rc1: digest: sha256:abc size: 1234\n"
     assert ACCOUNT in log.read_text()  # the full log stays in the file
     assert stat.S_IMODE(log.stat().st_mode) == 0o600
 
 
 def test_quiet_success_without_summary_line(tmp_path, capsys):
     code = steps.quiet(
-        ["docker", "push", "x"],
-        tmp_path / "push.log",
-        None,
-        r"^nothing$",
-        _fake(0, REPO),
+        ["docker", "push", "x"], tmp_path / "push.log", r"^nothing$", _fake(0, REPO)
     )
     assert code == 0
     assert capsys.readouterr().out == "docker push: done\n"
 
 
-def test_quiet_failure_prints_redacted_error_blocks(tmp_path, capsys):
-    log = tmp_path / "apply.log"
+def test_quiet_failure_prints_redacted_error_lines(tmp_path, capsys):
     code = steps.quiet(
-        ["terraform", "apply"],
-        log,
-        None,
+        ["docker", "push", "x"],
+        tmp_path / "push.log",
         steps.DEFAULT_SUMMARY,
-        _fake(1, "", PLAIN_LOG),
+        _fake(1, PUSH_LOG),
     )
     out = capsys.readouterr().out
     assert code == 1
-    assert "terraform apply failed (exit 1)" in out
-    assert "AccessDeniedException" in out and "No valid credential sources" in out
-    for leak in (ACCOUNT, AGENT, "arn:aws", "https://", "deprecated"):
+    assert "docker push failed (exit 1)" in out
+    assert (
+        "ERROR: failed to push <account-id>.dkr.ecr" in out and "403 Forbidden" in out
+    )
+    assert "not authorized" in out
+    for leak in (ACCOUNT, AGENT, "arn:aws", "https://", "Preparing", "denied"):
         assert leak not in out
 
 
-def test_quiet_failure_without_error_block_prints_nothing_from_the_log(
-    tmp_path, capsys
-):
+def test_quiet_failure_without_error_line_prints_nothing_from_the_log(tmp_path, capsys):
     code = steps.quiet(
-        ["docker", "push"], tmp_path / "p.log", None, ".", _fake(3, f"denied {REPO}\n")
+        ["docker", "push"], tmp_path / "p.log", ".", _fake(3, f"denied {REPO}\n")
     )
     out = capsys.readouterr().out
     assert code == 3
-    assert "No `Error:` block" in out and "denied" not in out
-
-
-def test_quiet_stdout_to_its_own_file(tmp_path, capsys):
-    out_json = tmp_path / "out.json"
-    log = tmp_path / "output.log"
-    code = steps.quiet(
-        ["terraform", "output", "-json"],
-        log,
-        out_json,
-        steps.DEFAULT_SUMMARY,
-        _fake(0, '{"agent_id": {"value": "%s"}}' % AGENT, "warn\n"),
-    )
-    assert code == 0
-    assert AGENT in out_json.read_text() and log.read_text() == "warn\n"
-    assert stat.S_IMODE(out_json.stat().st_mode) == 0o600
-    assert AGENT not in capsys.readouterr().out
+    assert "No error line" in out and "denied" not in out
 
 
 def test_quiet_runs_a_real_command(tmp_path, capsys):
@@ -236,22 +182,18 @@ def test_quiet_runs_a_real_command(tmp_path, capsys):
         [
             sys.executable,
             "-c",
-            "print('Apply complete! x'); print('secret 123456789012')",
+            "print('x: digest: sha256:1 size: 2'); print('secret 123456789012')",
         ],
         tmp_path / "l.log",
-        None,
         steps.DEFAULT_SUMMARY,
     )
     assert code == 0
-    assert capsys.readouterr().out == "Apply complete! x\n"
+    assert capsys.readouterr().out == "x: digest: sha256:1 size: 2\n"
 
 
 def test_quiet_missing_command(tmp_path, capsys):
     code = steps.quiet(
-        ["/nonexistent/terraform", "init"],
-        tmp_path / "l.log",
-        None,
-        steps.DEFAULT_SUMMARY,
+        ["/nonexistent/docker", "push"], tmp_path / "l.log", steps.DEFAULT_SUMMARY
     )
     assert code == 127
     assert "cannot run" in capsys.readouterr().out
@@ -268,13 +210,13 @@ def test_quiet_cli(tmp_path):
             "--",
             sys.executable,
             "-c",
-            "import sys; print('Error: boom 123456789012', file=sys.stderr); sys.exit(4)",
+            "import sys; print('ERROR: boom 123456789012', file=sys.stderr); sys.exit(4)",
         ],
         capture_output=True,
         text=True,
     )
     assert proc.returncode == 4
-    assert "Error: boom <account-id>" in proc.stdout
+    assert "ERROR: boom <account-id>" in proc.stdout
     assert ACCOUNT not in proc.stdout + proc.stderr
 
 

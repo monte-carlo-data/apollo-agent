@@ -218,7 +218,7 @@ def test_layer3_jobs_never_expose_logs(job):
         "set -x",
         "store_artifacts",
         "persist_to_workspace",
-        "terraform plan",
+        "terraform",
         "cat ",
     ):
         assert forbidden not in body, forbidden
@@ -227,7 +227,7 @@ def test_layer3_jobs_never_expose_logs(job):
 
 def test_layer3_run_has_no_terraform_and_no_raw_aws_calls():
     body = _job(CONTINUE.read_text(), "layer3-run")
-    assert "terraform" not in body.lower()
+    assert "terraform" not in body.lower()  # option B: humans apply the stack
     assert not re.search(r"^\s*aws ", body, flags=re.M)
     assert body.count("ci_steps.py update-image") == 2
     # the release digest is checked before the reset

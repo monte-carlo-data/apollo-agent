@@ -9,8 +9,8 @@ job in a venv with boto3. The CircleCI logs of this repo are public, so:
                   AssumeRoleWithWebIdentity) and append them as exports to an env file
                   ($BASH_ENV). Prints the expiry only, never the role ARN or credentials.
     quiet         run a command (docker) with its output in a log file. On success print
-                  only the summary lines; on failure only the `Error:`/`ERROR:` blocks,
-                  redacted. `--stdout` sends stdout to its own file.
+                  only the lines matching --summary (default: the push digest); on
+                  failure only its error lines, redacted.
     redact        copy stdin to stdout through the redaction filter.
     write-connection-ids   write the context's connection id map to a file for
                   mc_check.py, printing only the connection types.
@@ -52,11 +52,8 @@ MC_FAIL = 1
 MC_NOTHING_VALIDATED = 7
 
 ALL_TYPES = "all"
-DEFAULT_SUMMARY = (
-    r"^(Apply complete!|No changes\.|Terraform has been successfully initialized!)"
-)
-MAX_BLOCKS = 10
-MAX_BLOCK_LINES = 30
+DEFAULT_SUMMARY = r"digest: sha256:"  # docker push's last line
+MAX_ERROR_LINES = 10
 
 STS_NS = {"sts": "https://sts.amazonaws.com/doc/2011-06-15/"}
 
@@ -90,38 +87,15 @@ def redact(text: str) -> str:
     return text
 
 
-_BOX = re.compile(r"^[│╷╵]\s?")
+_ERROR_LINE = re.compile(r"^\s*(ERROR|Error|error)[: ]")
 
 
-def error_blocks(lines: Iterable[str]) -> list[list[str]]:
-    """The `Error:` diagnostics of terraform output, plain (-no-color) or boxed.
-
-    A block runs from its `Error:` line to the next diagnostic, the box's closing `╵`, or
-    the end of the log; at most MAX_BLOCKS blocks of MAX_BLOCK_LINES lines.
-    """
-    blocks: list[list[str]] = []
-    current: list[str] | None = None
-    for raw in lines:
-        raw = raw.rstrip("\n")
-        text = _BOX.sub("", raw).rstrip()
-        if re.match(r"(Error|ERROR|error): ", text):
-            current = [text]
-            blocks.append(current)
-            continue
-        if current is None:
-            continue
-        if text.startswith("Warning: ") or raw.startswith("╵"):
-            current = None
-            continue
-        current.append(text)
-    trimmed: list[list[str]] = []
-    for block in blocks[:MAX_BLOCKS]:
-        while block and not block[-1]:
-            block.pop()
-        if len(block) > MAX_BLOCK_LINES:
-            block = block[:MAX_BLOCK_LINES] + ["  [... block truncated ...]"]
-        trimmed.append(block)
-    return trimmed
+def error_lines(lines: Iterable[str]) -> list[str]:
+    """The error lines of a docker / AWS CLI log (`ERROR: ...`, `Error response ...`),
+    at most MAX_ERROR_LINES, not yet redacted."""
+    return [line.rstrip() for line in lines if _ERROR_LINE.match(line)][
+        :MAX_ERROR_LINES
+    ]
 
 
 # ---------------------------------------------------------------------------------------
@@ -131,19 +105,14 @@ def error_blocks(lines: Iterable[str]) -> list[list[str]]:
 def quiet(
     command: Sequence[str],
     log_path: Path,
-    stdout_path: Path | None,
     summary: str,
     runner: Callable[..., int] | None = None,
 ) -> int:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     name = " ".join([Path(command[0]).name, *command[1:2]])
     run = runner or _run
-    with _private_file(log_path) as err:
-        if stdout_path is None:
-            code = run(command, err, err)
-        else:
-            with _private_file(stdout_path) as out:
-                code = run(command, out, err)
+    with _private_file(log_path) as handle:
+        code = run(command, handle, handle)
     text = log_path.read_text(errors="replace")
     if code == 0:
         lines = [redact(line) for line in text.splitlines() if re.search(summary, line)]
@@ -151,12 +120,11 @@ def quiet(
             print(line)
         return 0
     print(f"{name} failed (exit {code}). Full log not published; reproduce locally.")
-    blocks = error_blocks(text.splitlines())
-    if not blocks:
-        print("No `Error:` block in the log.")
-    for block in blocks:
-        print(redact("\n".join(block)))
-        print()
+    errors = error_lines(text.splitlines())
+    if not errors:
+        print("No error line in the log.")
+    for line in errors:
+        print(redact(line))
     return code
 
 
@@ -750,7 +718,7 @@ def mirror_release(
                 f"{repository}:{args.tag}",
                 f"docker.io/{args.source_repository}@{published}",
             ]
-            code = quiet(command, args.log, None, r"^$", runner)
+            code = quiet(command, args.log, r"^$", runner)
             current = describe(repository, args.tag)
             if code != 0:
                 if current is None:
@@ -816,7 +784,6 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
     p = sub.add_parser("quiet", help="run a command with its output in a log file")
     p.add_argument("--log", required=True, type=Path)
-    p.add_argument("--stdout", type=Path, help="send stdout here instead of the log")
     p.add_argument("--summary", default=DEFAULT_SUMMARY, help="regex of lines to print")
     p.add_argument("cmd", nargs=argparse.REMAINDER, help="-- command ...")
 
@@ -877,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
             cmd = args.cmd[1:] if args.cmd[:1] == ["--"] else args.cmd
             if not cmd:
                 raise UsageError("quiet needs a command after --")
-            return quiet(cmd, args.log, args.stdout, args.summary)
+            return quiet(cmd, args.log, args.summary)
         if args.command == "redact":
             for line in sys.stdin:
                 sys.stdout.write(redact(line))
