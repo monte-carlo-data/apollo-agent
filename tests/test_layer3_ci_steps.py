@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -797,7 +798,7 @@ def _hub_opener(manifest_body, content_type="application/vnd.oci.image.index.v1+
 
     def open_(request):
         seen.append(request)
-        if "auth.docker.io" in request.full_url:
+        if urllib.parse.urlsplit(request.full_url).hostname == "auth.docker.io":
             return Response(b'{"token": "t"}', {})
         return Response(manifest_body, {"Content-Type": content_type})
 
@@ -822,8 +823,8 @@ def test_hub_platform_digest_picks_amd64_from_the_index():
         == PUBLISHED
     )
     manifest_request = opener.seen[1]
-    assert manifest_request.full_url.endswith(
-        "/montecarlodata/agent/manifests/1.14.8-lambda"
+    assert manifest_request.full_url == (
+        "https://registry-1.docker.io/v2/montecarlodata/agent/manifests/1.14.8-lambda"
     )
     assert manifest_request.get_header("Authorization") == "Bearer t"
 
