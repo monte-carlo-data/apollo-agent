@@ -439,100 +439,248 @@ def test_session_name(raw, expected):
     assert steps.session_name(raw) == expected
 
 
-# -- outputs ---------------------------------------------------------------------------
+# -- connection ids ---------------------------------------------------------------------
+
+CONNECTION_IDS = {"postgres": "c-1", "sql-server": "c-2", "snowflake": "c-3"}
 
 
-def _outputs(tmp_path, **overrides):
-    data = {
-        "platform": "aws",
-        "agent_id": AGENT,
-        "image_repository": REPO,
-        "image_variant": "lambda",
-        "health_initial_wait_seconds": 0,
-        "health_timeout_seconds": 600,
-        "connection_ids": {"postgres": "c-1", "sql-server": "c-2", "snowflake": "c-3"},
-    }
-    data.update(overrides)
-    path = tmp_path / "out.json"
+def _connections(tmp_path, ids=None):
+    path = tmp_path / "connections.json"
     path.write_text(
         json.dumps(
-            {k: {"value": v, "type": "x", "sensitive": False} for k, v in data.items()}
+            {
+                "platform": "aws",
+                "connection_ids": CONNECTION_IDS if ids is None else ids,
+            }
         )
     )
     return path
 
 
-def test_output_value(tmp_path):
-    path = _outputs(tmp_path)
-    assert steps.output_value(path, "health_timeout_seconds") == "600"
-    assert steps.output_value(path, "health_initial_wait_seconds") == "0"
-    assert steps.output_value(path, "platform") == "aws"
-
-
-@pytest.mark.parametrize("name", ["agent_id", "connection_ids", "agent_endpoint"])
-def test_output_value_refuses_identifying_outputs(tmp_path, name):
-    with pytest.raises(steps.UsageError):
-        steps.output_value(_outputs(tmp_path), name)
-
-
-def test_output_cli_refuses_agent_id(tmp_path):
-    proc = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            "output",
-            "--outputs",
-            str(_outputs(tmp_path)),
-            "--name",
-            "agent_id",
-        ],
-        capture_output=True,
-        text=True,
+def test_write_connection_ids(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(
+        "L3_AWS_CONNECTION_IDS", json.dumps({**CONNECTION_IDS, "athena": AGENT})
     )
-    assert proc.returncode == 2 and AGENT not in proc.stdout + proc.stderr
-
-
-def test_check_stack(tmp_path):
-    path = _outputs(tmp_path)
-    assert (
-        steps.check_stack(path, "aws", {"agent_id": AGENT, "image_repository": REPO})
-        == []
-    )
-    assert steps.check_stack(path, "gcp", {"agent_id": AGENT}) == ["platform"]
-    assert steps.check_stack(
-        path, "aws", {"agent_id": "other", "image_repository": None}
-    ) == ["agent_id"]
-    assert steps.check_stack(_outputs(tmp_path, connection_ids=None), "aws", {}) == [
-        "connection_ids"
+    out = tmp_path / ".l3" / "connections.json"
+    assert steps.write_connection_ids("L3_AWS_CONNECTION_IDS", "aws", out) == [
+        "athena",
+        "postgres",
+        "snowflake",
+        "sql-server",
     ]
+    assert json.loads(out.read_text()) == {
+        "platform": "aws",
+        "connection_ids": {**CONNECTION_IDS, "athena": AGENT},
+    }
+    assert stat.S_IMODE(out.stat().st_mode) == 0o600
+    assert steps.load_connection_ids(out)["athena"] == AGENT
 
 
-def test_check_stack_cli_prints_no_values(tmp_path, monkeypatch):
-    env = {**os.environ, "L3_AWS_AGENT_ID": "22222222-2222-3333-4444-555555555555"}
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "not json",
+        "[]",
+        "{}",
+        f'{{"postgres": 1}}',
+        f'{{"Bad Key": "{AGENT}"}}',
+        '{"postgres": ""}',
+    ],
+)
+def test_write_connection_ids_rejects_bad_values_without_quoting_them(
+    tmp_path, monkeypatch, raw
+):
+    monkeypatch.setenv("L3_AWS_CONNECTION_IDS", raw)
+    with pytest.raises(steps.UsageError) as error:
+        steps.write_connection_ids("L3_AWS_CONNECTION_IDS", "aws", tmp_path / "c.json")
+    assert AGENT not in str(error.value) and "Bad Key" not in str(error.value)
+    assert not (tmp_path / "c.json").exists()
+
+
+def test_write_connection_ids_cli_prints_types_only(tmp_path):
+    env = {**os.environ, "L3_AWS_CONNECTION_IDS": json.dumps({"postgres": AGENT})}
     proc = subprocess.run(
         [
             sys.executable,
             str(SCRIPT),
-            "check-stack",
-            "--outputs",
-            str(_outputs(tmp_path)),
+            "write-connection-ids",
+            "--env",
+            "L3_AWS_CONNECTION_IDS",
             "--platform",
             "aws",
-            "--agent-id-env",
-            "L3_AWS_AGENT_ID",
+            "--out",
+            str(tmp_path / "c.json"),
         ],
         capture_output=True,
         text=True,
         env=env,
     )
-    assert proc.returncode == 1
-    assert "agent_id" in proc.stdout
-    assert AGENT not in proc.stdout and "2222" not in proc.stdout
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "test connections: postgres\n"
+    assert AGENT not in proc.stdout + proc.stderr
 
 
-def test_unreadable_outputs(tmp_path):
+def test_load_connection_ids_errors(tmp_path):
     with pytest.raises(steps.UsageError):
-        steps.load_outputs(tmp_path / "missing.json")
+        steps.load_connection_ids(tmp_path / "missing.json")
+    with pytest.raises(steps.UsageError):
+        steps.load_connection_ids(_connections(tmp_path, ids="x"))
+
+
+# -- Lambda image update -----------------------------------------------------------------
+
+FUNCTION = "mcd-agent-service-ab12"
+
+
+class ClientError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+class FakeLambda:
+    def __init__(self, configs, update_error=None):
+        self.configs = list(configs)
+        self.update_error = update_error
+        self.updates = []
+
+    def get_function_configuration(self, FunctionName):
+        assert FunctionName == FUNCTION
+        config = self.configs[0] if len(self.configs) == 1 else self.configs.pop(0)
+        return {
+            "FunctionArn": f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:{FUNCTION}",
+            "Environment": {"Variables": {"SECRET": "do-not-print"}},
+            **config,
+        }
+
+    def update_function_code(self, FunctionName, ImageUri):
+        if self.update_error:
+            raise self.update_error
+        self.updates.append((FunctionName, ImageUri))
+        return {"FunctionArn": f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:x"}
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+OK = {"State": "Active", "LastUpdateStatus": "Successful"}
+IN_PROGRESS = {"State": "Active", "LastUpdateStatus": "InProgress"}
+
+
+def _update_args(**overrides):
+    values = {
+        "function_env": "L3_AWS_FUNCTION_NAME",
+        "repository_env": "L3_IMAGE_REPOSITORY",
+        "tag": "1.14.9rc42",
+        "timeout": 60,
+        "poll": 5,
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+@pytest.fixture
+def lambda_env(monkeypatch):
+    monkeypatch.setenv("L3_AWS_FUNCTION_NAME", FUNCTION)
+    monkeypatch.setenv("L3_IMAGE_REPOSITORY", REPO)
+
+
+def _printed(capsys):
+    out = capsys.readouterr()
+    printed = out.out + out.err
+    for leak in (ACCOUNT, "arn:aws", "do-not-print", "amazonaws"):
+        assert leak not in printed
+    return printed
+
+
+def test_update_image_waits_for_success(lambda_env, capsys):
+    client = FakeLambda([OK, IN_PROGRESS, IN_PROGRESS, OK])
+    clock = Clock()
+    assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 0
+    assert client.updates == [(FUNCTION, f"{REPO}:1.14.9rc42")]
+    printed = _printed(capsys)
+    assert (
+        "image update to tag 1.14.9rc42: Successful, state Active after 10s" in printed
+    )
+
+
+def test_update_image_waits_for_a_previous_update_first(lambda_env, capsys):
+    client = FakeLambda([IN_PROGRESS, OK, IN_PROGRESS, OK])
+    clock = Clock()
+    assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 0
+    assert len(client.updates) == 1
+
+
+def test_update_image_failed(lambda_env, capsys):
+    failed = {
+        "State": "Active",
+        "LastUpdateStatus": "Failed",
+        "LastUpdateStatusReason": f"image arn:aws:ecr:us-east-1:{ACCOUNT}:repository/x",
+        "LastUpdateStatusReasonCode": "ImageAccessDenied",
+    }
+    client = FakeLambda([OK, failed])
+    clock = Clock()
+    assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 1
+    assert "did not succeed: Failed (ImageAccessDenied)" in _printed(capsys)
+
+
+def test_update_image_timeout(lambda_env, capsys):
+    client = FakeLambda([OK, IN_PROGRESS])
+    clock = Clock()
+    assert (
+        steps.update_function_image(
+            _update_args(timeout=30), client, clock.sleep, clock
+        )
+        == 1
+    )
+    assert "timeout after 30s" in _printed(capsys)
+
+
+def test_update_image_previous_update_never_ends(lambda_env, capsys):
+    client = FakeLambda([IN_PROGRESS])
+    clock = Clock()
+    assert (
+        steps.update_function_image(
+            _update_args(timeout=30), client, clock.sleep, clock
+        )
+        == 1
+    )
+    assert client.updates == []
+    assert "still being updated" in _printed(capsys)
+
+
+def test_update_image_failed_state_after_success(lambda_env, capsys):
+    client = FakeLambda([OK, {"State": "Failed", "LastUpdateStatus": "Successful"}])
+    clock = Clock()
+    assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 1
+
+
+def test_update_image_access_denied_prints_the_code_only(lambda_env, capsys):
+    error = ClientError(
+        "AccessDeniedException",
+        f"User arn:aws:sts::{ACCOUNT}:assumed-role/run is not authorized on {FUNCTION}",
+    )
+    client = FakeLambda([OK], update_error=error)
+    clock = Clock()
+    assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 2
+    printed = _printed(capsys)
+    assert "Lambda call failed: AccessDeniedException" in printed
+
+
+def test_update_image_needs_the_function(monkeypatch):
+    monkeypatch.delenv("L3_AWS_FUNCTION_NAME", raising=False)
+    monkeypatch.setenv("L3_IMAGE_REPOSITORY", REPO)
+    with pytest.raises(steps.UsageError):
+        steps.update_function_image(_update_args(), FakeLambda([OK]))
 
 
 # -- validate gate ---------------------------------------------------------------------
@@ -540,7 +688,7 @@ def test_unreadable_outputs(tmp_path):
 
 def _validate_args(tmp_path, requested, **overrides):
     values = {
-        "outputs": _outputs(tmp_path),
+        "connections": _connections(tmp_path),
         "requested": requested,
         "report": tmp_path / "report.json",
         "mc_check": ROOT / "scripts" / "layer3" / "mc_check.py",
@@ -585,7 +733,7 @@ def test_validate_runs_mc_check_on_the_intersection(tmp_path, capsys):
     assert command[2:] == [
         "validate",
         "--connection-ids",
-        f"{args.outputs}:connection_ids.value",
+        f"{args.connections}:connection_ids",
         "--types",
         "sql-server,postgres",
         "--report",
@@ -652,7 +800,7 @@ def test_validate_warn_fails_with_fail_on_warn(tmp_path, capsys):
 
 def test_validate_without_connection_ids(tmp_path):
     args = _validate_args(tmp_path, "all")
-    _outputs(tmp_path, connection_ids="x")  # rewrites args.outputs
+    _connections(tmp_path, ids="x")  # rewrites args.connections
     with pytest.raises(steps.UsageError):
         steps.validate(args, Runner([]), lambda s: None)
 
@@ -665,8 +813,8 @@ def test_validate_cli_with_a_stub_mc_check(tmp_path):
             sys.executable,
             str(SCRIPT),
             "validate",
-            "--outputs",
-            str(_outputs(tmp_path)),
+            "--connections",
+            str(_connections(tmp_path)),
             "--requested",
             "sql-server",
             "--report",

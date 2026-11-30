@@ -222,11 +222,16 @@ def test_layer3_jobs_never_expose_logs(job):
         "cat ",
     ):
         assert forbidden not in body, forbidden
-    # every terraform call goes through ci_steps.py quiet
-    for line in body.splitlines():
-        if re.search(r"\bterraform -chdir", line):
-            assert "-- terraform" in line, line
     assert body.count("-- docker push") == body.count("docker push")
+
+
+def test_layer3_run_has_no_terraform_and_no_raw_aws_calls():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    assert "terraform" not in body.lower()
+    assert not re.search(r"^\s*aws ", body, flags=re.M)
+    assert body.count("ci_steps.py update-image") == 2
+    # the release digest is checked before the reset
+    assert body.index("verify-release") < body.index("Reset the agent")
 
 
 def test_layer3_run_releases_the_lease_always():
@@ -238,9 +243,13 @@ def test_layer3_run_releases_the_lease_always():
 
 
 def test_context_variables_are_documented():
-    body = CONTINUE.read_text()
+    config = CONTINUE.read_text()
+    body = _job(config, "layer3-build-push") + _job(config, "layer3-run")
+    body += config[
+        config.index("# layer3:begin aws") : config.index("# layer3:end aws")
+    ]
     docs = (ROOT / "docs" / "layer3.md").read_text()
-    names = set(re.findall(r"\b((?:L3|MCD_DEFAULT|TF_TOKEN)_[A-Za-z0-9_]+)\b", body))
+    names = set(re.findall(r"\b((?:L3|MCD_API|AWS_REGION)_?[A-Za-z0-9_]*)\b", body))
     names -= {
         "L3_DIR",
         "L3_PY",

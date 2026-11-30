@@ -18,14 +18,6 @@ parameters:
     description: Connection types to validate on the Layer 3 test agents, csv; "all" = every type with a test connection
     type: string
     default: ""
-  layer3_terraform_version:
-    description: Terraform CLI of the Layer 3 run job (the stacks need >= 1.11)
-    type: string
-    default: "1.12.2"
-  layer3_terraform_sha256:
-    description: sha256 of terraform_<version>_linux_amd64.zip from releases.hashicorp.com
-    type: string
-    default: "1eaed12ca41fcfe094da3d76a7e9aa0639ad3409c43be0103ee9f5a1ff4b7437"
 
 orbs:
   aws-cli: circleci/aws-cli@4.1.3
@@ -406,10 +398,12 @@ jobs:
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
   # its connections through Monte Carlo. Only on org feature branches with a packaging change,
   # and only while the setup's layer3_enabled parameter is true; not part of build-ok.
+  # No Terraform: the run job points the test agent's Lambda function at the release image
+  # (reset) and then the branch image (upgrade) with UpdateFunctionCode.
   # The logs and artifacts of this repo are public: account ids, ARNs, agent and connection
-  # ids must never reach them. So: no `set -x`, no `terraform plan`, terraform and docker
-  # output only in files under .l3/ (never stored as artifacts or workspace), printed as
-  # summary lines or redacted `Error:` blocks by scripts/layer3/ci_steps.py.
+  # ids must never reach them. So: no `set -x`; docker output only in files under .l3/ (never
+  # stored as artifacts or workspace), and AWS responses never printed: scripts/layer3/ci_steps.py
+  # prints summary lines, statuses, error codes or redacted `ERROR:` lines.
   layer3-build-push:
     machine:
       image: ubuntu-2204:current
@@ -501,7 +495,7 @@ jobs:
         type: enum
         enum: ["aws"]
       run_role_env:
-        description: Context variable with the run role ARN (lease items, image-only apply)
+        description: Context variable with the run role ARN (lease items, image updates of the test function)
         type: string
       image_repository_env:
         description: Context variable with the Layer 3 image repository, without a tag
@@ -513,19 +507,30 @@ jobs:
       agent_id_env:
         description: Context variable with the test agent's Monte Carlo id (the lease key)
         type: string
-      stack_dir_env:
-        description: Context variable with the test agent stack's folder in the stack repository
+      function_env:
+        description: Context variable with the test agent's Lambda function name
         type: string
-      stack_ref:
-        description: Branch of the stack repository to apply
+      connection_ids_env:
+        description: Context variable with the test agent's connections, a JSON map of connection type to id
         type: string
-        default: main
+      update_timeout:
+        description: Seconds to wait for each image update of the function
+        type: integer
+        default: 600
+      health_initial_wait:
+        description: Seconds to wait after the upgrade before the first health poll
+        type: integer
+        default: 0
+      health_timeout:
+        description: Seconds to keep polling health for the branch version
+        type: integer
+        default: 600
       fail_on_warn:
         description: "Fail the gate when a connection ends WARN (default: only FAIL fails)"
         type: boolean
         default: false
       validate_attempts:
-        description: Validation runs before a FAIL fails the job (IAM changes take minutes to apply)
+        description: Validation runs before a FAIL fails the job (a just-updated agent can fail for minutes)
         type: integer
         default: 3
       validate_retry_wait:
@@ -535,42 +540,37 @@ jobs:
     environment:
       L3_DIR: .l3
       L3_PY: /tmp/l3-venv/bin/python
-      TF_IN_AUTOMATION: "1"
-      TF_INPUT: "0"
     steps:
       - checkout
       - generate-version-number-dev
       - layer3-release-version
       - run:
-          name: Install Python deps and Terraform << pipeline.parameters.layer3_terraform_version >>
+          name: Check the context and install boto3
           command: |
-            mkdir -p "$L3_DIR" /tmp/l3-bin
-            for name in L3_LEASE_TABLE TF_TOKEN_app_terraform_io MCD_DEFAULT_API_ID MCD_DEFAULT_API_TOKEN \
-                L3_STACK_REPO L3_STACK_DEPLOY_KEY << parameters.run_role_env >> << parameters.image_repository_env >> \
-                << parameters.agent_id_env >> << parameters.stack_dir_env >>; do
+            mkdir -p "$L3_DIR"
+            for name in L3_LEASE_TABLE MCD_API_ID MCD_API_TOKEN << parameters.run_role_env >> \
+                << parameters.image_repository_env >> << parameters.agent_id_env >> \
+                << parameters.function_env >> << parameters.connection_ids_env >>; do
               if [ -z "$(printenv "$name" || true)" ]; then echo "$name is not set (context apollo-agent-layer3)"; exit 1; fi
             done
             {
               echo "export L3_IMAGE_REPOSITORY='$(printenv << parameters.image_repository_env >>)'"
               echo "export L3_AGENT_ID='$(printenv << parameters.agent_id_env >>)'"
-              echo "export L3_STACK=\"\$L3_DIR/stack/$(printenv << parameters.stack_dir_env >>)\""
-              echo 'export PATH="/tmp/l3-bin:$PATH"'
             } >> "$BASH_ENV"
             python3 -m venv /tmp/l3-venv
             "$L3_PY" -m pip install --no-cache-dir --quiet "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
-            version=<< pipeline.parameters.layer3_terraform_version >>
-            curl -fsSL -o /tmp/terraform.zip "https://releases.hashicorp.com/terraform/${version}/terraform_${version}_linux_amd64.zip"
-            echo "<< pipeline.parameters.layer3_terraform_sha256 >>  /tmp/terraform.zip" | sha256sum -c -
-            python3 -m zipfile -e /tmp/terraform.zip /tmp/terraform-unzip
-            install -m 0755 /tmp/terraform-unzip/terraform /tmp/l3-bin/terraform
-            /tmp/l3-bin/terraform version | head -1
+      - run:
+          name: Write the test connection ids (file only)
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py write-connection-ids --env << parameters.connection_ids_env >> \
+              --platform << parameters.platform >> --out "$L3_DIR/connections.json"
       - when:
           condition:
             equal: [aws, << parameters.platform >>]
           steps:
             - run:
                 name: Assume the run role (CircleCI OIDC)
-                # Long enough for the lease wait (45m), two applies, health and validation.
+                # Long enough for the lease wait (45m), two image updates, health and validation.
                 command: |
                   "$L3_PY" scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.run_role_env >>" \
                     --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
@@ -591,23 +591,6 @@ jobs:
             if [ -e "$L3_DIR/released" ]; then exit 0; fi
             exit $rc
       - run:
-          name: Fetch the test agent stack
-          command: |
-            key=$(mktemp)
-            printf '%s' "$L3_STACK_DEPLOY_KEY" | base64 -d > "$key"
-            export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-            git clone --quiet --depth 1 --filter=blob:none --sparse --branch "<< parameters.stack_ref >>" \
-              "$L3_STACK_REPO" "$L3_DIR/stack"
-            git -C "$L3_DIR/stack" sparse-checkout set "$(printenv << parameters.stack_dir_env >>)"
-            rm -f "$key"
-            echo "stack at commit $(git -C "$L3_DIR/stack" rev-parse --short HEAD)"
-            test -f "$L3_STACK/variables.tf"
-      - run:
-          name: Terraform init
-          command: |
-            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/init.log" \
-              -- terraform -chdir="$L3_STACK" init -input=false -no-color -lockfile=readonly
-      - run:
           # Any branch can push with the build role: never reset the agent to a release tag that
           # is not Docker Hub's published image (same manifest digest).
           name: Check the release image is the published one
@@ -617,45 +600,33 @@ jobs:
       - layer3-lease-check
       - run:
           name: Reset the agent to the latest release image
-          no_output_timeout: 30m
+          no_output_timeout: 20m
           command: |
-            echo "agent image tag -> $L3_RELEASE"
-            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/apply-reset.log" \
-              -- terraform -chdir="$L3_STACK" apply -auto-approve -input=false -no-color -lock-timeout=10m \
-              -var "agent_image=$L3_IMAGE_REPOSITORY:$L3_RELEASE"
+            "$L3_PY" scripts/layer3/ci_steps.py update-image --function-env << parameters.function_env >> \
+              --repository-env L3_IMAGE_REPOSITORY --tag "$L3_RELEASE" --timeout << parameters.update_timeout >>
       - layer3-lease-check
       - run:
           name: Upgrade the agent to the branch image
-          no_output_timeout: 30m
+          no_output_timeout: 20m
           command: |
-            echo "agent image tag -> $NEXT_VERSION"
-            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/apply-upgrade.log" \
-              -- terraform -chdir="$L3_STACK" apply -auto-approve -input=false -no-color -lock-timeout=10m \
-              -var "agent_image=$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
-      - run:
-          name: Read the stack outputs (file only)
-          command: |
-            "$L3_PY" scripts/layer3/ci_steps.py quiet --log "$L3_DIR/output.log" --stdout "$L3_DIR/out.json" \
-              -- terraform -chdir="$L3_STACK" output -json -no-color
-            "$L3_PY" scripts/layer3/ci_steps.py check-stack --outputs "$L3_DIR/out.json" --platform << parameters.platform >> \
-              --agent-id-env << parameters.agent_id_env >> --image-repository-env << parameters.image_repository_env >>
+            "$L3_PY" scripts/layer3/ci_steps.py update-image --function-env << parameters.function_env >> \
+              --repository-env L3_IMAGE_REPOSITORY --tag "$NEXT_VERSION" --timeout << parameters.update_timeout >>
       - layer3-lease-check
       - run:
           name: Agent health (expect the branch version, build and image)
           no_output_timeout: 20m
           command: |
-            export MCD_API_ID="$MCD_DEFAULT_API_ID" MCD_API_TOKEN="$MCD_DEFAULT_API_TOKEN"
-            wait=$("$L3_PY" scripts/layer3/ci_steps.py output --outputs "$L3_DIR/out.json" --name health_initial_wait_seconds)
-            timeout=$("$L3_PY" scripts/layer3/ci_steps.py output --outputs "$L3_DIR/out.json" --name health_timeout_seconds)
+            # platform_info.image is the function's live ImageUri (the agent's GetFunction),
+            # so it reflects the update above.
             "$L3_PY" scripts/layer3/mc_check.py health --agent-id "$L3_AGENT_ID" --expect-version "$NEXT_VERSION" \
-              --expect-build << pipeline.number >> --expect-image-tag "$NEXT_VERSION" --initial-wait "$wait" --timeout "$timeout"
+              --expect-build << pipeline.number >> --expect-image-tag "$NEXT_VERSION" \
+              --initial-wait << parameters.health_initial_wait >> --timeout << parameters.health_timeout >>
       - layer3-lease-check
       - run:
           name: Validate connections (gate)
           no_output_timeout: 30m
           command: |
-            export MCD_API_ID="$MCD_DEFAULT_API_ID" MCD_API_TOKEN="$MCD_DEFAULT_API_TOKEN"
-            "$L3_PY" scripts/layer3/ci_steps.py validate --outputs "$L3_DIR/out.json" \
+            "$L3_PY" scripts/layer3/ci_steps.py validate --connections "$L3_DIR/connections.json" \
               --requested "<< pipeline.parameters.layer3_connection_types >>" --report "$L3_DIR/report.json" \
               --attempts << parameters.validate_attempts >> --retry-wait << parameters.validate_retry_wait >> \
               <<# parameters.fail_on_warn >>--fail-on-warn<</ parameters.fail_on_warn >>
@@ -1041,7 +1012,8 @@ workflows:
           image_variant: lambda
           image_repository_env: L3_AWS_ECR_REPOSITORY
           agent_id_env: L3_AWS_AGENT_ID
-          stack_dir_env: L3_AWS_STACK_DIR
+          function_env: L3_AWS_FUNCTION_NAME
+          connection_ids_env: L3_AWS_CONNECTION_IDS
           # Gate: only FAIL fails; set true to fail on WARN as well.
           fail_on_warn: false
           context:

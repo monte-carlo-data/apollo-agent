@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """Steps of the Layer 3 CircleCI jobs that must keep account details out of the public log.
 
-Stdlib only, Python >= 3.9: the build job runs it with the machine image's Python, the run
-job with the bare CI Python. The CircleCI logs of this repo are public, so:
+Python >= 3.9, stdlib only except `update-image` (boto3) and `verify-release` (boto3 when
+installed, else the AWS CLI): the build job runs it with the machine image's Python, the run
+job in a venv with boto3. The CircleCI logs of this repo are public, so:
 
     assume-role   exchange $CIRCLE_OIDC_TOKEN_V2 for role credentials (STS
                   AssumeRoleWithWebIdentity) and append them as exports to an env file
                   ($BASH_ENV). Prints the expiry only, never the role ARN or credentials.
-    quiet         run a command (terraform, docker push) with its output in a log file.
-                  On success print only the summary lines; on failure only the
-                  terraform `Error:` blocks, redacted. `--stdout` sends stdout to its own
-                  file (for `terraform output -json`).
+    quiet         run a command (docker) with its output in a log file. On success print
+                  only the summary lines; on failure only the `Error:`/`ERROR:` blocks,
+                  redacted. `--stdout` sends stdout to its own file.
     redact        copy stdin to stdout through the redaction filter.
-    output        print one non-identifying output of `terraform output -json`.
-    check-stack   compare the stack's outputs with the context, printing no values.
+    write-connection-ids   write the context's connection id map to a file for
+                  mc_check.py, printing only the connection types.
+    update-image  point the test agent's Lambda function at an image tag
+                  (UpdateFunctionCode) and wait for the update; prints statuses only.
     mirror-release   copy the published release manifest into the Layer 3 repository
                   (same digest) unless the tag is there, then check its digest.
     verify-release   check the repository's release tag is the published image.
     validate      the validation gate: mc_check.py validate over the requested connection
-                  types the stack has a test connection for, retried after a wait while it
-                  reports FAIL (IAM changes of an apply take a couple of minutes to apply).
+                  types the agent has a test connection for, retried after a wait while it
+                  reports FAIL (a just-updated agent can fail for a few minutes).
 
 Exit codes: 0 ok, 1 gate failed / mismatch, 2 usage or AWS error; `quiet` exits with the
 command's code.
@@ -50,13 +52,6 @@ MC_FAIL = 1
 MC_NOTHING_VALIDATED = 7
 
 ALL_TYPES = "all"
-# Outputs `output` may print: none identifies an account, agent, deployment or connection.
-PRINTABLE_OUTPUTS = (
-    "platform",
-    "image_variant",
-    "health_initial_wait_seconds",
-    "health_timeout_seconds",
-)
 DEFAULT_SUMMARY = (
     r"^(Apply complete!|No changes\.|Terraform has been successfully initialized!)"
 )
@@ -318,50 +313,137 @@ def assume_role(args: argparse.Namespace, opener: Any = None) -> int:
 
 
 # ---------------------------------------------------------------------------------------
-# terraform outputs
+# connection ids (from the context, not printed)
 
 
 class UsageError(Exception):
     pass
 
 
-def load_outputs(path: Path) -> dict[str, Any]:
-    """`terraform output -json`: {name: {"value": ..., "sensitive": ..., "type": ...}}."""
+_TYPE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def parse_connection_ids(raw: str) -> dict[str, str]:
+    """A JSON map of REST v2 connection type -> connection id. Errors never quote values."""
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise UsageError("connection ids are not valid JSON") from None
+    if not isinstance(data, dict) or not data:
+        raise UsageError("connection ids must be a non-empty JSON object")
+    bad = [
+        k if isinstance(k, str) and _TYPE.match(k) else "<invalid key>"
+        for k, v in data.items()
+        if not (isinstance(k, str) and _TYPE.match(k) and isinstance(v, str) and v)
+    ]
+    if bad:
+        raise UsageError(
+            f"connection ids: bad entries for {', '.join(sorted(set(bad)))}"
+        )
+    return data
+
+
+def write_connection_ids(env_name: str, platform: str, out: Path) -> list[str]:
+    """Write {"platform", "connection_ids"} for mc_check.py (owner-only); return the types."""
+    raw = os.environ.get(env_name, "")
+    if not raw:
+        raise UsageError(f"{env_name} is not set (context apollo-agent-layer3?)")
+    ids = parse_connection_ids(raw)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with _private_file(out) as handle:
+        json.dump({"platform": platform, "connection_ids": ids}, handle)
+    return sorted(ids)
+
+
+def load_connection_ids(path: Path) -> dict[str, str]:
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as error:
         raise UsageError(f"cannot read {path}: {type(error).__name__}") from None
-    if not isinstance(data, dict):
-        raise UsageError(f"{path} is not a terraform output -json object")
-    return {
-        name: item.get("value") if isinstance(item, dict) else None
-        for name, item in data.items()
-    }
+    ids = data.get("connection_ids") if isinstance(data, dict) else None
+    if not isinstance(ids, dict):
+        raise UsageError(f"{path} has no connection_ids map")
+    return ids
 
 
-def output_value(path: Path, name: str) -> str:
-    if name not in PRINTABLE_OUTPUTS:
-        raise UsageError(f"{name} is not one of {', '.join(PRINTABLE_OUTPUTS)}")
-    value = load_outputs(path).get(name)
-    if value is None or isinstance(value, (dict, list)):
-        raise UsageError(f"output {name} is missing or not a scalar")
-    return str(value)
+# ---------------------------------------------------------------------------------------
+# Lambda image update (the reset and the upgrade): UpdateFunctionCode on the test agent's
+# function, then wait for LastUpdateStatus. Only statuses and error codes are printed:
+# Lambda responses hold the function ARN, role, environment and image URI.
 
 
-def check_stack(
-    path: Path, platform: str, expected: dict[str, str | None]
-) -> list[str]:
-    """Names of outputs that differ from the expected values (values never printed)."""
-    outputs = load_outputs(path)
-    problems = []
-    if outputs.get("platform") != platform:
-        problems.append("platform")
-    for name, value in expected.items():
-        if value is not None and outputs.get(name) != value:
-            problems.append(name)
-    if not isinstance(outputs.get("connection_ids"), dict):
-        problems.append("connection_ids")
-    return problems
+def _client_error_code(error: Exception) -> str:
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        return str(response.get("Error", {}).get("Code") or type(error).__name__)
+    return type(error).__name__
+
+
+def wait_function_updated(
+    client: Any,
+    function: str,
+    timeout: int,
+    poll: int,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[bool, str]:
+    """(done, status) once LastUpdateStatus leaves InProgress, or (False, "timeout")."""
+    deadline = clock() + timeout
+    while True:
+        config = client.get_function_configuration(FunctionName=function)
+        status = config.get("LastUpdateStatus") or "Successful"
+        state = config.get("State") or "Active"
+        if status == "Successful" and state != "Pending":
+            return state != "Failed", f"{status}, state {state}"
+        if status == "Failed":
+            reason = config.get("LastUpdateStatusReasonCode") or "no reason code"
+            return False, f"Failed ({reason})"
+        if clock() >= deadline:
+            return False, f"timeout after {timeout}s ({status}, state {state})"
+        sleep(poll)
+
+
+def update_function_image(
+    args: argparse.Namespace,
+    client: Any = None,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    function = os.environ.get(args.function_env, "")
+    if not function:
+        raise UsageError(
+            f"{args.function_env} is not set (context apollo-agent-layer3?)"
+        )
+    image = f"{_repository(args)}:{args.tag}"
+    if client is None:
+        import boto3  # type: ignore[import-not-found]
+
+        client = boto3.client("lambda")
+    started = clock()
+    try:
+        # A previous update still in progress makes UpdateFunctionCode fail with a conflict.
+        done, status = wait_function_updated(
+            client, function, args.timeout, args.poll, sleep, clock
+        )
+        if not done and status.startswith("timeout"):
+            print(f"the function is still being updated: {status}")
+            return EXIT_FAIL
+        print(f"updating the test agent's image to tag {args.tag}")
+        client.update_function_code(FunctionName=function, ImageUri=image)
+        done, status = wait_function_updated(
+            client, function, args.timeout, args.poll, sleep, clock
+        )
+    except (
+        Exception
+    ) as error:  # botocore ClientError / BotoCoreError; never print the message
+        print(f"Lambda call failed: {_client_error_code(error)}")
+        return EXIT_USAGE
+    elapsed = int(clock() - started)
+    if not done:
+        print(f"image update to tag {args.tag} did not succeed: {status}")
+        return EXIT_FAIL
+    print(f"image update to tag {args.tag}: {status} after {elapsed}s")
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------------------------------
@@ -397,9 +479,7 @@ def validate(
     runner: Callable[[list[str]], int] | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> int:
-    connection_ids = load_outputs(args.outputs).get("connection_ids")
-    if not isinstance(connection_ids, dict):
-        raise UsageError(f"{args.outputs} has no connection_ids map")
+    connection_ids = load_connection_ids(args.connections)
     requested = parse_csv(args.requested)
     types = types_to_validate(requested, connection_ids)
     uncovered = [t for t in requested if t != ALL_TYPES and t not in connection_ids]
@@ -419,7 +499,7 @@ def validate(
         str(args.mc_check),
         "validate",
         "--connection-ids",
-        f"{args.outputs}:connection_ids.value",
+        f"{args.connections}:connection_ids",
         "--types",
         ",".join(types),
         "--report",
@@ -435,7 +515,7 @@ def validate(
             what = "FAIL" if code == MC_FAIL else "nothing validated"
             print(
                 f"attempt {attempt}/{args.attempts}: {what}; retrying in "
-                f"{args.retry_wait}s (an apply's IAM changes take a few minutes)"
+                f"{args.retry_wait}s (a just-updated agent can fail for a few minutes)"
             )
             sleep(args.retry_wait)
     if code == MC_FAIL:
@@ -742,17 +822,19 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
     sub.add_parser("redact", help="stdin -> stdout through the redaction filter")
 
-    p = sub.add_parser("output", help="print one non-identifying terraform output")
-    p.add_argument("--outputs", required=True, type=Path)
-    p.add_argument("--name", required=True, choices=PRINTABLE_OUTPUTS)
-
-    p = sub.add_parser("check-stack", help="compare outputs with the context")
-    p.add_argument("--outputs", required=True, type=Path)
-    p.add_argument("--platform", required=True)
-    p.add_argument("--agent-id-env", help="env var with the expected agent_id")
-    p.add_argument(
-        "--image-repository-env", help="env var with the expected repository"
+    p = sub.add_parser(
+        "write-connection-ids", help="context JSON map -> file for mc_check.py"
     )
+    p.add_argument("--env", required=True, help="env var holding the JSON map")
+    p.add_argument("--platform", required=True)
+    p.add_argument("--out", required=True, type=Path)
+
+    p = sub.add_parser("update-image", help="point the test function at an image tag")
+    p.add_argument("--function-env", required=True, help="env var: function name")
+    p.add_argument("--repository-env", required=True, help="env var: <registry>/<name>")
+    p.add_argument("--tag", required=True)
+    p.add_argument("--timeout", type=positive_int, default=600)
+    p.add_argument("--poll", type=positive_int, default=5)
 
     for name, help_ in (
         ("mirror-release", "mirror the release image (build job)"),
@@ -772,7 +854,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
             p.add_argument("--log", required=True, type=Path)
 
     p = sub.add_parser("validate", help="the validation gate")
-    p.add_argument("--outputs", required=True, type=Path)
+    p.add_argument(
+        "--connections", required=True, type=Path, help="write-connection-ids output"
+    )
     p.add_argument("--requested", required=True, help=f"csv of types, or '{ALL_TYPES}'")
     p.add_argument("--report", required=True, type=Path)
     p.add_argument(
@@ -798,26 +882,12 @@ def main(argv: list[str] | None = None) -> int:
             for line in sys.stdin:
                 sys.stdout.write(redact(line))
             return EXIT_OK
-        if args.command == "output":
-            print(output_value(args.outputs, args.name))
+        if args.command == "write-connection-ids":
+            types = write_connection_ids(args.env, args.platform, args.out)
+            print(f"test connections: {', '.join(types)}")
             return EXIT_OK
-        if args.command == "check-stack":
-            expected = {
-                "agent_id": (
-                    os.environ.get(args.agent_id_env) if args.agent_id_env else None
-                ),
-                "image_repository": (
-                    os.environ.get(args.image_repository_env)
-                    if args.image_repository_env
-                    else None
-                ),
-            }
-            problems = check_stack(args.outputs, args.platform, expected)
-            if problems:
-                print(f"stack outputs do not match the context: {', '.join(problems)}")
-                return EXIT_FAIL
-            print("stack outputs match the context")
-            return EXIT_OK
+        if args.command == "update-image":
+            return update_function_image(args)
         if args.command == "mirror-release":
             return mirror_release(args)
         if args.command == "verify-release":
