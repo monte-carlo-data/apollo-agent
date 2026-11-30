@@ -90,13 +90,14 @@ def _run(monkeypatch, capsys, output: str) -> list[str]:
 def test_main_explains_import_failure(monkeypatch, capsys):
     out = _run(monkeypatch, capsys, IMPORT_FAILED)
     assert out[-1] == upgrade_failure.IMPORT_FAILED
-    text = "\n".join(out[:-1])
-    marker = [line for line in out if "golden-agent-import-failed" in line]
-    assert len(marker) == 1
-    assert "mirror.gcr.io" in text
+    # The whole message, exactly as written in the script.
+    assert out[:-1] == upgrade_failure.EXPLANATION.splitlines()
+    assert out[0].startswith("golden-agent-import-failed: ")
+    assert sum("golden-agent-import-failed" in line for line in out) == 1
     # What the reader must know: a rerun is useless, a new build is the way out.
+    text = "\n".join(out[:-1])
     assert "Rerunning this job cannot help" in text
-    assert "new build" in text
+    assert "A new build is needed" in text
 
 
 @pytest.mark.parametrize(
