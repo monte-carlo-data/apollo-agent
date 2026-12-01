@@ -32,6 +32,11 @@ _BASE = (
     "https://management.azure.com/subscriptions/sub%20id/resourceGroups/rg"
     "/providers/Microsoft.DataFactory/factories/adf"
 )
+_BACKSLASH_URL = "https://evil.example.com\\@management.azure.com/subscriptions/x"
+_OUTSIDE_FACTORY_URL = (
+    "https://management.azure.com/subscriptions/other/resourceGroups/rg"
+    "/providers/Microsoft.Storage/storageAccounts/a/listKeys?api-version=2023-01-01"
+)
 
 
 def _operation(url: str) -> dict:
@@ -131,6 +136,8 @@ class TestAzureDataFactoryProxyClient(TestCase):
             "http://management.azure.com/x?sig=secret",
             "https://management.azure.com:8443/x",
             "//evil.example.com/x",
+            _BACKSLASH_URL,
+            _OUTSIDE_FACTORY_URL,
         ):
             with self.subTest(url=url):
                 mock_request, response = self._run(url)
@@ -138,6 +145,62 @@ class TestAzureDataFactoryProxyClient(TestCase):
                 self.assertNotIn(ATTRIBUTE_NAME_RESULT, response.result)
                 self.assertNotIn("secret", str(response.result))
         mock_app_cls.return_value.acquire_token_for_client.assert_not_called()
+
+    @patch(_MSAL_SP)
+    def test_next_link_case_insensitive_under_factory_allowed(self, mock_app_cls):
+        mock_app_cls.return_value.acquire_token_for_client.return_value = {
+            "access_token": "t"
+        }
+        next_link = (
+            _BASE.replace("resourceGroups", "resourcegroups")
+            + "/pipelines?api-version=2018-06-01&$skiptoken=abc"
+        )
+        mock_request, _ = self._run(next_link)
+        self.assertEqual(next_link, mock_request.call_args[0][1])
+        self.assertEqual(
+            "Bearer t", mock_request.call_args[1]["headers"]["Authorization"]
+        )
+
+    @patch(_MSAL_SP)
+    def test_auth_header_only_inside_factory(self, mock_app_cls):
+        mock_app = mock_app_cls.return_value
+        mock_app.acquire_token_for_client.return_value = {"access_token": "t"}
+        client = AzureDataFactoryProxyClient(credentials={"connect_args": _CREDS})
+        for url in (
+            "https://evil.example.com/x",
+            _BACKSLASH_URL,
+            _OUTSIDE_FACTORY_URL,
+        ):
+            with self.subTest(url=url):
+                headers: dict = {}
+                client._attach_auth_header(headers, url)
+                self.assertEqual({}, headers)
+        mock_app.acquire_token_for_client.assert_not_called()
+        headers = {}
+        client._attach_auth_header(headers, f"{_BASE}/pipelines?api-version=2018-06-01")
+        self.assertEqual({"Authorization": "Bearer t"}, headers)
+
+    @patch("apollo.integrations.http.http_proxy_client.safety_policy")
+    @patch(_MSAL_SP)
+    def test_download_bytes_never_sends_token_outside_factory(
+        self, mock_app_cls, _mock_safety
+    ):
+        mock_app = mock_app_cls.return_value
+        mock_app.acquire_token_for_client.return_value = {"access_token": "t"}
+        client = AzureDataFactoryProxyClient(credentials={"connect_args": _CREDS})
+        for url in (_BACKSLASH_URL, _OUTSIDE_FACTORY_URL):
+            with self.subTest(url=url):
+                mock_response = create_autospec(Response)
+                mock_response.status_code = 200
+                mock_response.iter_content.return_value = [b"x"]
+                with patch("requests.get", return_value=mock_response) as mock_get:
+                    try:
+                        client.download_bytes(url, no_auth=False)
+                    except Exception:  # raising before sending is also acceptable
+                        pass
+                for call in mock_get.call_args_list:
+                    self.assertNotIn("Authorization", call[1].get("headers", {}))
+        mock_app.acquire_token_for_client.assert_not_called()
 
     @patch(_MSAL_SP)
     def test_dot_segments_rejected(self, mock_app_cls):

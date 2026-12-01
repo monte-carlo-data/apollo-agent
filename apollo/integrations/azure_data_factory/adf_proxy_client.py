@@ -1,5 +1,5 @@
 from typing import Any, Dict, Optional
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
 import msal
 
@@ -8,11 +8,13 @@ from apollo.integrations.http.relative_path import (
     has_dot_segment,
     validate_relative_rest_path,
 )
-from apollo.integrations.powerbi.msal_auth import raise_for_msal_response
+from apollo.integrations.powerbi.msal_auth import (
+    _AUTHORITY_URL_PREFIX,
+    raise_for_msal_response,
+)
 
 ARM_HOST = "management.azure.com"
 ARM_SCOPE = "https://management.azure.com/.default"
-_AUTHORITY_URL_PREFIX = "https://login.microsoftonline.com/"
 _REQUIRED_FIELDS = (
     "tenant_id",
     "client_id",
@@ -28,8 +30,8 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
     Azure Data Factory proxy client.
 
     The DC sends paths relative to the factory (or Azure's absolute ``nextLink``); the agent
-    builds the URL and attaches an ARM token acquired per request, so the service principal
-    never leaves the agent.
+    builds the URL and attaches the ARM token, so the service principal never leaves the
+    agent. The token is only attached for URLs inside the factory.
     """
 
     def __init__(self, credentials: Optional[Dict], **kwargs: Any):  # noqa
@@ -56,27 +58,29 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
     def do_request(self, url: str, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         return super().do_request(self._resolve_url(url), *args, **kwargs)
 
+    def _in_factory(self, url: str) -> bool:
+        # Raw-string check: parsers disagree on `\\` and similar, so never trust a parsed host.
+        return (
+            "\\" not in url
+            and url.lower().startswith(f"{self._factory_url.lower()}/")
+            and not has_dot_segment(urlsplit(url).path)
+        )
+
     def _resolve_url(self, url: str) -> str:
         parsed = urlparse(url)
         if not parsed.scheme and not parsed.netloc:
             path = f"/{url.lstrip('/')}"
             validate_relative_rest_path(path)
             return f"{self._factory_url}{path}"
-        if (
-            has_dot_segment(parsed.path)
-            or parsed.scheme != "https"
-            or (parsed.hostname or "").lower() != ARM_HOST
-            or parsed.port not in (None, 443)
-        ):
+        if not self._in_factory(url):
             # Never echo the URL: nextLinks and foreign URLs can carry tokens.
             raise ValueError(
-                f"Azure Data Factory requests must target https://{ARM_HOST}"
+                "Azure Data Factory requests must target the configured factory"
             )
         return url
 
     def _attach_auth_header(self, headers: Dict, url: Optional[str] = None) -> None:
-        host = urlparse(url).hostname if url else None
-        if (host or "").lower() == ARM_HOST:
+        if url and self._in_factory(url):
             headers["Authorization"] = f"Bearer {self._acquire_token()}"
 
     def _acquire_token(self) -> str:
@@ -87,7 +91,7 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
                 client_credential=self._client_secret,
                 authority=f"{_AUTHORITY_URL_PREFIX}{self._tenant_id}",
             )
-        # Every request asks MSAL, whose in-memory cache returns the token until it nears expiry.
+        # MSAL's in-memory cache reuses the token for this client instance's lifetime.
         response = app.acquire_token_for_client(scopes=[ARM_SCOPE])
         raise_for_msal_response(response)
         assert response is not None

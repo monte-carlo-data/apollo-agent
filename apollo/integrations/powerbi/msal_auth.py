@@ -1,4 +1,7 @@
-"""Microsoft identity platform (MSAL) token acquisition for the Power BI connection.
+"""Shared MSAL helpers (``acquire_token``, ``raise_for_msal_response``, the authority prefix).
+
+Used by Power BI and the Azure Data Factory client; ADF keeps one ConfidentialClientApplication
+per client instead of calling ``acquire_token``.
 
 The Power BI agent connection talks to two Azure-AD-protected hosts using the *same*
 service-principal / primary-user credentials but *different* token audiences (scopes):
@@ -8,8 +11,7 @@ service-principal / primary-user credentials but *different* token audiences (sc
 
 A single minted token can only carry one audience, so the proxy client selects the scope per
 request by destination host and mints/caches a token per scope via :class:`PowerBiTokenProvider`.
-The scope-parameterized :func:`acquire_token` is the single home for the MSAL acquisition logic
-(both auth modes, any Azure-AD audience).
+The scope-parameterized :func:`acquire_token` handles both auth modes and any Azure-AD audience.
 """
 
 from typing import Dict, List, Optional, Tuple

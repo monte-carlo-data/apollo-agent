@@ -1,12 +1,13 @@
 """Shared relative-path validation for REST-passthrough proxy clients.
 
-Several proxy clients (Snowflake's ``execute_rest_request``, Salesforce Data
-Cloud's ``ssot_get``) accept a caller-supplied ``path`` that they append to a
-connection-owned host and call with a connection-owned credential (a session
-token or a minted OAuth token). If ``path`` were allowed to carry its own
-scheme or host, the credential would be sent to an attacker-controlled
-destination instead of the connection's own host. ``validate_relative_rest_path``
-is the single place that check lives, so both callers enforce the same rules.
+The Snowflake, Salesforce Data Cloud and Azure Data Factory proxy clients
+accept a caller-supplied ``path`` that they append to a connection-owned host
+and call with a connection-owned credential. If ``path`` could carry its own
+scheme or host, the credential would go to an attacker-controlled destination.
+``.``/``..`` segments (plain or percent-encoded) are rejected too, so an
+appended path can't climb out of its prefix; ``has_dot_segment`` is the shared
+helper for that. ``validate_relative_rest_path`` is the single place these
+checks live, so all callers enforce the same rules.
 """
 
 import urllib.parse
