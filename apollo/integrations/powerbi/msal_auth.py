@@ -95,7 +95,7 @@ def _service_principal_token(
         authority=authority,
     )
     response = app.acquire_token_for_client(scopes=scopes)
-    _raise_for_response(response)
+    raise_for_msal_response(response)
     assert response is not None
     return response["access_token"]
 
@@ -118,12 +118,12 @@ def _primary_user_token(
             username=username, password=password, scopes=scopes
         )
 
-    _raise_for_response(response)
+    raise_for_msal_response(response)
     assert response is not None
     return response["access_token"]
 
 
-def _raise_for_response(response: Optional[dict]) -> None:
+def raise_for_msal_response(response: Optional[dict]) -> None:
     if not response:
         raise MsalAuthError("MSAL acquire token response is empty")
     error = response.get("error")

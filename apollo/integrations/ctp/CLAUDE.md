@@ -97,6 +97,14 @@ precedent for connectors whose credential _audience_ is only known at request ti
 (The generic `resolve_msal_token` transform that previously minted the Power BI token at CTP time
 was removed with this change; `msal_auth.acquire_token` is now the single home for the MSAL logic.)
 
+**Azure Data Factory** (`azure-data-factory` connection type) — follows the Power BI deferred-auth
+pattern: `defaults/azure_data_factory.py` passes the six raw fields (`tenant_id`, `client_id`,
+`client_secret`, `subscription_id`, `resource_group_name`, `factory_name`) through, and
+`AzureDataFactoryProxyClient` (`apollo/integrations/azure_data_factory/`) asks MSAL for the ARM
+token on every request (MSAL's cache handles reuse) and attaches it only for
+`management.azure.com`. The DC sends factory-relative paths, which the client joins onto the
+factory URL; an absolute URL (Azure's `nextLink`) must be `https://management.azure.com`.
+
 ## Security note
 
 Jinja2 templates are sandboxed (see `template.py`). Do not use `Environment()` directly —

@@ -21,6 +21,7 @@ from apollo.credentials.schema import get_credentials_schema
 # docs-website/docs/Architecture/arch-resources/self-hosted-credentials/index.md.
 # Looker-GIT shares the `git` connection key with the regular Git connector.
 DOCUMENTED_CONNECTION_TYPES = [
+    "azure-data-factory",
     "azure-dedicated-sql-pool",
     "azure-sql-database",
     "bigquery",

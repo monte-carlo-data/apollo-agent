@@ -1,0 +1,163 @@
+from unittest import TestCase
+from unittest.mock import create_autospec, patch
+
+from requests import Response
+
+from apollo.agent.agent import Agent
+from apollo.agent.logging_utils import LoggingUtils
+from apollo.agent.proxy_client_factory import (
+    _CLIENT_FACTORY_MAPPING,
+    ProxyClientFactory,
+)
+from apollo.common.agent.constants import ATTRIBUTE_NAME_RESULT
+from apollo.integrations.azure_data_factory.adf_proxy_client import (
+    ARM_SCOPE,
+    AzureDataFactoryProxyClient,
+)
+
+_MSAL_SP = (
+    "apollo.integrations.azure_data_factory.adf_proxy_client.msal."
+    "ConfidentialClientApplication"
+)
+
+_CREDS = {
+    "tenant_id": "tid",
+    "client_id": "cid",
+    "client_secret": "csec",
+    "subscription_id": "sub id",
+    "resource_group_name": "rg",
+    "factory_name": "adf",
+}
+_BASE = (
+    "https://management.azure.com/subscriptions/sub%20id/resourceGroups/rg"
+    "/providers/Microsoft.DataFactory/factories/adf"
+)
+
+
+def _operation(url: str) -> dict:
+    return {
+        "trace_id": "1234",
+        "commands": [
+            {
+                "method": "do_request",
+                "kwargs": {"url": url, "http_method": "GET"},
+            }
+        ],
+    }
+
+
+class TestAzureDataFactoryProxyClient(TestCase):
+    def setUp(self) -> None:
+        ProxyClientFactory._clients_cache.clear()
+        self._agent = Agent(LoggingUtils())
+
+    def _run(self, url: str, credentials: dict = _CREDS):
+        mock_response = create_autospec(Response)
+        mock_response.json.return_value = {"ok": True}
+        with patch("requests.request", return_value=mock_response) as mock_request:
+            response = self._agent.execute_operation(
+                connection_type="azure-data-factory",
+                operation_name="do_request",
+                operation_dict=_operation(url),
+                credentials=credentials,
+            )
+        return mock_request, response
+
+    def test_factory_mapping(self):
+        client = _CLIENT_FACTORY_MAPPING["azure-data-factory"](
+            {"connect_args": _CREDS}, platform="AZURE"
+        )
+        self.assertIsInstance(client, AzureDataFactoryProxyClient)
+
+    def test_missing_fields_rejected_without_values(self):
+        creds = {
+            k: v
+            for k, v in _CREDS.items()
+            if k not in ("factory_name", "client_secret")
+        }
+        with self.assertRaises(ValueError) as ctx:
+            AzureDataFactoryProxyClient(credentials={"connect_args": creds})
+        self.assertIn("client_secret", str(ctx.exception))
+        self.assertIn("factory_name", str(ctx.exception))
+        self.assertNotIn("tid", str(ctx.exception))
+
+    @patch(_MSAL_SP)
+    def test_relative_path_joined_onto_factory_url(self, mock_app_cls):
+        mock_app_cls.return_value.acquire_token_for_client.return_value = {
+            "access_token": "arm-tok"
+        }
+        mock_request, response = self._run("pipelines?api-version=2018-06-01")
+        mock_request.assert_called_with(
+            "GET",
+            f"{_BASE}/pipelines?api-version=2018-06-01",
+            headers={"Authorization": "Bearer arm-tok"},
+        )
+        self.assertEqual({"ok": True}, response.result.get(ATTRIBUTE_NAME_RESULT))
+        mock_app_cls.assert_called_once_with(
+            client_id="cid",
+            client_credential="csec",
+            authority="https://login.microsoftonline.com/tid",
+        )
+        mock_app_cls.return_value.acquire_token_for_client.assert_called_once_with(
+            scopes=[ARM_SCOPE]
+        )
+
+    @patch(_MSAL_SP)
+    def test_leading_slash_tolerated(self, mock_app_cls):
+        mock_app_cls.return_value.acquire_token_for_client.return_value = {
+            "access_token": "t"
+        }
+        mock_request, _ = self._run("/datasets/ds?api-version=2018-06-01")
+        self.assertEqual(
+            f"{_BASE}/datasets/ds?api-version=2018-06-01", mock_request.call_args[0][1]
+        )
+
+    @patch(_MSAL_SP)
+    def test_absolute_next_link_allowed(self, mock_app_cls):
+        mock_app_cls.return_value.acquire_token_for_client.return_value = {
+            "access_token": "t"
+        }
+        next_link = f"{_BASE}/pipelines?api-version=2018-06-01&$skiptoken=abc"
+        mock_request, _ = self._run(next_link)
+        self.assertEqual(next_link, mock_request.call_args[0][1])
+        self.assertEqual(
+            "Bearer t", mock_request.call_args[1]["headers"]["Authorization"]
+        )
+
+    @patch(_MSAL_SP)
+    def test_foreign_host_rejected(self, mock_app_cls):
+        for url in (
+            "https://evil.example.com/x?sig=secret",
+            "http://management.azure.com/x?sig=secret",
+            "https://management.azure.com:8443/x",
+            "//evil.example.com/x",
+        ):
+            with self.subTest(url=url):
+                mock_request, response = self._run(url)
+                mock_request.assert_not_called()
+                self.assertNotIn(ATTRIBUTE_NAME_RESULT, response.result)
+                self.assertNotIn("secret", str(response.result))
+        mock_app_cls.return_value.acquire_token_for_client.assert_not_called()
+
+    @patch(_MSAL_SP)
+    def test_token_acquired_per_request_with_one_app(self, mock_app_cls):
+        mock_app = mock_app_cls.return_value
+        mock_app.acquire_token_for_client.return_value = {"access_token": "t"}
+        client = AzureDataFactoryProxyClient(credentials={"connect_args": _CREDS})
+        mock_response = create_autospec(Response)
+        mock_response.json.return_value = {}
+        with patch("requests.request", return_value=mock_response):
+            client.do_request("pipelines", http_method="GET")
+            client.do_request("datasets", http_method="GET")
+        self.assertEqual(2, mock_app.acquire_token_for_client.call_count)
+        mock_app_cls.assert_called_once()
+
+    @patch(_MSAL_SP)
+    def test_msal_error_surfaces_without_request(self, mock_app_cls):
+        mock_app_cls.return_value.acquire_token_for_client.return_value = {
+            "error": "invalid_client",
+            "error_description": "bad secret",
+        }
+        mock_request, response = self._run("pipelines")
+        mock_request.assert_not_called()
+        self.assertIn("invalid_client", str(response.result))
