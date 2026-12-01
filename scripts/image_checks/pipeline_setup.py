@@ -22,9 +22,10 @@ Blocks and lines of targets that are not selected are removed.
 
 Layer 3 (YET-3659, docs/layer3.md): the ``layer3-*-<platform>`` jobs deploy the branch
 image to a standing test agent. They are kept only with ``--layer3-enabled true``, on
-an org feature branch (not tags, ``dev``, ``main``, the merge queue or a fork PR), with
-a packaging change, for the impact map's ``platforms`` (all of them, with every
-connection type, when the impact map is missing or fails). Markers, per platform:
+an org feature branch (not tags, ``dev``, ``main``, the merge queue, a fork PR or a
+``dependabot/*`` branch, which the Layer 3 roles don't trust), with a packaging change,
+for the impact map's ``platforms`` (all of them, with every connection type, when the
+impact map is missing or fails). Markers, per platform:
     # layer3:begin <platform>   ... lines ...   # layer3:end <platform>
     <a single line>  # layer3:<platform>
 Only platforms with markers are wired; none is required. ``--parameters-out`` writes
@@ -65,6 +66,9 @@ IMPACT_MAP_TIMEOUT = 300
 PLATFORMS: tuple[str, ...] = ("aws", "gcp", "azure")
 ALL_CONNECTION_TYPES = "all"
 FORK_BRANCH = re.compile(r"^pull/\d+")
+# The Layer 3 roles' trust policy excludes these branches, so their jobs could not assume
+# the roles. Keep in step with the layer3-* jobs' branch filters in continue_config.yml.
+DEPENDABOT_PREFIX = "dependabot/"
 _CONNECTION_TYPE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 IMAGE_CHECK, LAYER3 = "image-check", "layer3"
@@ -246,20 +250,33 @@ class Layer3:
         }
 
 
+def is_dependabot_branch(branch: str | None) -> bool:
+    return bool(branch and branch.startswith(DEPENDABOT_PREFIX))
+
+
 def select_layer3(
     enabled: bool,
     kind: str,
     fork: bool,
     selection: Selection | None,
     wired: list[str],
+    *,
+    dependabot: bool = False,
 ) -> Layer3:
-    """Which Layer 3 platforms run, given the image-check selection of the build."""
+    """Which Layer 3 platforms run, given the image-check selection of the build.
+
+    Checked in this order: the switch, then who the build is for (kind, fork, dependabot),
+    then what it changes."""
     if not enabled:
         return Layer3([], [], "layer3_enabled is false")
     if kind != "branch":
         return Layer3([], [], f"{kind} build")
     if fork:
         return Layer3([], [], "fork pull request (no access to the Layer 3 context)")
+    if dependabot:
+        return Layer3(
+            [], [], "dependabot branch (excluded from the Layer 3 roles' trust)"
+        )
     if selection is None or not selection.packaging_files:
         return Layer3([], [], "no packaging change")
     impact = selection.impact or {}
@@ -402,6 +419,7 @@ def main(argv: list[str] | None = None) -> int:
         bool(FORK_BRANCH.match(branch) or os.environ.get("CIRCLE_PR_REPONAME")),
         selection,
         wired_platforms(template),
+        dependabot=is_dependabot_branch(branch),
     )
     log(
         f"layer 3: {', '.join(layer3.platforms) or 'none'} ({layer3.reason})"

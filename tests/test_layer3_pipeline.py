@@ -89,6 +89,64 @@ def test_no_packaging_change_is_off():
     assert setup.select_layer3(True, "branch", False, None, ["aws"]).platforms == []
 
 
+def test_dependabot_branch_is_off():
+    # The Layer 3 roles' trust excludes dependabot/*: the jobs could not assume them.
+    selection = _selection(_impact(["aws"], ["postgres"]))
+    layer3 = setup.select_layer3(
+        True, "branch", False, selection, ["aws"], dependabot=True
+    )
+    assert layer3.platforms == [] and layer3.connection_types == []
+    assert layer3.reason == (
+        "dependabot branch (excluded from the Layer 3 roles' trust)"
+    )
+    on = setup.select_layer3(True, "branch", False, selection, ["aws"])
+    assert on.platforms == ["aws"] and on.reason == "impact map selection"
+
+
+@pytest.mark.parametrize(
+    "enabled,kind,fork,reason",
+    [
+        (False, "branch", False, "layer3_enabled is false"),
+        (True, "protected", False, "protected build"),
+        (True, "branch", True, "fork pull request"),
+    ],
+)
+def test_dependabot_check_comes_after_enabled_kind_and_fork(
+    enabled, kind, fork, reason
+):
+    layer3 = setup.select_layer3(
+        enabled,
+        kind,
+        fork,
+        _selection(_impact(["aws"], ["postgres"])),
+        ["aws"],
+        dependabot=True,
+    )
+    assert layer3.platforms == [] and reason in layer3.reason
+
+
+def test_dependabot_check_comes_before_the_packaging_check():
+    layer3 = setup.select_layer3(
+        True, "branch", False, _selection(packaging=()), ["aws"], dependabot=True
+    )
+    assert "dependabot branch" in layer3.reason
+
+
+@pytest.mark.parametrize(
+    "branch,expected",
+    [
+        ("dependabot/pip/requests-2.32.4", True),
+        ("dependabot/docker/python-3.12", True),
+        ("fbenitez/dependabot/fix", False),
+        ("dependabot", False),
+        ("feature", False),
+        ("", False),
+    ],
+)
+def test_is_dependabot_branch(branch, expected):
+    assert setup.is_dependabot_branch(branch) is expected
+
+
 def test_missing_impact_map_runs_everything_wired():
     layer3 = setup.select_layer3(True, "branch", False, _selection(None), ["aws"])
     assert layer3.platforms == ["aws"] and layer3.connection_types == ["all"]
@@ -200,6 +258,25 @@ def test_real_config_with_layer3_aws():
     workflow = out[out.index("\nworkflows:") :]
     build_ok = workflow[workflow.index("- build-ok:") :]
     assert "layer3" not in build_ok
+
+
+@pytest.mark.parametrize("job", ["layer3-build-push-aws", "layer3-run-aws"])
+def test_layer3_jobs_ignore_branches_the_roles_do_not_trust(job):
+    config = CONTINUE.read_text()
+    block = config[
+        config.index("# layer3:begin aws") : config.index("# layer3:end aws")
+    ]
+    entry = re.split(r"(?m)^      - layer3-", block[block.index(f"name: {job}\n") :])[0]
+    ignored = re.findall(
+        r"(?m)^\s+- (\S+)$", entry[entry.index("ignore:") :].split("\n", 1)[1]
+    )
+    assert ignored == [
+        "dev",
+        "main",
+        "/^gh-readonly-queue\\/.*/",
+        "/^pull\\/.*/",
+        "/^dependabot\\/.*/",
+    ]
 
 
 # -- the job scripts keep secrets out of the public log --------------------------------
@@ -364,6 +441,19 @@ def test_e2e_code_only(repo):
     _git(repo, "commit", "-qm", "code")
     out, params, _ = _run(repo, "true", {"CIRCLE_BRANCH": "feature"})
     assert "layer3" not in out and params["layer3_platforms"] == ""
+
+
+def test_e2e_dependabot_branch(repo):
+    _change_packaging(repo)
+    out, params, log = _run(
+        repo, "true", {"CIRCLE_BRANCH": "dependabot/pip/pyodbc-5.2.0"}
+    )
+    assert "layer3" not in out and "image-check-lambda" in out
+    assert params == {"layer3_platforms": "", "layer3_connection_types": ""}
+    assert (
+        "layer 3: none (dependabot branch (excluded from the Layer 3 roles' trust))"
+        in log
+    )
 
 
 @pytest.mark.parametrize(
