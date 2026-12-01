@@ -82,6 +82,27 @@ commands:
               docker buildx create --name apollo-builder --driver docker-container
               docker buildx inspect --builder apollo-builder --bootstrap
 
+  # The sha256 comes from the release's cosign_checksums.txt, whose Sigstore signature
+  # was verified (identity keyless@projectsigstore.iam.gserviceaccount.com) when pinned.
+  # Bump both together. linux-amd64 only: every publish executor is machine ubuntu-2204.
+  install-cosign:
+    parameters:
+      version:
+        type: string
+        default: "3.1.6"
+      sha256:
+        type: string
+        default: "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+    steps:
+    - run:
+        name: Install cosign << parameters.version >>
+        command: |
+          curl -fsSL --retry 3 -o /tmp/cosign \
+            "https://github.com/sigstore/cosign/releases/download/v<< parameters.version >>/cosign-linux-amd64"
+          echo "<< parameters.sha256 >>  /tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+          cosign version
+
   # The ECR copy of the lambda image. Lambda and CloudFormation need a plain single-arch
   # manifest, so it is built with --provenance=false. push_latest picks the tags:
   # latest,<version> (dev) or <version> alone (merge queue). docker/build and
