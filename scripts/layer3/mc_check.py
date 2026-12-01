@@ -2,19 +2,19 @@
 """Check a Layer 3 test agent through the Monte Carlo API (contract C-MC of YET-3659).
 
     health    poll the agent's reachability check until it reports the expected version,
-              build and (optionally) image tag
+              build and (optionally) image digest
     validate  run the connection validations of the given connection types and write a
               report
 
 Environment: MCD_API_ID, MCD_API_TOKEN, MCD_API_BASE (default the dev API).
 
 What reaches the log is deliberately narrow, because CI logs of this public repo are
-public: health prints only version, build and image tag (the reachability response also
-carries the agent's environment); validate prints connection types, validation names
-and outcomes only. The validations' friendly messages can carry the driver's error text
-(host, port, user, database, account), so they go into the report only with
---include-messages, and that report must not be published. Raw responses, stack traces
-and additional_data are never kept.
+public: health prints only version, build and the image's tag and digest (the reachability
+response also carries the agent's environment); validate prints connection types,
+validation names and outcomes only. The validations' friendly messages can carry the
+driver's error text (host, port, user, database, account), so they go into the report only
+with --include-messages, and that report must not be published. Raw responses, stack
+traces and additional_data are never kept.
 
 Exit codes: health 0 match, 6 timeout; validate 0 something validated and no FAIL, 1 any
 FAIL, 7 nothing validated (every connection BACKEND, NOT_COVERED or SKIP, or none
@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -206,9 +207,13 @@ class Health:
     version: str
     build: str
     image_tag: str
+    image_digest: str = ""
 
     def line(self) -> str:
-        return f"version={self.version} build={self.build} image_tag={self.image_tag}"
+        return (
+            f"version={self.version} build={self.build} image_tag={self.image_tag} "
+            f"image_digest={self.image_digest}"
+        )
 
 
 def image_tag(image: str) -> str:
@@ -219,9 +224,19 @@ def image_tag(image: str) -> str:
     return name.rsplit(":", 1)[1] if ":" in name else ""
 
 
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def image_digest(image: str) -> str:
+    """Digest of an image reference pinned by digest (``<name>@sha256:<64 hex>``), else
+    "". Layer 3 updates the function by digest, so its live image URI ends with one."""
+    digest = image.rsplit("@", 1)[1] if "@" in image else ""
+    return digest if _DIGEST.fullmatch(digest) else ""
+
+
 def parse_health(payload: Any) -> Health | None:
-    """Keep only version, build and the image tag of a reachability response; None when
-    the agent was not reached. The rest of the payload is dropped unlogged."""
+    """Keep only version, build and the image's tag and digest of a reachability response;
+    None when the agent was not reached. The rest of the payload is dropped unlogged."""
     try:
         result = payload["data"]["testAgentReachability"]
     except (KeyError, TypeError):
@@ -242,6 +257,7 @@ def parse_health(payload: Any) -> Health | None:
         version=str(returned.get("version") or ""),
         build=str(returned.get("build") or ""),
         image_tag=image_tag(image) if isinstance(image, str) else "",
+        image_digest=image_digest(image) if isinstance(image, str) else "",
     )
 
 
@@ -276,12 +292,16 @@ def health(
     agent_id: str,
     version: str,
     build: str,
-    tag: str | None,
+    digest: str | None,
     initial_wait: int,
     timeout: int,
     poll: int,
 ) -> int:
-    expected = Health(version, build, tag or "")
+    """`digest`: the reported image must be pinned to it (None: not checked). A tag is
+    not accepted as evidence: it can be repointed to another image."""
+    if digest is not None and not _DIGEST.fullmatch(digest):
+        raise UsageError("--expect-image-digest must be sha256:<64 hex digits>")
+    expected = Health(version, build, "", digest or "")
     if initial_wait > 0:
         print(f"waiting {initial_wait}s before the first health check")
         sleep(initial_wait)
@@ -290,8 +310,11 @@ def health(
         found, reason = health_poll(api, agent_id)
         print(found.line() if found else f"health check: {reason}", flush=True)
         if found and found.version == version and found.build == build:
-            if tag is None or found.image_tag == tag:
-                print("agent reports the expected version")
+            if digest is None:
+                print("agent reports the expected version and build")
+                return EXIT_OK
+            if found.image_digest == digest:
+                print("agent reports the expected version, build and image digest")
                 return EXIT_OK
         if now() + poll > deadline:
             log(f"timed out after {timeout}s waiting for {expected.line()}")
@@ -569,7 +592,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--agent-id", required=True)
     p.add_argument("--expect-version", required=True)
     p.add_argument("--expect-build", required=True)
-    p.add_argument("--expect-image-tag", default=None)
+    p.add_argument(
+        "--expect-image-digest",
+        default=None,
+        metavar="sha256:<hex>",
+        help="the agent's image must be pinned to this digest (<name>@sha256:...)",
+    )
     p.add_argument("--initial-wait", type=non_negative_int, default=0)
     p.add_argument("--timeout", type=positive_int, default=600)
     p.add_argument("--poll", type=positive_int, default=15)
@@ -609,7 +637,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.agent_id,
                 args.expect_version,
                 args.expect_build,
-                args.expect_image_tag,
+                args.expect_image_digest,
                 args.initial_wait,
                 args.timeout,
                 args.poll,
