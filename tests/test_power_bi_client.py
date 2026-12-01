@@ -264,10 +264,13 @@ class TestPowerBiClient(TestCase):
 
 _DIRECT_CREDS = {"connect_args": _SP_CREDENTIALS}
 
-# urlparse reports the trusted host for these; requests connects to evil.example.com.
+# Some fool urlparse into reporting the trusted host; others pass the prefix,
+# so only the backslash check rejects them.
 _BACKSLASH_URLS = [
     "https://evil.example.com\\@api.powerbi.com/v1.0/myorg/groups",
     "https://evil.example.com\\@api.fabric.microsoft.com/v1/workspaces",
+    "https://api.powerbi.com/v1.0\\@evil.example.com/x",
+    "https://api.fabric.microsoft.com:443/\\x",
 ]
 
 _UNTRUSTED_URLS = _BACKSLASH_URLS + [
