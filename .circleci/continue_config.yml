@@ -930,6 +930,8 @@ workflows:
           agent_uuid: ${MCD_AGENT_UUID_WITH_GCP_AGENT}
           agent_version: ${NEXT_VERSION}
           image_repo: queue-agent
+          # Same Docker Hub proxy as the dev job, in the prod golden agent's project.
+          image_host: us-east4-docker.pkg.dev/mc-prod-data-collector/dockerhub
           pre-steps:
             - checkout
             - generate-version-number-dev
