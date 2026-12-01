@@ -14,6 +14,9 @@ from apollo.common.agent.models import AgentConfigurationError
 # are plain semver (no suffix), as stored in the ECR repository.
 _DOCKER_CURRENT = "montecarlodata/agent:1.8.6-cloudrun"
 _ECR_CURRENT = "111111111111.dkr.ecr.us-east-1.amazonaws.com/mcd-agent:1.8.6"
+# Artifact Registry remote repository proxying Docker Hub
+_AR_PREFIX = "us-east4-docker.pkg.dev/my-project/dockerhub"
+_AR_CURRENT = f"{_AR_PREFIX}/montecarlodata/pre-release-agent:1.8.6-cloudrun"
 
 
 class ParseImageRefTests(TestCase):
@@ -130,6 +133,45 @@ class AllowlistTests(TestCase):
                 image="registry.evil.com/montecarlodata/agent:9.9.9-cloudrun",
                 current_image=_DOCKER_CURRENT,
                 current_version="1.8.6",
+            )
+
+    def test_artifact_registry_sibling_repo_allowed(self):
+        validate_upgrade_image(
+            image=f"{_AR_PREFIX}/montecarlodata/queue-agent:1.9.0rc5-cloudrun",
+            current_image=_AR_CURRENT,
+            current_version="1.8.6",
+        )
+
+    def test_artifact_registry_other_path_rejected(self):
+        # Same Artifact Registry host, but another Docker Hub org, remote repo or project.
+        for candidate in (
+            f"{_AR_PREFIX}/evil/pre-release-agent:1.9.0-cloudrun",
+            "us-east4-docker.pkg.dev/my-project/other-remote/montecarlodata/pre-release-agent:1.9.0-cloudrun",
+            "us-east4-docker.pkg.dev/other-project/dockerhub/montecarlodata/pre-release-agent:1.9.0-cloudrun",
+        ):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(
+                    AgentConfigurationError, "not from an allowed"
+                ):
+                    validate_upgrade_image(
+                        image=candidate,
+                        current_image=_AR_CURRENT,
+                        current_version="1.8.6",
+                    )
+
+    def test_artifact_registry_digest_candidate_compares_path(self):
+        validate_upgrade_image(
+            image=f"{_AR_PREFIX}/montecarlodata/pre-release-agent@sha256:abc123",
+            current_image=_AR_CURRENT,
+            current_version="1.8.6",
+            allow_unversioned=True,
+        )
+        with self.assertRaisesRegex(AgentConfigurationError, "not from an allowed"):
+            validate_upgrade_image(
+                image=f"{_AR_PREFIX}/evil/pre-release-agent@sha256:abc123",
+                current_image=_AR_CURRENT,
+                current_version="1.8.6",
+                allow_unversioned=True,
             )
 
     def test_ecr_same_account_with_wildcard_allowed(self):
