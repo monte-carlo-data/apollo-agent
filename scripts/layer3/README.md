@@ -22,7 +22,7 @@ comes from the nearest `platform` key on that path.
 
 | script | needs | exit codes |
 |---|---|---|
-| `ci_steps.py` | Python >= 3.9; stdlib, plus boto3 for `update-image` (and `verify-release` when installed, else the AWS CLI) | see `--help`: 0 ok, 1 gate failed or mismatch, 2 usage or AWS error |
+| `ci_steps.py` | Python >= 3.9; stdlib, plus boto3 for `update-image` (and `verify-release` when installed, else the AWS CLI) | see `--help`: 0 ok, 1 gate failed or mismatch, 2 usage, AWS or registry error, 3 release image not published on Docker Hub yet (rerun later) |
 | `agent_lease.py` | Python >= 3.11, boto3, AWS credentials and region from the environment | 0 ok, 2 usage/AWS error, 3 agent busy past `--wait`, 4 lease lost |
 | `mc_check.py` | stdlib only; `MCD_API_ID`, `MCD_API_TOKEN`, `MCD_API_BASE` (default dev API) | health: 0 match, 6 timeout; validate: 0 something validated and no FAIL, 1 any FAIL, 7 nothing validated (all BACKEND / NOT_COVERED / SKIP, or no types); 2 usage |
 

@@ -23,7 +23,9 @@ job in a venv with boto3. The CircleCI logs of this repo are public, so:
                   types the agent has a test connection for, retried after a wait while it
                   reports FAIL (a just-updated agent can fail for a few minutes).
 
-Exit codes: 0 ok, 1 gate failed / mismatch, 2 usage or AWS error; `quiet` exits with the
+Exit codes: 0 ok, 1 gate failed / mismatch, 2 usage, AWS or registry error, 3
+(`mirror-release`, `verify-release`) the release is tagged but its image is not on Docker
+Hub yet: rerun the job once the release pipeline has finished. `quiet` exits with the
 command's code.
 """
 
@@ -47,6 +49,7 @@ from typing import Any, Callable, Iterable, Sequence
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_USAGE = 2
+EXIT_NOT_PUBLISHED = 3
 # mc_check.py validate
 MC_FAIL = 1
 MC_NOTHING_VALIDATED = 7
@@ -510,7 +513,13 @@ def validate(
 
 
 class RegistryError(Exception):
-    pass
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # HTTP status, when the registry answered with an error
+
+
+class HubTagNotFound(RegistryError):
+    """Docker Hub has no manifest for the tag (HTTP 404)."""
 
 
 HUB_AUTH = "https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
@@ -540,7 +549,7 @@ def _get(
             return response.read(), {k.lower(): v for k, v in response.headers.items()}
     except urllib.error.HTTPError as error:
         raise RegistryError(
-            f"HTTP {error.code} from {urllib.parse.urlsplit(url).hostname}"
+            f"HTTP {error.code} from {urllib.parse.urlsplit(url).hostname}", error.code
         )
     except (urllib.error.URLError, OSError) as error:
         raise RegistryError(
@@ -557,11 +566,16 @@ def hub_platform_digest(
         token = json.loads(body)["token"]
     except (ValueError, KeyError, TypeError):
         raise RegistryError("Docker Hub returned no pull token") from None
-    body, headers = _get(
-        HUB_MANIFEST.format(repo=repository, ref=urllib.parse.quote(tag)),
-        {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT},
-        opener,
-    )
+    try:
+        body, headers = _get(
+            HUB_MANIFEST.format(repo=repository, ref=urllib.parse.quote(tag)),
+            {"Authorization": f"Bearer {token}", "Accept": MANIFEST_ACCEPT},
+            opener,
+        )
+    except RegistryError as error:
+        if error.status == 404:
+            raise HubTagNotFound(str(error), 404) from None
+        raise
     try:
         manifest = json.loads(body)
     except ValueError:
@@ -653,6 +667,17 @@ def _source(args: argparse.Namespace) -> str:
     return f"{args.source_repository}:{args.tag}-{args.variant}"
 
 
+def release_not_published(args: argparse.Namespace) -> int:
+    """The newest v* tag on main is used as soon as it is pushed; the release pipeline
+    publishes its image some minutes later. No fallback to the previous release: the build
+    and run jobs each work out the release version and could then disagree."""
+    print(
+        f"release {args.tag} is tagged but its image ({_source(args)}) is not published "
+        "on Docker Hub yet; rerun this job once the release pipeline has finished"
+    )
+    return EXIT_NOT_PUBLISHED
+
+
 def compare_release(
     args: argparse.Namespace, current: str | None, published: str
 ) -> int:
@@ -684,6 +709,8 @@ def verify_release(
             args.source_repository, f"{args.tag}-{args.variant}", args.platform
         )
         current = describe(repository, args.tag)
+    except HubTagNotFound:
+        return release_not_published(args)
     except RegistryError as error:
         print(f"could not check the release image: {error}")
         return EXIT_USAGE
@@ -731,6 +758,8 @@ def mirror_release(
                 )
         else:
             print(f"release tag {args.tag} is already in the Layer 3 repository")
+    except HubTagNotFound:
+        return release_not_published(args)
     except RegistryError as error:
         print(f"could not mirror the release image: {error}")
         return EXIT_USAGE

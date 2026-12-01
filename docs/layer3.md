@@ -91,6 +91,17 @@ role can push, so `layer3-build-push-aws` mirrors it (`ci_steps.py mirror-releas
   again and passes if it exists now, failing otherwise.
 - In every case it ends by comparing the tag's digest with Docker Hub's.
 
+**Release not published yet.** `<release>` is the highest `v*` tag reachable from
+`origin/main`, taken as soon as the tag is pushed, while the release pipeline publishes
+`<release>-lambda` on Docker Hub some minutes later. A job that runs in between (the mirror
+in `layer3-build-push-aws`, or the check in `layer3-run-aws`) fails with "release
+`<release>` is tagged but its image is not published on Docker Hub yet; rerun this job once
+the release pipeline has finished" and exit code 3. Nothing is wrong with the branch:
+rerun the job from failed. Any other Docker Hub or registry error (auth, rate limit, 5xx)
+exits 2 with the HTTP code, and a digest mismatch exits 1. There is no fallback to the
+previous release, because the two jobs each work out the release version and could
+disagree.
+
 Any branch can assume the build role, so any branch could push another image under a
 release tag nobody has mirrored yet, and immutability would keep it. Before the reset,
 `layer3-run-aws` checks again (`ci_steps.py verify-release`) that the tag's manifest digest

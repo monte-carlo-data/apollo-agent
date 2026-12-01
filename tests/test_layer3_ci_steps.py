@@ -864,6 +864,41 @@ def test_hub_platform_digest_http_error_names_no_url():
         steps.hub_platform_digest("r", "t", opener=open_)
 
 
+def _hub_error_opener(code, host="registry-1.docker.io"):
+    """Docker Hub answering `code` from `host`; the other host works."""
+
+    def open_(request):
+        if urllib.parse.urlsplit(request.full_url).hostname == host:
+            raise urllib.error.HTTPError(
+                request.full_url, code, "error", {}, io.BytesIO(b"")
+            )
+        response = FakeResponse(b'{"token": "t"}')
+        response.headers = {}
+        return response
+
+    return open_
+
+
+def test_hub_platform_digest_manifest_404_is_tag_not_found():
+    with pytest.raises(steps.HubTagNotFound):
+        steps.hub_platform_digest("r", "t", opener=_hub_error_opener(404))
+
+
+@pytest.mark.parametrize(
+    "code,host",
+    [
+        (401, "registry-1.docker.io"),
+        (429, "registry-1.docker.io"),
+        (500, "registry-1.docker.io"),
+        (404, "auth.docker.io"),  # not about the tag
+    ],
+)
+def test_hub_platform_digest_other_errors_are_not_tag_not_found(code, host):
+    with pytest.raises(steps.RegistryError, match=f"HTTP {code} from {host}") as info:
+        steps.hub_platform_digest("r", "t", opener=_hub_error_opener(code, host))
+    assert not isinstance(info.value, steps.HubTagNotFound)
+
+
 def _release_args(tmp_path, **overrides):
     values = {
         "repository_env": "L3_IMAGE_REPOSITORY",
@@ -1008,6 +1043,62 @@ def test_mirror_registry_error(tmp_path, repo_env, capsys):
 
     assert steps.mirror_release(_release_args(tmp_path), _hub, describe, _copy(0)) == 2
     assert "AccessDeniedException" in capsys.readouterr().out
+
+
+NOT_PUBLISHED = (
+    "release 1.14.8 is tagged but its image (montecarlodata/agent:1.14.8-lambda) is not "
+    "published on Docker Hub yet; rerun this job once the release pipeline has finished\n"
+)
+
+
+def _hub_via(opener):
+    def hub(repository, tag, platform):
+        return steps.hub_platform_digest(repository, tag, platform, opener=opener)
+
+    return hub
+
+
+def _no_describe(repository, tag):
+    raise AssertionError("the Layer 3 repository is not looked at")
+
+
+def test_mirror_release_not_published_yet(tmp_path, repo_env, capsys):
+    copy = _copy(0)
+    args = _release_args(tmp_path)
+    hub = _hub_via(_hub_error_opener(404))
+    assert steps.mirror_release(args, hub, _no_describe, copy) == 3
+    assert steps.EXIT_NOT_PUBLISHED == 3
+    assert capsys.readouterr().out == NOT_PUBLISHED
+    assert copy.commands == []
+
+
+def test_verify_release_not_published_yet(tmp_path, repo_env, capsys):
+    hub = _hub_via(_hub_error_opener(404))
+    assert steps.verify_release(_release_args(tmp_path), hub, _no_describe) == 3
+    assert capsys.readouterr().out == NOT_PUBLISHED
+
+
+@pytest.mark.parametrize("code", [401, 500])
+@pytest.mark.parametrize("step", ["mirror_release", "verify_release"])
+def test_release_other_hub_errors_keep_their_handling(
+    tmp_path, repo_env, capsys, step, code
+):
+    hub = _hub_via(_hub_error_opener(code))
+    extra = (_copy(0),) if step == "mirror_release" else ()
+    assert getattr(steps, step)(_release_args(tmp_path), hub, _no_describe, *extra) == 2
+    out = capsys.readouterr().out
+    assert f"HTTP {code} from registry-1.docker.io" in out
+    assert "not published" not in out and "https://" not in out
+
+
+def test_release_not_published_cli(tmp_path, repo_env, monkeypatch, capsys):
+    monkeypatch.setattr(
+        steps.urllib.request, "urlopen", lambda r, timeout: _hub_error_opener(404)(r)
+    )
+    argv = ["verify-release", "--repository-env", "L3_IMAGE_REPOSITORY"]
+    argv += ["--tag", "1.14.8", "--variant", "lambda"]
+    assert steps.main(argv) == 3
+    assert capsys.readouterr().out == NOT_PUBLISHED
 
 
 def test_verify_release_passes_on_the_published_digest(tmp_path, repo_env, capsys):
