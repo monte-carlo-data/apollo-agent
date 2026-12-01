@@ -1,0 +1,3 @@
+# The image signing public key and its policy change only with Security's review.
+/cosign.pub @monte-carlo-data/security
+/cosign.README.md @monte-carlo-data/security
