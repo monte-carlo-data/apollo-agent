@@ -8,9 +8,10 @@ Usage:
 
 Runs on the CI host (stdlib only) and drives ``cosign``, plus ``docker`` (Docker Hub) or
 ``aws`` (ECR) to resolve the tag to a digest. The signature goes in the legacy
-``sha256-<digest>.sig`` tag. The key defaults to ``$COSIGN_KMS_KEY``; when that is
-empty the script signs nothing and exits 0, so unsetting it in the CircleCI context
-turns signing off. Build logs are public: only the image, digest and outcome are printed.
+``sha256-<digest>.sig`` tag. The key defaults to ``$COSIGN_KMS_KEY``. With it empty, a
+dev run (no ``--expected-pub``) signs nothing and exits 0, while a prod run fails;
+``COSIGN_SIGNING_DISABLED=true`` turns signing off deliberately.
+Build logs are public: never print anything secret.
 """
 
 from __future__ import annotations
@@ -149,7 +150,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-tlog", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
+    if os.environ.get("COSIGN_SIGNING_DISABLED", "").lower() == "true":
+        print(f"COSIGN_SIGNING_DISABLED is set: not signing {args.image}")
+        return 0
     if not args.key:
+        if args.expected_pub:
+            print(
+                "IMAGE SIGNING FAILED: COSIGN_KMS_KEY is not set but --expected-pub "
+                "is given: refusing to skip signing",
+                file=sys.stderr,
+            )
+            return 1
         print(f"COSIGN_KMS_KEY is not set: not signing {args.image}")
         return 0
     try:
