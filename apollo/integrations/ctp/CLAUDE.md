@@ -92,8 +92,11 @@ in `PowerBiProxyClient` (`apollo/integrations/powerbi/`), which overrides
 `HttpProxyClient._attach_auth_header(headers, url)` and delegates to `PowerBiTokenProvider`
 (`apollo/integrations/powerbi/msal_auth.py`). The provider selects the MSAL scope by destination
 host — `api.powerbi.com` → the Power BI API scope, `api.fabric.microsoft.com` → the Microsoft
-Fabric scope, any other host → no token — minting and caching a token per scope. This is the
-precedent for connectors whose credential _audience_ is only known at request time, not CTP time.
+Fabric scope, any other host → no token — minting and caching a token per scope. The proxy client
+takes the host from the raw URL (`_token_host`: https, default port, no backslash), never from
+`urlparse().hostname`, which a backslash in the authority can fool into naming a trusted host. This
+is the precedent for connectors whose credential _audience_ is only known at request time, not CTP
+time.
 (The generic `resolve_msal_token` transform that previously minted the Power BI token at CTP time
 was removed with this change; `msal_auth` holds the shared MSAL helpers, also used by the ADF client.)
 

@@ -143,16 +143,14 @@ class TestPowerBiTokenProviderRawCreds(TestCase):
         self.assertIsNone(provider.token_for_host("example.com"))
 
     def test_none_host_gets_no_token(self):
-        # When the caller has no URL (urlparse(None).hostname is None), the `host or ""`
-        # guard maps to the empty string -> no scope -> no token, no minting.
+        # The caller passes None for a missing or untrusted URL; the `host or ""`
+        # guard maps it to no scope -> no token, no minting.
         provider = PowerBiTokenProvider(_SP_ARGS)
         self.assertIsNone(provider.token_for_host(None))
 
     def test_token_for_host_requires_normalized_host(self):
-        # token_for_host does an exact dict lookup; case/port normalization is the
-        # caller's responsibility (PowerBiProxyClient derives the host via
-        # urlparse().hostname). A non-normalized host string therefore misses and
-        # yields no token — pinning where normalization must happen.
+        # token_for_host does an exact dict lookup; normalization is the caller's job
+        # (PowerBiProxyClient matches the raw URL prefix case-insensitively).
         provider = PowerBiTokenProvider(_SP_ARGS)
         self.assertIsNone(provider.token_for_host("API.POWERBI.COM"))
 
