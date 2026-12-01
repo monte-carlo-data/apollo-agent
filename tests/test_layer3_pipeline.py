@@ -13,6 +13,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "image_checks" / "pipeline_setup.py"
+SETUP = ROOT / ".circleci" / "config.yml"
 CONTINUE = ROOT / ".circleci" / "continue_config.yml"
 if not SCRIPT.is_file():
     # The `tests` Docker stages copy tests/ but not scripts/; run-linter runs these.
@@ -551,6 +552,57 @@ def test_e2e_enabled_packaging_branch(repo):
         "layer3_connection_types": "sql-server",
     }
     assert "layer 3: aws (impact map selection; not wired yet: gcp)" in log
+
+
+def _declared_default(config):
+    """The declared default of the layer3_enabled pipeline parameter in a CircleCI config."""
+    block = re.search(
+        r"^parameters:\n  layer3_enabled:\n((?:    .*\n)+)",
+        config.read_text(),
+        flags=re.M,
+    )
+    assert (
+        block
+    ), f"{config.name} does not declare layer3_enabled first in its parameters"
+    return re.search(r"^    default: (\S+)$", block.group(1), flags=re.M).group(1)
+
+
+def test_layer3_is_on_by_default():
+    # Layer 3 is on for every org packaging branch. Switching it off is a deliberate change:
+    # it has to change this test too (docs/layer3.md, "Switching it off").
+    assert _declared_default(SETUP) == "true"
+    # What the default reaches: the setup hands the parameter to the script as is. What the
+    # script then keeps and removes with "true" is what the e2e tests around this one check.
+    assert (
+        "--layer3-enabled << pipeline.parameters.layer3_enabled >> \\\n"
+        in SETUP.read_text()
+    )
+
+
+def test_continuation_declares_the_setup_default():
+    # The continuation never reads layer3_enabled; it declares it because a pipeline
+    # triggered with the parameter passes it on. Two different defaults would read as two
+    # different states.
+    assert _declared_default(CONTINUE) == _declared_default(SETUP)
+    assert "pipeline.parameters.layer3_enabled" not in CONTINUE.read_text()
+
+
+def test_e2e_without_the_flag_is_off(repo):
+    # The script's own default stays off: only the setup config turns Layer 3 on.
+    _change_packaging(repo)
+    parser_default = subprocess.run(
+        [sys.executable, str(SCRIPT), "--template", "template.yml", "--out", "out.yml"],
+        cwd=repo,
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("CIRCLE_")},
+            "CIRCLE_BRANCH": "feature",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert parser_default.returncode == 0, parser_default.stderr
+    assert "layer3_enabled is false" in parser_default.stderr
+    assert "layer3" not in (repo / "out.yml").read_text()
 
 
 def test_e2e_disabled(repo):

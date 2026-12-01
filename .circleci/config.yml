@@ -8,8 +8,10 @@
 # fails). Tags, dev, main and the merge queue get none: their build jobs check every
 # image they build. See docs/image-contract-tests.md.
 #
-# Layer 3 (docs/layer3.md) is off while layer3_enabled is false: the setup removes its jobs.
-# Flip the default to enable it, or trigger a pipeline with layer3_enabled=true to try it once.
+# Layer 3 (docs/layer3.md) is on: layer3_enabled defaults to true, so the setup keeps its
+# jobs on org feature branches with a packaging change. Trigger a pipeline with
+# layer3_enabled=false to skip it once; set the default back to false to switch it off for
+# every branch (the setup then removes its jobs).
 version: 2.1
 setup: true
 
@@ -17,7 +19,7 @@ parameters:
   layer3_enabled:
     description: Keep the Layer 3 jobs (feature branches with a packaging change only)
     type: boolean
-    default: false
+    default: true
 
 orbs:
   continuation: circleci/continuation@2.0.1

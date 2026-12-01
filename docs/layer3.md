@@ -5,15 +5,16 @@ test agent and validates that agent's connections through the Monte Carlo API, b
 change merges. Layers 1 and 2 are the [image contract checks](image-contract-tests.md) and
 the [impact map](impact-map.md). Only AWS is wired; GCP and Azure follow the same pattern.
 
-It is **off** until the setup config's `layer3_enabled` pipeline parameter is true
-(see [Enabling](#enabling)). Layer 3 jobs are not required by `build-ok`.
+It is **on** by default: the setup config's `layer3_enabled` pipeline parameter defaults to
+true (see [Switching it off](#switching-it-off) to skip it or turn it off). Layer 3 jobs are
+not required by `build-ok`, so a failed run does not block a merge.
 
 ## What runs when
 
 The setup job (`.circleci/config.yml`, `scripts/image_checks/pipeline_setup.py`) keeps the
 Layer 3 jobs of a platform only when all of these hold:
 
-- `layer3_enabled` is true;
+- `layer3_enabled` is true (the default);
 - the pipeline is for a branch of this repository: not a tag, `dev`, `main`, a merge-queue
   branch (`gh-readonly-queue/*`) or a pull request from a fork;
 - the branch is not one the roles' trust excludes (see [Roles](#roles)): a Dependabot
@@ -209,24 +210,30 @@ agents push: `mcd-claude-orchestrator/*`, `tank/*` and `rybot/*`. The setup scri
 (`UNTRUSTED_BRANCH_PREFIXES`) and both jobs' branch filters skip the same branches; change
 all three together (a test fails when the script and the filters differ). So **anyone who
 can push any other branch to this repository can assume them**, from a job they write
-themselves, whether or not Layer 3 is enabled and whatever the context's
+themselves, whether or not Layer 3 is switched on and whatever the context's
 restrictions. What bounds that: the build role reaches one dev-only repository, release tags
 there are immutable and checked against Docker Hub before use, and the run role can change
 nothing but the test function's code (its image). Anything else about the agent (its
 configuration, connections, IAM) is a human admin `terraform apply` of the stack.
 
-## Enabling
+## Switching it off
 
-1. The roles exist, the test agent stack is applied, and the context holds every variable
-   above.
-2. Try one pipeline: trigger a pipeline for a packaging branch with the parameter
-   `layer3_enabled = true` (CircleCI "Trigger Pipeline" or the API).
-3. Enable it for every branch: set `layer3_enabled`'s default to `true` in
-   `.circleci/config.yml`.
-4. To make it required later, add `layer3-run-aws` to `build-ok`'s `requires`, inside
-   `layer3` markers like the `image-check` lines.
+Layer 3 needs the roles, the applied test agent stack and every context variable above; all
+of them exist, and `layer3_enabled` defaults to `true` in `.circleci/config.yml`.
 
-### Adding GCP or Azure
+- Skip it for one pipeline: trigger the pipeline with the parameter
+  `layer3_enabled = false` (CircleCI "Trigger Pipeline" or the API). A push always uses the
+  default, so this is for a pipeline someone triggers by hand.
+- Switch it off for every branch: set `layer3_enabled`'s default back to `false` in
+  `.circleci/config.yml` and in `.circleci/continue_config.yml` (the continuation declares
+  the same parameter; a test fails when the two defaults differ, and another when the
+  setup's default is not `true`, so update that one in the same change). The setup then
+  removes the Layer 3 jobs from every pipeline.
+
+To make it required later, add `layer3-run-aws` to `build-ok`'s `requires`, inside `layer3`
+markers like the `image-check` lines.
+
+## Adding GCP or Azure
 
 Add the platform to the `platform` enum of `layer3-build-push` and `layer3-run`, its
 credential steps under a `when: equal [<platform>, << parameters.platform >>]` (like the AWS
