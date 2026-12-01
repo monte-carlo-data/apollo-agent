@@ -232,6 +232,12 @@ To release a new version:
   - Publish the release
 - This will trigger another build process that will publish the images to our `agent` repository in DockerHub and
   the ECR repo (for Lambda images only).
+- The tag must be on `main`: the `sign-prod-*` jobs refuse to sign a tag whose commit isn't on `main`.
+- Each published image is then signed by its own `sign-prod-*` job. If one fails, re-run that job only;
+  never re-run the publish job (version tags are immutable).
+- A release is done when every `sign-prod-*` job is green. To check it from outside:
+  `python3 scripts/image_signing/verify_image_signatures.py --version <version> --ecr-regions <region>,... --check-latest`
+  (see [Image signature verification](#image-signature-verification)).
 
 ## License
 

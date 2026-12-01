@@ -84,7 +84,8 @@ commands:
 
   # The sha256 comes from the release's cosign_checksums.txt, whose Sigstore signature
   # was verified (identity keyless@projectsigstore.iam.gserviceaccount.com) when pinned.
-  # Bump both together. linux-amd64 only: every publish executor is machine ubuntu-2204.
+  # Bump both together. linux-amd64 only: callers must run on an amd64
+  # machine executor (sign-image: ubuntu-2204).
   install-cosign:
     parameters:
       version:
@@ -504,8 +505,10 @@ jobs:
           push_latest: << parameters.push_latest >>
 
   # Signs one published image by digest with the KMS key in COSIGN_KMS_KEY (agent-publish-*
-  # contexts) and verifies it. With COSIGN_KMS_KEY unset it signs nothing. Separate from the
-  # publish jobs so a failed signature can be re-run without re-pushing immutable tags.
+  # contexts) and verifies it. With COSIGN_KMS_KEY unset, dev signs nothing and prod
+  # (expected_pub) fails; COSIGN_SIGNING_DISABLED=true turns signing off in either.
+  # Separate from the publish jobs so a failed signature can be re-run without re-pushing
+  # immutable tags.
   # Its pre-steps check out the code and set the version, as for the publish jobs.
   sign-image:
     machine:

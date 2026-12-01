@@ -7,7 +7,8 @@ pipeline can sign with it.
 - **Signed images:** every image a release publishes: Docker Hub `montecarlodata/agent`
   (all `<version>-<target>` tags and the `latest-*` tags that point to them) and the Lambda
   image in the `mcd-agent` ECR repositories of AWS account 590183797493, in every region.
-  Releases published before this file existed are not signed.
+  `<version>-generic` and `latest-generic` tags come from the generic agent and are not
+  covered by this key. Releases published before this file existed are not signed.
 - **Signature format:** a Cosign signature stored next to the image as the
   `sha256-<digest>.sig` tag, recorded in the public Rekor transparency log.
 - **Key fingerprint** (SHA-256 of the DER public key):
@@ -28,8 +29,9 @@ openssl pkey -pubin -in cosign.pub -outform DER | sha256sum
 
 ## Rotation
 
-A new key is added as `cosign-<YYYY-MM-DD>.pub` next to this file; older keys stay here so
-earlier releases keep verifying. Releases are never re-signed with a new key.
+The current key is always `cosign.pub`. On rotation the retired key is kept next to it,
+renamed `cosign-<retired-YYYY-MM-DD>.pub`, so earlier releases keep verifying. Releases are
+never re-signed with a new key.
 
 ## Compromise
 

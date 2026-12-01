@@ -104,14 +104,17 @@ class Registry:
         scope = f"repository:{repository}:pull"
         token = http_get_json(
             f"https://auth.docker.io/token?service=registry.docker.io&scope={scope}"
-        )["token"]
+        ).get("token")
+        if not token:
+            raise VerifyError(f"Docker Hub returned no pull token for {repository}")
         return cls("registry-1.docker.io", repository, f"Bearer {token}", repository)
 
     @classmethod
     def ecr(
         cls, account: str, region: str, repository: str, docker_config: Path
     ) -> Registry:
-        """cosign does not sign in to ECR on its own: it logs in to a throwaway config."""
+        """cosign does not log in to ECR from AWS credentials, so run ``cosign login``
+        into a throwaway DOCKER_CONFIG."""
         result = run(["aws", "ecr", "get-login-password", "--region", region])
         if result.returncode != 0:
             raise VerifyError(
@@ -131,11 +134,14 @@ class Registry:
 class Report:
     def __init__(self) -> None:
         self.failures = 0
+        self.checks = 0
 
     def ok(self, ref: str, detail: str) -> None:
+        self.checks += 1
         print(f"OK    {ref}  {detail}")
 
     def fail(self, ref: str, detail: str) -> None:
+        self.checks += 1
         self.failures += 1
         print(f"FAIL  {ref}  {detail}")
 
@@ -244,6 +250,12 @@ def main(argv: list[str] | None = None) -> int:
     if report.failures:
         print(f"{report.failures} check(s) failed")
         return 1
+    if not report.checks:
+        print(
+            "nothing to verify: no Docker Hub targets and no --ecr-regions",
+            file=sys.stderr,
+        )
+        return 2
     print("all signatures verified")
     return 0
 

@@ -1,25 +1,38 @@
-"""Tests for scripts/image_signing/sign_image.py, with cosign, docker and aws faked."""
+"""Tests for the image signing scripts and sign jobs, with cosign, docker, aws and the registry faked."""
 
 import importlib.util
+import os
 import re
+import shutil
 import subprocess
 import sys
+import textwrap
+import urllib.error
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts" / "image_signing" / "sign_image.py"
-if not SCRIPT.is_file():
+SCRIPT_DIR = ROOT / "scripts" / "image_signing"
+SCRIPT = SCRIPT_DIR / "sign_image.py"
+VERIFY_SCRIPT = SCRIPT_DIR / "verify_image_signatures.py"
+if not SCRIPT_DIR.is_dir():
     # The `tests` Docker stages copy tests/ but not scripts/; run-linter runs these.
     pytest.skip(
         "scripts/image_signing is not in this checkout", allow_module_level=True
     )
 
-spec = importlib.util.spec_from_file_location("sign_image", SCRIPT)
-sign_image = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = sign_image
-spec.loader.exec_module(sign_image)
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sign_image = load("sign_image", SCRIPT)
+verify_image = load("verify_image", VERIFY_SCRIPT)
 
 DIGEST = "sha256:" + "ab" * 32
 # A P-256 SubjectPublicKeyInfo; its DER sha256 is FINGERPRINT.
@@ -134,6 +147,31 @@ def test_no_key_signs_nothing(monkeypatch, capsys):
     assert "not signing" in capsys.readouterr().out
 
 
+def test_missing_key_with_expected_pub_fails_loud(monkeypatch, tmp_path, capsys):
+    runner = fake(monkeypatch)
+    monkeypatch.delenv("COSIGN_KMS_KEY", raising=False)
+    monkeypatch.delenv("COSIGN_SIGNING_DISABLED", raising=False)
+    (tmp_path / "cosign.pub").write_text(PUB)
+    args = ["--image", "montecarlodata/agent:1.2.3-azure"]
+    args += ["--expected-pub", str(tmp_path / "cosign.pub")]
+    assert sign_image.main(args) == 1
+    assert runner.calls == []
+    err = capsys.readouterr().err
+    assert err.startswith("IMAGE SIGNING FAILED:")
+    assert "COSIGN_KMS_KEY" in err
+
+
+def test_signing_can_be_disabled_explicitly(monkeypatch, tmp_path, capsys):
+    runner = fake(monkeypatch)
+    monkeypatch.setenv("COSIGN_SIGNING_DISABLED", "true")
+    (tmp_path / "cosign.pub").write_text(PUB)
+    args = ["--image", "montecarlodata/agent:1.2.3-azure"]
+    args += ["--expected-pub", str(tmp_path / "cosign.pub")]
+    assert main(tmp_path, *args) == 0
+    assert runner.calls == []
+    assert "COSIGN_SIGNING_DISABLED" in capsys.readouterr().out
+
+
 def test_expected_pub_matches(monkeypatch, tmp_path):
     fake(monkeypatch)
     (tmp_path / "cosign.pub").write_text(PUB)
@@ -232,14 +270,17 @@ def test_der_fingerprint_matches_openssl():
 
 
 CONFIG_PATH = ROOT / ".circleci" / "continue_config.yml"
-SIGNED = ["system-base", "oracle-pki", "azure", "cloudrun", "aws-proxied", "lambda"]
+
+
+def config_text():
+    if not CONFIG_PATH.is_file():
+        pytest.skip(".circleci/ is not in this checkout")
+    return CONFIG_PATH.read_text()
 
 
 def sign_entries():
-    """{name: entry text} for the workflow's sign-image entries."""
-    if not CONFIG_PATH.is_file():
-        pytest.skip(".circleci/ is not in this checkout")
-    workflow = CONFIG_PATH.read_text().split("\nworkflows:\n", 1)[1]
+    """{name: entry text} for every workflow entry (sign, publish and others)."""
+    workflow = config_text().split("\nworkflows:\n", 1)[1]
     entries = {}
     for chunk in re.split(r"(?m)^      - ", workflow)[1:]:
         name = re.search(r"(?m)^          name: (\S+)$", chunk)
@@ -248,11 +289,79 @@ def sign_entries():
     return entries
 
 
+def param(entry, key):
+    match = re.search(rf"(?m)^          {key}: (\S+)$", entry)
+    return match.group(1) if match else None
+
+
+def requires(entry):
+    block = entry.split("requires:", 1)[1].split("filters:", 1)[0]
+    return re.findall(r"(?m)^\s+- (\S+)", block)
+
+
+def published(env):
+    """([(suffix, publish job, Docker Hub repo)], aliases, ECR repo) of one env."""
+    entries = sign_entries()
+    images, aliases = [], set()
+    for name, entry in entries.items():
+        if name.startswith(f"build-and-push-{env}-") and param(entry, "tag_suffix"):
+            images.append(
+                (
+                    param(entry, "tag_suffix"),
+                    name,
+                    param(entry, "docker_hub_repository"),
+                )
+            )
+            if param(entry, "alias_tag_suffix"):
+                aliases.add(param(entry, "alias_tag_suffix"))
+    base = entries[f"build-and-push-{env}-base-images"]
+    for suffix in ("system-base", "oracle-pki"):
+        images.append(
+            (
+                suffix,
+                f"build-and-push-{env}-base-images",
+                param(base, "docker_hub_repository"),
+            )
+        )
+    lam = entries[f"build-and-push-lambda-{env}"]
+    images.append(
+        ("lambda", f"build-and-push-lambda-{env}", param(lam, "docker_hub_repository"))
+    )
+    return images, aliases, param(lam, "aws_ecr_repository")
+
+
 @pytest.mark.parametrize("env", ["dev", "prod"])
 def test_every_published_image_has_a_sign_job(env):
-    names = {n for n, e in sign_entries().items() if e.startswith("sign-image:")}
-    expected = {f"sign-{env}-{s}" for s in SIGNED + ["lambda-ecr"]}
-    assert expected <= names
+    entries = sign_entries()
+    images, _, ecr_repository = published(env)
+    assert {s for s, _, _ in images} >= {"system-base", "oracle-pki", "lambda"}
+    for suffix, publish_job, repository in images:
+        assert repository, publish_job
+        entry = entries[f"sign-{env}-{suffix}"]
+        assert entry.startswith("sign-image:"), suffix
+        assert publish_job in requires(entry), suffix
+        assert param(entry, "image").startswith(f"montecarlodata/{repository}:"), suffix
+    ecr = entries[f"sign-{env}-lambda-ecr"]
+    assert ecr.startswith("sign-image:")
+    assert f"build-and-push-lambda-{env}" in requires(ecr)
+    assert param(ecr, "registry") == "ecr"
+    assert f"/{ecr_repository}:" in param(ecr, "image")
+
+
+def test_queue_publishes_need_no_sign_job():
+    entries = sign_entries()
+    queue = [n for n in entries if re.match(r"build-and-push-(lambda-)?queue", n)]
+    assert queue
+    for env in ("dev", "prod"):
+        images, _, _ = published(env)
+        assert not any("queue" in job for _, job, _ in images)
+    assert not [n for n in entries if n.startswith("sign-") and "queue" in n]
+
+
+def test_verify_targets_are_the_published_suffixes_and_aliases():
+    images, aliases, _ = published("prod")
+    assert aliases
+    assert set(verify_image.HUB_TARGETS) == {s for s, _, _ in images} | aliases
 
 
 def test_dev_sign_jobs_run_only_on_dev():
@@ -284,11 +393,63 @@ def test_lambda_publish_uses_the_signing_context(env):
     assert "- aether-" not in entry
 
 
-VERIFY_SCRIPT = ROOT / "scripts" / "image_signing" / "verify_image_signatures.py"
-verify_spec = importlib.util.spec_from_file_location("verify_image", VERIFY_SCRIPT)
-verify_image = importlib.util.module_from_spec(verify_spec)
-sys.modules[verify_spec.name] = verify_image
-verify_spec.loader.exec_module(verify_image)
+def sign_job():
+    match = re.search(r"(?ms)^  sign-image:\n.*?(?=^  [a-z#])", config_text())
+    assert match
+    return match.group(0)
+
+
+def sign_step(containing):
+    (step,) = [c for c in re.split(r"(?m)^      - ", sign_job()) if containing in c]
+    return step
+
+
+def test_tag_signing_is_refused_off_main():
+    step = sign_step('git merge-base --is-ancestor "$CIRCLE_SHA1"')
+    check = step.index('git merge-base --is-ancestor "$CIRCLE_SHA1"')
+    assert step.index('if [ -n "${CIRCLE_TAG:-}" ]') < check < step.index("exit 1")
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash not found")
+@pytest.mark.parametrize(
+    "recursive, expected_pub",
+    [("true", "cosign.pub"), ("false", "")],
+)
+def test_sign_step_passes_its_parameters_to_the_script(
+    tmp_path, recursive, expected_pub
+):
+    step = sign_step("Sign and verify << parameters.image >>")
+    block = re.search(r"command: \|\n((?:            .*\n?)+)", step).group(1)
+    script = textwrap.dedent(block)
+    for key, value in {
+        "image": "montecarlodata/agent:1.2.3-azure",
+        "registry": "dockerhub",
+        "recursive": recursive,
+        "expected_pub": expected_pub,
+    }.items():
+        script = script.replace(f"<< parameters.{key} >>", value)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    argv_file = tmp_path / "argv"
+    python3 = bindir / "python3"
+    python3.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {argv_file}\n")
+    python3.chmod(0o755)
+    (tmp_path / "run.sh").write_text(script)
+    env = {**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}"}
+    result = subprocess.run(
+        ["bash", str(tmp_path / "run.sh")], env=env, cwd=tmp_path, capture_output=True
+    )
+    assert result.returncode == 0, result.stderr
+    argv = argv_file.read_text().splitlines()
+    assert argv[0] == "scripts/image_signing/sign_image.py"
+    assert argv[argv.index("--image") + 1] == "montecarlodata/agent:1.2.3-azure"
+    assert argv[argv.index("--registry") + 1] == "dockerhub"
+    assert ("--recursive" in argv) == (recursive == "true")
+    if expected_pub:
+        assert argv[argv.index("--expected-pub") + 1] == expected_pub
+    else:
+        assert "--expected-pub" not in argv
+
 
 HUB = "https://registry-1.docker.io/v2/montecarlodata/agent/manifests/"
 ECR_HOST = "590183797493.dkr.ecr.us-east-1.amazonaws.com"
@@ -403,3 +564,72 @@ def test_insecure_ignore_tlog_is_passed_to_cosign(monkeypatch, tmp_path):
 
 def test_missing_key_is_a_usage_error(tmp_path):
     assert verify_image.main(["--version", "1.2.3", "--key", str(tmp_path / "x")]) == 2
+
+
+def test_nothing_to_verify_is_a_usage_error(tmp_path, capsys):
+    (tmp_path / "cosign.pub").write_text(PUB)
+    args = ["--version", "1.2.3", "--key", str(tmp_path / "cosign.pub"), "--no-hub"]
+    assert verify_image.main(args) == 2
+    out = capsys.readouterr()
+    assert "nothing to verify" in out.out + out.err
+
+
+def test_empty_targets_verify_nothing_and_fail(monkeypatch, tmp_path, capsys):
+    fake_verify(monkeypatch, all_hub_tags())
+    assert verify_main(tmp_path, "--targets", ",") == 2
+    out = capsys.readouterr()
+    assert "nothing to verify" in out.out + out.err
+
+
+class FakeResponse:
+    def __init__(self, headers):
+        self.headers = headers
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def raising(error):
+    def urlopen(*args, **kwargs):
+        raise error
+
+    return urlopen
+
+
+URL = "https://registry-1.docker.io/v2/x/manifests/t"
+
+
+def test_http_head_returns_none_for_a_missing_tag(monkeypatch):
+    error = urllib.error.HTTPError(URL, 404, "Not Found", {}, None)
+    monkeypatch.setattr(verify_image.urllib.request, "urlopen", raising(error))
+    assert verify_image.http_head(URL, {}) is None
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.HTTPError(URL, 500, "Server Error", {}, None),
+        urllib.error.URLError("boom"),
+    ],
+)
+def test_http_head_raises_on_other_errors(monkeypatch, error):
+    monkeypatch.setattr(verify_image.urllib.request, "urlopen", raising(error))
+    with pytest.raises(verify_image.VerifyError):
+        verify_image.http_head(URL, {})
+
+
+def test_http_head_returns_the_digest_header(monkeypatch):
+    response = FakeResponse({"Docker-Content-Digest": DIGEST})
+    monkeypatch.setattr(
+        verify_image.urllib.request, "urlopen", lambda *a, **k: response
+    )
+    assert verify_image.http_head(URL, {}) == DIGEST
+
+
+def test_docker_hub_without_a_token_is_a_verify_error(monkeypatch):
+    monkeypatch.setattr(verify_image, "http_get_json", lambda url: {})
+    with pytest.raises(verify_image.VerifyError):
+        verify_image.Registry.docker_hub("montecarlodata/agent")
