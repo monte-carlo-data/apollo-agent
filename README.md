@@ -172,6 +172,15 @@ upgrades and validates as usual, and so does a version that can't be read or par
 say), so a real problem still fails in the upgrade or the version check. The `*-prod-*-merge-queue` jobs don't
 run this check (`skip_if_superseded` defaults to off).
 
+On GCP the upgrade can fail with `Update failed: 400 Container import failed`. Cloud Run pulls Docker Hub images
+through Google's `mirror.gcr.io`, which throttles its reads from Docker Hub while it fetches a freshly pushed tag
+(YET-3751); the image itself is normally fine. The `Update agent` step then fails at once with a line marked
+`golden-agent-import-failed` (`scripts/golden_agent/upgrade_failure.py`). Rerunning the job doesn't help: it sends
+the same image, Cloud Run creates no new revision and returns the same error. A new pipeline does, because a new tag
+gets a new revision: a new `dev` pipeline (a new commit is one way to get it), or the PR put back in the merge
+queue (the `gcp-prod-*-merge-queue` job reports it the same way). The agent keeps running its previous version meanwhile.
+A `404` or `429` from the same step is the mirror not resolving the tag yet, and is retried for up to 30 minutes.
+
 CircleCI implements each group with two extra jobs in the workflow, `serial-start-N` (lock) before the golden
 job and `serial-end-N` (unlock) after it, so in the API the golden job depends on `serial-start-N`, not on the
 build job. While a job waits for its group, `serial-start-N` is `running` and the golden job is `blocked` (the
