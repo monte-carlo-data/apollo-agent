@@ -605,7 +605,11 @@ jobs:
           background: true
           command: |
             set +e
-            "$L3_PY" scripts/layer3/agent_lease.py hold --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json"
+            "$L3_PY" scripts/layer3/agent_lease.py hold --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json" &
+            # The release step stops the holder by this PID. Never by a command line pattern:
+            # a step's shell has its whole script on its command line, so it would match too.
+            echo $! > "$L3_DIR/hold.pid"
+            wait $!
             rc=$?
             # Stopped by the release step: not a failure.
             if [ -e "$L3_DIR/released" ]; then exit 0; fi
@@ -665,7 +669,8 @@ jobs:
           when: always
           command: |
             touch "$L3_DIR/released" 2>/dev/null || true
-            pkill -f 'agent_lease.py hold' || true
+            # Stop the background holder; none, or one that already exited, is fine.
+            if [ -f "$L3_DIR/hold.pid" ]; then kill "$(< "$L3_DIR/hold.pid")" 2>/dev/null || true; fi
             if [ ! -f "$L3_DIR/lease.json" ]; then echo "no lease held"; exit 0; fi
             "$L3_PY" scripts/layer3/agent_lease.py release --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json"
 

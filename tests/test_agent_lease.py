@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import signal
 import sys
 from pathlib import Path
 
@@ -252,6 +253,30 @@ def test_hold_renews_each_interval(tmp_path, clock, client):
     assert lease_mod.hold(client, TABLE, path, interval=60, ttl=600, max_rounds=2) == 0
     assert clock.sleeps == [60, 60]
     assert json.loads(path.read_text())["expires_at"] == T0 + 720
+
+
+def test_hold_stops_quietly_on_sigterm(tmp_path, monkeypatch, client, capsys):
+    """The release step of the CI job stops the holder with SIGTERM: exit 0, no traceback."""
+    path = tmp_path / "lease.json"
+    write_lease(path)
+
+    def not_handled(signum, frame):
+        raise AssertionError("hold does not handle SIGTERM")
+
+    monkeypatch.setattr(
+        lease_mod, "sleep", lambda seconds: signal.raise_signal(signal.SIGTERM)
+    )
+    previous = signal.signal(signal.SIGTERM, not_handled)
+    try:
+        args = ["hold", "--table", TABLE, "--lease", str(path)]
+        assert lease_mod.main(args, client=client) == 0
+        # The handler is only in place while holding.
+        assert signal.getsignal(signal.SIGTERM) is not_handled
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == "stopped holding the lease\n"
 
 
 def test_hold_loses_lease_writes_marker_and_exits_4(tmp_path, clock, client):
