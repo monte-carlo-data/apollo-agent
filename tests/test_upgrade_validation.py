@@ -159,6 +159,21 @@ class AllowlistTests(TestCase):
                         current_version="1.8.6",
                     )
 
+    def test_artifact_registry_digest_candidate_compares_path(self):
+        validate_upgrade_image(
+            image=f"{_AR_PREFIX}/montecarlodata/pre-release-agent@sha256:abc123",
+            current_image=_AR_CURRENT,
+            current_version="1.8.6",
+            allow_unversioned=True,
+        )
+        with self.assertRaisesRegex(AgentConfigurationError, "not from an allowed"):
+            validate_upgrade_image(
+                image=f"{_AR_PREFIX}/evil/pre-release-agent@sha256:abc123",
+                current_image=_AR_CURRENT,
+                current_version="1.8.6",
+                allow_unversioned=True,
+            )
+
     def test_ecr_same_account_with_wildcard_allowed(self):
         # ECR/Lambda tags are plain semver with no platform suffix
         validate_upgrade_image(
