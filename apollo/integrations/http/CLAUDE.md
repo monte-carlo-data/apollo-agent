@@ -13,6 +13,10 @@ services, RFC 1918 ranges (where not expected), and other sensitive targets.
   `safety_policy` context manager that activates it per-thread. Also the shared
   checks every enforcement point uses (`preflight_host`, `is_blocked_ip`,
   `iter_connectable_ips`).
+- **`relative_path.py`** — `validate_relative_rest_path` and `has_dot_segment`: the
+  shared check that a caller-supplied REST `path` is relative, host-free and has
+  no `.`/`..` segments. Used by the Snowflake, Salesforce Data Cloud and Azure
+  Data Factory clients.
 - **`httpx_safety.py`** — the same guard for `httpx` clients (`httpx` doesn't use
   `urllib3`): `SafeNetworkBackend` (httpcore network backend) and
   `harden_async_client`. Used by the MCP client.

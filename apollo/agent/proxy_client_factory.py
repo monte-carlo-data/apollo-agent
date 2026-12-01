@@ -222,6 +222,16 @@ def _get_proxy_client_power_bi(
     return PowerBiProxyClient(credentials=credentials, platform=platform)
 
 
+def _get_proxy_client_azure_data_factory(
+    credentials: Optional[Dict], platform: str, **kwargs  # type: ignore
+) -> BaseProxyClient:
+    from apollo.integrations.azure_data_factory.adf_proxy_client import (
+        AzureDataFactoryProxyClient,
+    )
+
+    return AzureDataFactoryProxyClient(credentials=credentials, platform=platform)
+
+
 def _get_proxy_client_glue(
     credentials: Optional[Dict], platform: str, **kwargs  # type: ignore
 ) -> BaseProxyClient:
@@ -460,6 +470,7 @@ _CLIENT_FACTORY_MAPPING = {
     "sap-hana": _get_proxy_client_sap_hana,
     "motherduck": _get_proxy_client_motherduck,
     "power-bi": _get_proxy_client_power_bi,
+    "azure-data-factory": _get_proxy_client_azure_data_factory,
     "glue": _get_proxy_client_glue,
     "athena": _get_proxy_client_athena,
     "presto": _get_proxy_client_presto,
