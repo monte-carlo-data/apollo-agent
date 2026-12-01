@@ -334,12 +334,55 @@ def test_layer3_jobs_never_expose_logs(job):
     for forbidden in (
         "set -x",
         "store_artifacts",
-        "persist_to_workspace",
         "terraform",
         "cat ",
     ):
         assert forbidden not in body, forbidden
     assert body.count("-- docker push") == body.count("docker push")
+
+
+def _steps(body):
+    """The job's steps, each from its `      - ` line to the next one, without comments."""
+    lines = body[body.index("\n    steps:\n") :].split("\n")
+    text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    return re.split(r"(?m)^      - ", text)[1:]
+
+
+def _step(body, name):
+    found = [s for s in _steps(body) if f"name: {name}\n" in s]
+    assert len(found) == 1, name
+    return found[0]
+
+
+def test_build_job_persists_only_the_branch_image_record():
+    body = _job(CONTINUE.read_text(), "layer3-build-push")
+    steps_ = _steps(body)
+    persist = [s for s in steps_ if s.startswith("persist_to_workspace:")]
+    # .l3 also holds docker logs that name the registry: only the record leaves the job.
+    assert [s.split() for s in persist] == [
+        ["persist_to_workspace:", "root:", ".l3", "paths:", "-", "branch-image.json"]
+    ]
+    assert "attach_workspace" not in body
+    record = _step(body, "Record the pushed branch image's digest")
+    assert "ci_steps.py record-image --repository-env L3_IMAGE_REPOSITORY" in record
+    assert '--tag "$NEXT_VERSION"' in record
+    assert '--push-log "$L3_DIR/push-branch.log"' in record
+    assert '--out "$L3_DIR/branch-image.json"' in record
+    names = [s.split("\n", 1)[0] for s in steps_]
+    push = next(i for i, s in enumerate(steps_) if "name: Push the branch image" in s)
+    assert steps_.index(record) == push + 1
+    assert names[push + 2] == "persist_to_workspace:"
+
+
+def test_run_job_attaches_the_workspace_and_persists_nothing():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    steps_ = _steps(body)
+    assert "persist_to_workspace" not in body
+    attach = [s for s in steps_ if s.startswith("attach_workspace:")]
+    assert [s.split() for s in attach] == [["attach_workspace:", "at:", ".l3"]]
+    assert steps_.index(attach[0]) < steps_.index(
+        _step(body, "Reset the agent to the latest release image")
+    )
 
 
 def test_layer3_run_has_no_terraform_and_no_raw_aws_calls():
@@ -349,6 +392,49 @@ def test_layer3_run_has_no_terraform_and_no_raw_aws_calls():
     assert body.count("ci_steps.py update-image") == 2
     # the release digest is checked before the reset
     assert body.index("verify-release") < body.index("Reset the agent")
+
+
+@pytest.mark.parametrize(
+    "step,record,tag",
+    [
+        ("Reset the agent to the latest release image", "release", "$L3_RELEASE"),
+        ("Upgrade the agent to the branch image", "branch", "$NEXT_VERSION"),
+    ],
+)
+def test_run_job_updates_the_function_by_digest_never_by_tag(step, record, tag):
+    # Security: UpdateFunctionCode by image digest. rc tags stay mutable, so another
+    # branch could repoint one between push and update.
+    text = _step(_job(CONTINUE.read_text(), "layer3-run"), step)
+    assert text.count("ci_steps.py update-image") == 1
+    assert (
+        f'digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest '
+        f'--file "$L3_DIR/{record}-image.json" --expect-tag "{tag}")' in text
+    )
+    update = text[text.index("ci_steps.py update-image") :]
+    assert '--digest "$digest"' in update
+    assert f'--label "{tag}"' in update
+    assert "--tag" not in update
+    assert "$L3_IMAGE_REPOSITORY:" not in text  # no <repository>:<tag> reference
+
+
+def test_run_job_resets_to_the_digest_verify_release_checked():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    verify = _step(body, "Check the release image is the published one")
+    assert '--digest-out "$L3_DIR/release-image.json"' in verify
+    assert body.count("release-image.json") == 2  # written there, read by the reset
+
+
+def test_run_job_health_expects_the_branch_image_digest():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    health = _step(body, "Agent health (expect the branch version, build and image)")
+    assert (
+        'image-digest --file "$L3_DIR/branch-image.json" --expect-tag "$NEXT_VERSION")'
+        in health
+    )
+    assert '--expect-image-digest "$digest"' in health
+    assert '--expect-version "$NEXT_VERSION"' in health
+    assert "--expect-build << pipeline.number >>" in health
+    assert "--expect-image-tag" not in body
 
 
 def test_layer3_run_releases_the_lease_always():

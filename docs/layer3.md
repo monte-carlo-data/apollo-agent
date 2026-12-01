@@ -36,10 +36,41 @@ Per platform (AWS shown), with context `apollo-agent-layer3`:
 
 | job | what it does |
 |---|---|
-| `layer3-build-push-aws` (after `run-linter`) | Assumes the build role with CircleCI OIDC (`$CIRCLE_OIDC_TOKEN_V2`). Builds the `lambda` image as `<next>rc<pipeline>` (the `generate-version-number-dev` version, `build_number` = pipeline number, `--provenance=false`: a single-platform manifest), runs the image contract checks on it and pushes it to the Layer 3 repository. Then mirrors the latest release (highest `v*` tag reachable from `origin/main`) as tag `<release>` if it is not there yet ([release mirror](#the-release-mirror)). |
-| `layer3-run-aws` (after the build) | Writes the test connection ids from the context to a file. Assumes the run role (2 h session). Acquires the test agent's lease (`scripts/layer3/agent_lease.py`, waits up to 45 min for another branch) and renews it in a background step; every later step first checks it still holds the lease and fails at once if it was lost. Checks the release tag is the published image ([release mirror](#the-release-mirror)), then updates the test agent's Lambda function twice (`ci_steps.py update-image`: `UpdateFunctionCode` with the image URI, then waits for `LastUpdateStatus` `Successful`, failing on `Failed` or after 10 min): to `<repo>:<release>` (reset), then to `<repo>:<next>rc<pipeline>` (upgrade). Waits for agent health to report the branch version, build and image tag (`mc_check.py health`), runs the [gate](#the-gate), and releases the lease (`when: always`). |
+| `layer3-build-push-aws` (after `run-linter`) | Assumes the build role with CircleCI OIDC (`$CIRCLE_OIDC_TOKEN_V2`). Builds the `lambda` image as `<next>rc<pipeline>` (the `generate-version-number-dev` version, `build_number` = pipeline number, `--provenance=false`: a single-platform manifest), runs the image contract checks on it and pushes it to the Layer 3 repository. Records the pushed image's manifest digest in `.l3/branch-image.json` (`ci_steps.py record-image`) and persists that one file to the workspace ([by digest](#updates-are-by-digest-never-by-tag)). Then mirrors the latest release (highest `v*` tag reachable from `origin/main`) as tag `<release>` if it is not there yet ([release mirror](#the-release-mirror)). |
+| `layer3-run-aws` (after the build) | Attaches the workspace (the branch image's digest). Writes the test connection ids from the context to a file. Assumes the run role (2 h session). Acquires the test agent's lease (`scripts/layer3/agent_lease.py`, waits up to 45 min for another branch) and renews it in a background step; every later step first checks it still holds the lease and fails at once if it was lost. Checks the release tag is the published image ([release mirror](#the-release-mirror)) and writes the checked digest to `.l3/release-image.json`, then updates the test agent's Lambda function twice (`ci_steps.py update-image --digest`: `UpdateFunctionCode` with `<repo>@sha256:<digest>`, then waits for `LastUpdateStatus` `Successful`, failing on `Failed` or after 10 min, and fails unless the function's `CodeSha256` is that digest): to the release's digest (reset), then to the branch image's digest (upgrade). Waits for agent health to report the branch version, build and image digest (`mc_check.py health --expect-image-digest`), runs the [gate](#the-gate), and releases the lease (`when: always`). |
 
 The lease makes branches take turns on the single test agent.
+
+### Updates are by digest, never by tag
+
+Security's requirement for the run role: `UpdateFunctionCode` is called with an image
+digest (`<repository>@sha256:...`), not a tag. `rc` tags stay mutable, and any branch can
+assume the build role, so another branch could repoint `<next>rc<pipeline>` between this
+pipeline's push and its update; the test agent would then run an image nobody built here. A
+digest names one manifest.
+
+- **Branch image.** After the push, `ci_steps.py record-image` takes the digest from docker's
+  own record of the push (`docker image inspect`, the `RepoDigests` entry of the Layer 3
+  repository; exactly one is required) and checks it equals the `digest:` line of the push
+  log. It does not ask the registry what the tag points at: that lookup has the race the
+  digest is meant to close. It writes `{"tag", "digest"}` to `.l3/branch-image.json`, which
+  the build job persists to the workspace (that file only; no registry name or account id
+  in it) and the run job attaches.
+- **Release image.** `ci_steps.py verify-release --digest-out` writes the digest it has just
+  checked, Docker Hub's published one, to `.l3/release-image.json`. The mirror keeps the
+  digest, so the same manifest is in the Layer 3 repository. The reset uses that file, in
+  the same job: one lookup, and what was checked is what is deployed.
+- **Reading a record.** `ci_steps.py image-digest --file F --expect-tag T` prints the digest
+  and exits 2 if the file is missing, malformed or written for another tag.
+- **`update-image`** has no `--tag` option and rejects anything that is not
+  `sha256:<64 hex digits>` (exit 2) before any AWS call. After `LastUpdateStatus` is
+  `Successful` it compares the function's `CodeSha256` (for image functions, the image
+  digest without `sha256:`) with the requested digest and exits 1 if they differ.
+- **Health** then requires the agent's reported image (`platform_info.image`, the function's
+  live `ImageUri`) to end with `@<digest>`. A reported tag is not accepted as evidence.
+
+The run job makes no AWS call beyond `lambda:UpdateFunctionCode`,
+`lambda:GetFunctionConfiguration` and `ecr:DescribeImages` (plus the lease table).
 
 ### No Terraform in CI
 
@@ -69,13 +100,18 @@ ARNs, agent, deployment or connection ids:
   (`scripts/layer3/ci_steps.py quiet`). On success the job prints only the push digest; on
   failure only the `ERROR:` lines, with URLs, ARNs, UUIDs, AWS access key ids and 12-digit
   account ids redacted.
-- AWS responses are never printed: the Lambda update prints the tag, `LastUpdateStatus`,
-  `State` and, on failure, the reason code; AWS errors print their error code only.
+- AWS responses are never printed: the Lambda update prints the tag and digest,
+  `LastUpdateStatus`, `State` and, on failure, the reason code; AWS errors print their
+  error code only. Image digests are printed (they identify content, not an account); the
+  repository they are in never is.
 - The connection ids go from the context to an owner-only file; only their types are printed.
-- Nothing is stored as an artifact or in the workspace, nothing `cat`s a file, no `set -x`.
+- Nothing is stored as an artifact, nothing `cat`s a file, no `set -x`. The workspace gets
+  one file, `branch-image.json` (the branch image's tag and digest); the docker logs next
+  to it in `.l3/` stay in the job.
 - Role ARNs, the function name and the image repository come from the context, which
   CircleCI also masks.
-- `mc_check.py` prints versions, connection types, validation names and outcomes only.
+- `mc_check.py` prints versions, the image's tag and digest, connection types, validation
+  names and outcomes only.
 
 ## The release mirror
 
@@ -107,7 +143,8 @@ disagree.
 Any branch can assume the build role, so any branch could push another image under a
 release tag nobody has mirrored yet, and immutability would keep it. Before the reset,
 `layer3-run-aws` checks again (`ci_steps.py verify-release`) that the tag's manifest digest
-equals Docker Hub's `linux/amd64` digest and fails with both digests otherwise. Fixing a
+equals Docker Hub's `linux/amd64` digest and fails with both digests otherwise. The reset
+then uses that digest, not the tag. Fixing a
 wrong tag takes an admin: delete the tag (the roles cannot), then the next build mirrors it.
 This protects every honest branch's run; it does not stop a branch that edits these jobs
 from deploying what it wants to the test agent, which the run role's limits bound.
@@ -133,8 +170,8 @@ Only the last run counts.
 To make WARN fail the job too, set `fail_on_warn: true` on `layer3-run-aws` in the
 `build-and-deploy` workflow of `.circleci/continue_config.yml`.
 
-Health fails the job if the agent doesn't report the branch's version, build and image tag
-within `health_timeout` (600 s; `layer3-run` parameter).
+Health fails the job if the agent doesn't report the branch's version, build and image
+digest within `health_timeout` (600 s; `layer3-run` parameter).
 
 ## Context `apollo-agent-layer3`
 
@@ -212,14 +249,15 @@ python scripts/layer3/agent_lease.py acquire --table <lease table> --agent-id <a
 python scripts/layer3/agent_lease.py hold --table <lease table> --lease /tmp/lease.json &
 
 python scripts/layer3/ci_steps.py verify-release --repository-env L3_IMAGE_REPOSITORY \
-  --tag <release> --variant lambda
+  --tag <release> --variant lambda --digest-out /tmp/release-image.json
 python scripts/layer3/ci_steps.py update-image --function-env L3_AWS_FUNCTION_NAME \
-  --repository-env L3_IMAGE_REPOSITORY --tag <release>       # reset
+  --repository-env L3_IMAGE_REPOSITORY --label <release> \
+  --digest "$(python scripts/layer3/ci_steps.py image-digest --file /tmp/release-image.json)"  # reset
 python scripts/layer3/ci_steps.py update-image --function-env L3_AWS_FUNCTION_NAME \
-  --repository-env L3_IMAGE_REPOSITORY --tag <branch tag>    # upgrade
+  --repository-env L3_IMAGE_REPOSITORY --label <branch tag> --digest <branch digest>           # upgrade
 
 python scripts/layer3/mc_check.py health --agent-id <agent id> --expect-version <branch tag> \
-  --expect-build <build number> --expect-image-tag <branch tag>
+  --expect-build <build number> --expect-image-digest <branch digest>
 python scripts/layer3/ci_steps.py write-connection-ids --env L3_AWS_CONNECTION_IDS \
   --platform aws --out /tmp/connections.json
 python scripts/layer3/ci_steps.py validate --connections /tmp/connections.json \
@@ -228,8 +266,9 @@ python scripts/layer3/ci_steps.py validate --connections /tmp/connections.json \
 kill %1; python scripts/layer3/agent_lease.py release --table <lease table> --lease /tmp/lease.json
 ```
 
-A branch image can be taken from a CI run (tag `<next>rc<pipeline>` in the repository) or
-built and pushed by hand the same way `layer3-build-push-aws` does.
+A branch image can be taken from a CI run (its digest is the "was pushed as" line of
+`layer3-build-push-aws`) or built and pushed by hand the same way that job does; `docker
+push` prints the digest.
 
 ## Code
 
@@ -238,7 +277,7 @@ built and pushed by hand the same way `layer3-build-push-aws` does.
 | `.circleci/config.yml` | `layer3_enabled`; passes the setup's selection to the continuation |
 | `.circleci/continue_config.yml` | jobs `layer3-build-push`, `layer3-run`, commands `layer3-release-version`, `layer3-lease-check` |
 | `scripts/image_checks/pipeline_setup.py` | which platforms and connection types run |
-| `scripts/layer3/ci_steps.py` | OIDC role assumption, quiet docker runs with redaction, release mirror and digest check, connection ids file, Lambda image update, the gate |
+| `scripts/layer3/ci_steps.py` | OIDC role assumption, quiet docker runs with redaction, release mirror and digest check, image digest records, connection ids file, Lambda image update by digest, the gate |
 | `scripts/layer3/agent_lease.py`, `scripts/layer3/mc_check.py` | lease and Monte Carlo checks ([README](../scripts/layer3/README.md)) |
 
 Tests (`tests/test_layer3_*.py`, `tests/test_agent_lease.py`, `tests/test_mc_check.py`) run

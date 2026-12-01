@@ -471,9 +471,237 @@ def test_load_connection_ids_errors(tmp_path):
         steps.load_connection_ids(_connections(tmp_path, ids="x"))
 
 
+# -- image records (tag + digest, handed from step to step) -----------------------------
+
+BRANCH_TAG = "1.14.9rc42"
+BRANCH_DIGEST = "sha256:" + "c" * 64
+OTHER_DIGEST = "sha256:" + "d" * 64
+
+MALFORMED_DIGESTS = [
+    "",
+    BRANCH_TAG,
+    "latest",
+    "sha256:abc",
+    "sha256:" + "C" * 64,
+    "sha256:" + "c" * 63,
+    "sha256:" + "c" * 65,
+    "sha512:" + "c" * 64,
+    "c" * 64,
+    f"{REPO}:{BRANCH_TAG}",
+    f"{BRANCH_TAG}@{BRANCH_DIGEST}",
+    BRANCH_DIGEST + "\n",
+]
+
+
+@pytest.mark.parametrize("value", MALFORMED_DIGESTS)
+def test_function_image_uri_rejects_anything_but_a_digest(value):
+    with pytest.raises(steps.UsageError, match="sha256:<64 hex"):
+        steps.function_image_uri(REPO, value)
+
+
+def test_function_image_uri_is_the_repository_at_the_digest():
+    assert steps.function_image_uri(REPO, BRANCH_DIGEST) == f"{REPO}@{BRANCH_DIGEST}"
+
+
+def test_image_record_round_trip(tmp_path):
+    path = tmp_path / "l3" / "branch-image.json"
+    steps.write_image_record(path, BRANCH_TAG, BRANCH_DIGEST)
+    # Tag and digest only: the file goes into the workspace, so no registry or account.
+    assert json.loads(path.read_text()) == {"tag": BRANCH_TAG, "digest": BRANCH_DIGEST}
+    assert steps.read_image_record(path, BRANCH_TAG) == BRANCH_DIGEST
+    assert steps.read_image_record(path, None) == BRANCH_DIGEST
+
+
+def test_image_record_of_another_tag_is_refused(tmp_path):
+    path = tmp_path / "branch-image.json"
+    steps.write_image_record(path, "1.14.9rc41", BRANCH_DIGEST)
+    with pytest.raises(steps.UsageError, match="is for tag 1.14.9rc41, not 1.14.9rc42"):
+        steps.read_image_record(path, BRANCH_TAG)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,
+        "not json",
+        "[]",
+        json.dumps({"tag": BRANCH_TAG}),
+        json.dumps({"tag": BRANCH_TAG, "digest": BRANCH_TAG}),
+        json.dumps({"tag": BRANCH_TAG, "digest": "sha256:abc"}),
+        json.dumps({"tag": BRANCH_TAG, "digest": 7}),
+    ],
+)
+def test_image_record_unreadable_or_malformed(tmp_path, content):
+    path = tmp_path / "branch-image.json"
+    if content is not None:
+        path.write_text(content)
+    with pytest.raises(steps.UsageError):
+        steps.read_image_record(path, BRANCH_TAG)
+
+
+def test_write_image_record_refuses_a_malformed_digest(tmp_path):
+    with pytest.raises(steps.UsageError):
+        steps.write_image_record(tmp_path / "x.json", BRANCH_TAG, BRANCH_TAG)
+    assert not (tmp_path / "x.json").exists()
+
+
+def test_image_digest_cli_prints_the_digest_only(tmp_path, capsys):
+    path = tmp_path / "branch-image.json"
+    steps.write_image_record(path, BRANCH_TAG, BRANCH_DIGEST)
+    argv = ["image-digest", "--file", str(path), "--expect-tag", BRANCH_TAG]
+    assert steps.main(argv) == 0
+    assert capsys.readouterr().out == BRANCH_DIGEST + "\n"
+
+
+def test_image_digest_cli_prints_nothing_on_stdout_when_it_fails(tmp_path, capsys):
+    # The job uses $(... image-digest ...): a failure must leave nothing to pass on.
+    path = tmp_path / "branch-image.json"
+    steps.write_image_record(path, "1.14.9rc41", BRANCH_DIGEST)
+    argv = ["image-digest", "--file", str(path), "--expect-tag", BRANCH_TAG]
+    assert steps.main(argv) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "not 1.14.9rc42" in out.err
+    assert steps.main(["image-digest", "--file", str(tmp_path / "none.json")]) == 2
+    assert capsys.readouterr().out == ""
+
+
+# -- record-image (build job): the digest of the image docker just pushed ---------------
+
+
+def _inspect(entries=None, code=0, raw=None):
+    seen = []
+
+    def run(reference):
+        seen.append(reference)
+        return code, raw if raw is not None else json.dumps(entries)
+
+    run.seen = seen
+    return run
+
+
+def _record_args(tmp_path, **overrides):
+    values = {
+        "repository_env": "L3_IMAGE_REPOSITORY",
+        "tag": BRANCH_TAG,
+        "push_log": None,
+        "out": tmp_path / "l3" / "branch-image.json",
+    }
+    values.update(overrides)
+    return argparse.Namespace(**values)
+
+
+def _no_registry_in(capsys):
+    out = capsys.readouterr()
+    printed = out.out + out.err
+    for leak in (ACCOUNT, "amazonaws", "dkr.ecr"):
+        assert leak not in printed
+    return printed
+
+
+def test_record_image_writes_the_digest_docker_pushed(tmp_path, repo_env, capsys):
+    inspect = _inspect([f"{REPO}@{BRANCH_DIGEST}"])
+    args = _record_args(tmp_path)
+    assert steps.record_image(args, inspect) == 0
+    assert inspect.seen == [f"{REPO}:{BRANCH_TAG}"]
+    assert json.loads(args.out.read_text()) == {
+        "tag": BRANCH_TAG,
+        "digest": BRANCH_DIGEST,
+    }
+    printed = _no_registry_in(capsys)
+    assert f"image {BRANCH_TAG} was pushed as {BRANCH_DIGEST}" in printed
+
+
+def test_record_image_ignores_digests_of_other_repositories(tmp_path, repo_env):
+    inspect = _inspect(
+        [
+            f"{REPO}-other@{OTHER_DIGEST}",
+            f"docker.io/library/apollo-l3@{OTHER_DIGEST}",
+            f"{REPO}@{BRANCH_DIGEST}",
+        ]
+    )
+    args = _record_args(tmp_path)
+    assert steps.record_image(args, inspect) == 0
+    assert steps.read_image_record(args.out, BRANCH_TAG) == BRANCH_DIGEST
+
+
+@pytest.mark.parametrize(
+    "inspect",
+    [
+        _inspect([]),  # not pushed
+        _inspect([f"{REPO}-other@{BRANCH_DIGEST}"]),
+        _inspect([f"{REPO}@{BRANCH_DIGEST}", f"{REPO}@{OTHER_DIGEST}"]),  # ambiguous
+        _inspect([f"{REPO}@sha256:abc"]),
+        _inspect(raw="null"),
+        _inspect(raw=f"Error: No such image: {REPO}:x"),
+        _inspect(code=1, raw=f"Error: No such image: {REPO}:x"),
+    ],
+)
+def test_record_image_without_exactly_one_pushed_digest(
+    tmp_path, repo_env, capsys, inspect
+):
+    args = _record_args(tmp_path)
+    assert steps.record_image(args, inspect) == 2
+    assert not args.out.exists()
+    assert "could not read the pushed image's digest" in _no_registry_in(capsys)
+
+
+def test_record_image_agrees_with_the_push_log(tmp_path, repo_env, capsys):
+    log = tmp_path / "push.log"
+    log.write_text(
+        f"The push refers to repository [{REPO}]\n"
+        f"{BRANCH_TAG}: digest: {BRANCH_DIGEST} size: 4321\n"
+    )
+    args = _record_args(tmp_path, push_log=log)
+    assert steps.record_image(args, _inspect([f"{REPO}@{BRANCH_DIGEST}"])) == 0
+    assert args.out.exists()
+
+
+@pytest.mark.parametrize(
+    "log_text,message",
+    [
+        (f"x: digest: {OTHER_DIGEST} size: 1\n", "the push log says " + OTHER_DIGEST),
+        ("pushed\n", "the push log has no digest line"),
+        (None, "the push log has no digest line"),
+    ],
+)
+def test_record_image_disagreeing_with_the_push_log_fails(
+    tmp_path, repo_env, capsys, log_text, message
+):
+    log = tmp_path / "push.log"
+    if log_text is not None:
+        log.write_text(log_text)
+    args = _record_args(tmp_path, push_log=log)
+    assert steps.record_image(args, _inspect([f"{REPO}@{BRANCH_DIGEST}"])) == 1
+    assert not args.out.exists()
+    assert message in _no_registry_in(capsys)
+
+
+def test_record_image_cli_asks_docker(tmp_path, repo_env, monkeypatch, capsys):
+    calls = []
+
+    def fake_run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps([f"{REPO}@{BRANCH_DIGEST}"]) + "\n", ""
+        )
+
+    monkeypatch.setattr(steps.subprocess, "run", fake_run)
+    out = tmp_path / "branch-image.json"
+    argv = ["record-image", "--repository-env", "L3_IMAGE_REPOSITORY"]
+    argv += ["--tag", BRANCH_TAG, "--out", str(out)]
+    assert steps.main(argv) == 0
+    assert calls == [
+        ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}"]
+        + [f"{REPO}:{BRANCH_TAG}"]
+    ]
+    assert steps.read_image_record(out, BRANCH_TAG) == BRANCH_DIGEST
+    _no_registry_in(capsys)
+
+
 # -- Lambda image update -----------------------------------------------------------------
 
 FUNCTION = "mcd-agent-service-ab12"
+RELEASE_SHA = "e" * 64  # what the function runs before an update
 
 
 class ClientError(Exception):
@@ -483,24 +711,35 @@ class ClientError(Exception):
 
 
 class FakeLambda:
-    def __init__(self, configs, update_error=None):
+    """Only the two calls the run role allows. For image functions CodeSha256 is the
+    image digest without `sha256:`; `code_after` overrides what an update leaves."""
+
+    def __init__(self, configs, update_error=None, code_after=...):
         self.configs = list(configs)
         self.update_error = update_error
         self.updates = []
+        self.code_sha = RELEASE_SHA
+        self.code_after = code_after
 
     def get_function_configuration(self, FunctionName):
         assert FunctionName == FUNCTION
         config = self.configs[0] if len(self.configs) == 1 else self.configs.pop(0)
-        return {
+        response = {
             "FunctionArn": f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:{FUNCTION}",
             "Environment": {"Variables": {"SECRET": "do-not-print"}},
+            "CodeSha256": self.code_sha,
             **config,
         }
+        return {k: v for k, v in response.items() if v is not None}
 
     def update_function_code(self, FunctionName, ImageUri):
         if self.update_error:
             raise self.update_error
         self.updates.append((FunctionName, ImageUri))
+        if self.code_after is ...:
+            self.code_sha = ImageUri.rsplit("@sha256:", 1)[1]
+        else:
+            self.code_sha = self.code_after
         return {"FunctionArn": f"arn:aws:lambda:us-east-1:{ACCOUNT}:function:x"}
 
 
@@ -523,7 +762,8 @@ def _update_args(**overrides):
     values = {
         "function_env": "L3_AWS_FUNCTION_NAME",
         "repository_env": "L3_IMAGE_REPOSITORY",
-        "tag": "1.14.9rc42",
+        "digest": BRANCH_DIGEST,
+        "label": BRANCH_TAG,
         "timeout": 60,
         "poll": 5,
     }
@@ -545,15 +785,80 @@ def _printed(capsys):
     return printed
 
 
-def test_update_image_waits_for_success(lambda_env, capsys):
+def test_update_image_by_digest_waits_for_success(lambda_env, capsys):
     client = FakeLambda([OK, IN_PROGRESS, IN_PROGRESS, OK])
     clock = Clock()
     assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 0
-    assert client.updates == [(FUNCTION, f"{REPO}:1.14.9rc42")]
+    # By digest, never by tag: rc tags can be repointed between push and update.
+    assert client.updates == [(FUNCTION, f"{REPO}@{BRANCH_DIGEST}")]
     printed = _printed(capsys)
     assert (
-        "image update to tag 1.14.9rc42: Successful, state Active after 10s" in printed
+        f"image update to 1.14.9rc42 ({BRANCH_DIGEST}): Successful, state Active "
+        "after 10s; the function points at that digest" in printed
     )
+
+
+def test_update_image_without_a_label(lambda_env, capsys):
+    client = FakeLambda([OK])
+    clock = Clock()
+    args = _update_args(label=None)
+    assert steps.update_function_image(args, client, clock.sleep, clock) == 0
+    assert f"image update to {BRANCH_DIGEST}: Successful" in _printed(capsys)
+
+
+@pytest.mark.parametrize("value", MALFORMED_DIGESTS)
+def test_update_image_rejects_a_tag_or_malformed_digest(lambda_env, capsys, value):
+    client = FakeLambda([OK])
+    with pytest.raises(steps.UsageError, match="sha256:<64 hex"):
+        steps.update_function_image(_update_args(digest=value), client)
+    assert client.updates == []
+
+
+def test_update_image_cli_has_no_tag_option(lambda_env, capsys):
+    argv = ["update-image", "--function-env", "L3_AWS_FUNCTION_NAME"]
+    argv += ["--repository-env", "L3_IMAGE_REPOSITORY"]
+    with pytest.raises(SystemExit) as exc:
+        steps.main(argv + ["--tag", BRANCH_TAG])
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        steps.main(argv)  # --digest is required
+    assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        steps.main(argv + ["--digest", BRANCH_DIGEST, "--tag", BRANCH_TAG])
+    assert exc.value.code == 2
+    capsys.readouterr()
+
+
+@pytest.mark.parametrize("value", [BRANCH_TAG, "", f"{REPO}:{BRANCH_TAG}"])
+def test_update_image_cli_rejects_a_tag_as_the_digest(lambda_env, capsys, value):
+    # Before any AWS call: no boto3 client is created for a bad digest.
+    argv = ["update-image", "--function-env", "L3_AWS_FUNCTION_NAME"]
+    argv += ["--repository-env", "L3_IMAGE_REPOSITORY", "--digest", value]
+    assert steps.main(argv) == 2
+    assert "a tag is not accepted" in _printed(capsys)
+
+
+@pytest.mark.parametrize(
+    "code_after,shown",
+    [
+        (RELEASE_SHA, "sha256:" + RELEASE_SHA),  # the update did not change the code
+        ("d" * 64, OTHER_DIGEST),  # another image
+        (None, "unknown"),  # no CodeSha256 in the response
+        (f"arn:aws:lambda:us-east-1:{ACCOUNT}:x", "unknown"),  # never echo junk
+    ],
+)
+def test_update_image_fails_when_the_function_is_not_at_the_digest(
+    lambda_env, capsys, code_after, shown
+):
+    client = FakeLambda([OK], code_after=code_after)
+    clock = Clock()
+    assert steps.update_function_image(_update_args(), client, clock.sleep, clock) == 1
+    printed = _printed(capsys)
+    assert (
+        f"the function does not point at the requested image: its code is {shown}, "
+        f"requested {BRANCH_DIGEST}" in printed
+    )
+    assert "Successful, state Active after" not in printed
 
 
 def test_update_image_waits_for_a_previous_update_first(lambda_env, capsys):
@@ -907,6 +1212,7 @@ def _release_args(tmp_path, **overrides):
         "platform": "linux/amd64",
         "source_repository": "montecarlodata/agent",
         "log": tmp_path / "mirror.log",
+        "digest_out": None,
     }
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -1104,6 +1410,44 @@ def test_release_not_published_cli(tmp_path, repo_env, monkeypatch, capsys):
 def test_verify_release_passes_on_the_published_digest(tmp_path, repo_env, capsys):
     assert steps.verify_release(_release_args(tmp_path), _hub, Registry(PUBLISHED)) == 0
     assert PUBLISHED in capsys.readouterr().out
+
+
+def test_verify_release_records_the_published_digest_for_the_reset(
+    tmp_path, repo_env, capsys
+):
+    out = tmp_path / "l3" / "release-image.json"
+    args = _release_args(tmp_path, digest_out=out)
+    assert steps.verify_release(args, _hub, Registry(PUBLISHED)) == 0
+    assert json.loads(out.read_text()) == {"tag": "1.14.8", "digest": PUBLISHED}
+    assert steps.read_image_record(out, "1.14.8") == PUBLISHED
+
+
+@pytest.mark.parametrize("state", [SWAPPED, None])
+def test_verify_release_records_nothing_unless_the_tag_is_the_published_image(
+    tmp_path, repo_env, capsys, state
+):
+    out = tmp_path / "release-image.json"
+    args = _release_args(tmp_path, digest_out=out)
+    assert steps.verify_release(args, _hub, Registry(state)) == 1
+    assert not out.exists()
+
+
+def test_verify_release_not_published_records_nothing(tmp_path, repo_env, capsys):
+    out = tmp_path / "release-image.json"
+    hub = _hub_via(_hub_error_opener(404))
+    args = _release_args(tmp_path, digest_out=out)
+    assert steps.verify_release(args, hub, _no_describe) == 3
+    assert not out.exists()
+
+
+def test_verify_release_cli_takes_digest_out(tmp_path, repo_env):
+    out = tmp_path / "release-image.json"
+    argv = ["verify-release", "--repository-env", "L3_IMAGE_REPOSITORY"]
+    argv += ["--tag", "1.14.8", "--variant", "lambda"]
+    assert steps.parse_args(argv).digest_out is None
+    args = steps.parse_args(argv + ["--digest-out", str(out)])
+    assert steps.verify_release(args, _hub, Registry(PUBLISHED)) == 0
+    assert steps.read_image_record(out, "1.14.8") == PUBLISHED
 
 
 def test_verify_release_fails_on_a_swapped_image(tmp_path, repo_env, capsys):
