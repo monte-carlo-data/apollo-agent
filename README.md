@@ -241,6 +241,37 @@ See [LICENSE](https://github.com/monte-carlo-data/apollo-agent/blob/main/LICENSE
 
 See [SECURITY](https://github.com/monte-carlo-data/apollo-agent/blob/main/SECURITY.md) for more information.
 
+### Image signature verification
+
+Release images are signed with [Cosign](https://github.com/sigstore/cosign) using the key in
+[`cosign.pub`](cosign.pub). [`cosign.README.md`](cosign.README.md) lists what is signed, the key
+fingerprint (check it after downloading the key) and the rotation policy. Signatures are stored as
+`sha256-<digest>.sig` tags next to each image and recorded in the public Rekor log.
+
+Docker Hub, no credentials needed:
+
+```shell
+cosign verify --key cosign.pub montecarlodata/agent:<version>-<target>
+```
+
+ECR (the Lambda image): the repository allows pulls from any AWS account but not anonymous ones,
+so log in first with any AWS identity:
+
+```shell
+aws ecr get-login-password --region <region> | \
+  cosign login 590183797493.dkr.ecr.<region>.amazonaws.com -u AWS --password-stdin
+cosign verify --key cosign.pub 590183797493.dkr.ecr.<region>.amazonaws.com/mcd-agent:<version>
+```
+
+- **Pin the digest** that verified (`<image>@sha256:...`) when you deploy, so the image you run is
+  the one you checked.
+- **Private registries:** verify first, then copy by digest; `cosign copy <image>@<digest> <yours>`
+  copies the signature too, so the copy verifies with the same key.
+- **No internet access to Rekor:** add `--insecure-ignore-tlog` to check the signature alone.
+- **A whole release:** `python3 scripts/image_signing/verify_image_signatures.py --version <version>
+  [--ecr-regions <region>,...]` verifies every image of a version and waits for ECR signatures to
+  replicate to each region.
+
 ### SSRF protection
 
 The agent's HTTP integrations include a built-in SSRF guard that blocks requests to link-local and
