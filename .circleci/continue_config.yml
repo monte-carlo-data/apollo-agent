@@ -1001,8 +1001,9 @@ jobs:
                 # instead of failing the version check 5 minutes later.
                 # scripts/golden_agent/upgrade_failure.py makes that decision; if it can't
                 # run, the step fails. The mirror never has a tag right after the push, so
-                # jobs that retry wait 2 minutes first and then retry every 2 minutes: fewer
-                # pulls while rate limited.
+                # jobs that retry wait 2 minutes first, unless image_host points at a proxy
+                # that fetches the tag on demand. Retries come every 2 minutes: fewer pulls
+                # while rate limited.
                 command: |
                   if [ -z "<< parameters.image_variant >>" ]; then echo "image_variant is required"; exit 1; fi
                   export MCD_DEFAULT_API_ID=${MCD_SMOKE_TESTS_API_ID}
@@ -1010,7 +1011,7 @@ jobs:
                   export MCD_AGENT_IMAGE_REPO=<< parameters.image_repo >>
                   if [ -n "<< parameters.image_host >>" ]; then export MCD_AGENT_IMAGE_HOST=<< parameters.image_host >>; fi
                   deadline=$((SECONDS + << parameters.upgrade_retry_minutes >> * 60))
-                  if [ << parameters.upgrade_retry_minutes >> -gt 0 ]; then sleep 120; fi
+                  if [ << parameters.upgrade_retry_minutes >> -gt 0 ] && [ -z "<< parameters.image_host >>" ]; then sleep 120; fi
                   tag="<< parameters.agent_version >>-<< parameters.image_variant >>"
                   while true; do
                     # Diagnostics for a silent hang (YET-3659): before upgrading, the CLI HEADs this
