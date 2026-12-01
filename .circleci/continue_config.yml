@@ -610,10 +610,6 @@ jobs:
         description: The Docker Hub repository to upgrade the agent from (pre-release-agent, queue-agent or agent)
         type: string
         default: "agent"
-      image_host:
-        description: Registry host the agent pulls from (MCD_AGENT_IMAGE_HOST); empty uses the CLI default, docker.io
-        type: string
-        default: ""
       image_variant:
         description: Image tag suffix for the agent's platform; required unless use_aws_cli
         type: enum
@@ -700,7 +696,6 @@ jobs:
                   export MCD_DEFAULT_API_ID=${MCD_SMOKE_TESTS_API_ID}
                   export MCD_DEFAULT_API_TOKEN=${MCD_SMOKE_TESTS_API_TOKEN}
                   export MCD_AGENT_IMAGE_REPO=<< parameters.image_repo >>
-                  if [ -n "<< parameters.image_host >>" ]; then export MCD_AGENT_IMAGE_HOST=<< parameters.image_host >>; fi
                   deadline=$((SECONDS + << parameters.upgrade_retry_minutes >> * 60))
                   if [ << parameters.upgrade_retry_minutes >> -gt 0 ]; then sleep 120; fi
                   tag="<< parameters.agent_version >>-<< parameters.image_variant >>"
@@ -969,10 +964,6 @@ workflows:
           agent_version: ${NEXT_VERSION}
           skip_if_superseded: true
           image_repo: pre-release-agent
-          # Artifact Registry remote repo proxying Docker Hub: fetches new tags directly
-          # instead of waiting on mirror.gcr.io. The agent only accepts upgrades from the
-          # registry it runs from, so its Cloud Run image must point here too.
-          image_host: us-east4-docker.pkg.dev/mc-dev-data-collector/dockerhub
           pre-steps:
             - checkout
             - generate-version-number-dev
