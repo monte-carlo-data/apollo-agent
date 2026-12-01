@@ -1,6 +1,7 @@
 """Tests for scripts/image_signing/sign_image.py, with cosign, docker and aws faked."""
 
 import importlib.util
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -226,3 +227,56 @@ def test_no_tlog_skips_rekor_on_sign_and_verify(monkeypatch, tmp_path):
 def test_der_fingerprint_matches_openssl():
     # openssl pkey -pubin -outform DER | sha256sum
     assert sign_image.der_fingerprint(PUB) == FINGERPRINT
+
+
+CONFIG_PATH = ROOT / ".circleci" / "continue_config.yml"
+SIGNED = ["system-base", "oracle-pki", "azure", "cloudrun", "aws-proxied", "lambda"]
+
+
+def sign_entries():
+    """{name: entry text} for the workflow's sign-image entries."""
+    if not CONFIG_PATH.is_file():
+        pytest.skip(".circleci/ is not in this checkout")
+    workflow = CONFIG_PATH.read_text().split("\nworkflows:\n", 1)[1]
+    entries = {}
+    for chunk in re.split(r"(?m)^      - ", workflow)[1:]:
+        name = re.search(r"(?m)^          name: (\S+)$", chunk)
+        if name:
+            entries[name.group(1)] = chunk
+    return entries
+
+
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_every_published_image_has_a_sign_job(env):
+    names = {n for n, e in sign_entries().items() if e.startswith("sign-image:")}
+    expected = {f"sign-{env}-{s}" for s in SIGNED + ["lambda-ecr"]}
+    assert expected <= names
+
+
+def test_dev_sign_jobs_run_only_on_dev():
+    for name, entry in sign_entries().items():
+        if name.startswith("sign-dev-"):
+            assert re.search(r"branches:\n\s+only:\n\s+- dev\n", entry), name
+            assert "gh-readonly-queue" not in entry, name
+            assert "- agent-publish-dev\n" in entry, name
+
+
+def test_prod_sign_jobs_run_only_on_v_tags_and_check_the_committed_key():
+    for name, entry in sign_entries().items():
+        if name.startswith("sign-prod-"):
+            assert "only: /^v.*/" in entry and "ignore: /.*/" in entry, name
+            assert "expected_pub: cosign.pub" in entry, name
+            assert "- agent-publish-prod\n" in entry, name
+
+
+def test_nothing_waits_on_a_sign_job():
+    for name, entry in sign_entries().items():
+        requires = entry.split("requires:", 1)[1] if "requires:" in entry else ""
+        assert not re.search(r"- sign-", requires), name
+
+
+@pytest.mark.parametrize("env", ["dev", "prod"])
+def test_lambda_publish_uses_the_signing_context(env):
+    entry = sign_entries()[f"build-and-push-lambda-{env}"]
+    assert f"- agent-publish-{env}\n" in entry
+    assert "- aether-" not in entry
