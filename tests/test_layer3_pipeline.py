@@ -89,15 +89,39 @@ def test_no_packaging_change_is_off():
     assert setup.select_layer3(True, "branch", False, None, ["aws"]).platforms == []
 
 
-def test_dependabot_branch_is_off():
-    # The Layer 3 roles' trust excludes dependabot/*: the jobs could not assume them.
+UNTRUSTED_BRANCHES = [
+    ("dependabot/pip/requests-2.32.4", "dependabot/"),
+    ("mcd-claude-orchestrator/yet-1-fix", "mcd-claude-orchestrator/"),
+    ("tank/bump-deps", "tank/"),
+    ("rybot/cleanup", "rybot/"),
+]
+
+
+def test_untrusted_prefixes_are_the_ones_the_roles_trust_excludes():
+    # Security's trust policy for the Layer 3 roles: Dependabot and the AI-agent branches.
+    assert setup.UNTRUSTED_BRANCH_PREFIXES == (
+        "dependabot/",
+        "mcd-claude-orchestrator/",
+        "tank/",
+        "rybot/",
+    )
+
+
+@pytest.mark.parametrize("branch,prefix", UNTRUSTED_BRANCHES)
+def test_untrusted_branch_is_off(branch, prefix):
+    # The Layer 3 roles' trust excludes these branches: the jobs could not assume them.
     selection = _selection(_impact(["aws"], ["postgres"]))
     layer3 = setup.select_layer3(
-        True, "branch", False, selection, ["aws"], dependabot=True
+        True,
+        "branch",
+        False,
+        selection,
+        ["aws"],
+        untrusted_prefix=setup.untrusted_branch_prefix(branch),
     )
     assert layer3.platforms == [] and layer3.connection_types == []
     assert layer3.reason == (
-        "dependabot branch (excluded from the Layer 3 roles' trust)"
+        f"{prefix}* branch (excluded from the Layer 3 roles' trust)"
     )
     on = setup.select_layer3(True, "branch", False, selection, ["aws"])
     assert on.platforms == ["aws"] and on.reason == "impact map selection"
@@ -111,40 +135,49 @@ def test_dependabot_branch_is_off():
         (True, "branch", True, "fork pull request"),
     ],
 )
-def test_dependabot_check_comes_after_enabled_kind_and_fork(
-    enabled, kind, fork, reason
-):
+def test_untrusted_check_comes_after_enabled_kind_and_fork(enabled, kind, fork, reason):
     layer3 = setup.select_layer3(
         enabled,
         kind,
         fork,
         _selection(_impact(["aws"], ["postgres"])),
         ["aws"],
-        dependabot=True,
+        untrusted_prefix="tank/",
     )
     assert layer3.platforms == [] and reason in layer3.reason
 
 
-def test_dependabot_check_comes_before_the_packaging_check():
+def test_untrusted_check_comes_before_the_packaging_check():
     layer3 = setup.select_layer3(
-        True, "branch", False, _selection(packaging=()), ["aws"], dependabot=True
+        True,
+        "branch",
+        False,
+        _selection(packaging=()),
+        ["aws"],
+        untrusted_prefix="rybot/",
     )
-    assert "dependabot branch" in layer3.reason
+    assert "rybot/* branch" in layer3.reason
 
 
 @pytest.mark.parametrize(
     "branch,expected",
-    [
-        ("dependabot/pip/requests-2.32.4", True),
-        ("dependabot/docker/python-3.12", True),
-        ("fbenitez/dependabot/fix", False),
-        ("dependabot", False),
-        ("feature", False),
-        ("", False),
+    UNTRUSTED_BRANCHES
+    + [
+        ("dependabot/docker/python-3.12", "dependabot/"),
+        ("fbenitez/dependabot/fix", None),
+        ("fbenitez/tank/fix", None),
+        ("dependabot", None),
+        ("tank", None),
+        ("tanker/x", None),
+        ("rybot-fix", None),
+        ("mcd-claude-orchestrator", None),
+        ("feature", None),
+        ("", None),
+        (None, None),
     ],
 )
-def test_is_dependabot_branch(branch, expected):
-    assert setup.is_dependabot_branch(branch) is expected
+def test_untrusted_branch_prefix(branch, expected):
+    assert setup.untrusted_branch_prefix(branch) == expected
 
 
 def test_missing_impact_map_runs_everything_wired():
@@ -260,6 +293,12 @@ def test_real_config_with_layer3_aws():
     assert "layer3" not in build_ok
 
 
+def _ignore_regex(prefix):
+    """CircleCI branch filter for every branch under `prefix` (which ends with "/")."""
+    assert prefix.endswith("/")
+    return "/^" + prefix[:-1] + "\\/.*/"
+
+
 @pytest.mark.parametrize("job", ["layer3-build-push-aws", "layer3-run-aws"])
 def test_layer3_jobs_ignore_branches_the_roles_do_not_trust(job):
     config = CONTINUE.read_text()
@@ -270,13 +309,14 @@ def test_layer3_jobs_ignore_branches_the_roles_do_not_trust(job):
     ignored = re.findall(
         r"(?m)^\s+- (\S+)$", entry[entry.index("ignore:") :].split("\n", 1)[1]
     )
+    # Derived from the setup's list: a prefix added in one place only fails here.
     assert ignored == [
-        "dev",
-        "main",
-        "/^gh-readonly-queue\\/.*/",
+        *setup.UNCHECKED_BRANCHES,
+        _ignore_regex(setup.QUEUE_PREFIX),
         "/^pull\\/.*/",
-        "/^dependabot\\/.*/",
+        *(_ignore_regex(prefix) for prefix in setup.UNTRUSTED_BRANCH_PREFIXES),
     ]
+    assert len(ignored) == len(set(ignored))
 
 
 # -- the job scripts keep secrets out of the public log --------------------------------
@@ -443,15 +483,16 @@ def test_e2e_code_only(repo):
     assert "layer3" not in out and params["layer3_platforms"] == ""
 
 
-def test_e2e_dependabot_branch(repo):
+@pytest.mark.parametrize("branch,prefix", UNTRUSTED_BRANCHES)
+def test_e2e_untrusted_branch_keeps_the_image_checks(repo, branch, prefix):
     _change_packaging(repo)
-    out, params, log = _run(
-        repo, "true", {"CIRCLE_BRANCH": "dependabot/pip/pyodbc-5.2.0"}
-    )
+    out, params, log = _run(repo, "true", {"CIRCLE_BRANCH": branch})
+    # Layers 1 and 2 still run on these branches.
     assert "layer3" not in out and "image-check-lambda" in out
+    assert "image checks: lambda" in log
     assert params == {"layer3_platforms": "", "layer3_connection_types": ""}
     assert (
-        "layer 3: none (dependabot branch (excluded from the Layer 3 roles' trust))"
+        f"layer 3: none ({prefix}* branch (excluded from the Layer 3 roles' trust))"
         in log
     )
 

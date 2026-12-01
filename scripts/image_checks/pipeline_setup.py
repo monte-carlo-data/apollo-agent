@@ -22,8 +22,9 @@ Blocks and lines of targets that are not selected are removed.
 
 Layer 3 (YET-3659, docs/layer3.md): the ``layer3-*-<platform>`` jobs deploy the branch
 image to a standing test agent. They are kept only with ``--layer3-enabled true``, on
-an org feature branch (not tags, ``dev``, ``main``, the merge queue, a fork PR or a
-``dependabot/*`` branch, which the Layer 3 roles don't trust), with a packaging change,
+an org feature branch (not tags, ``dev``, ``main``, the merge queue, a fork PR or a branch
+under UNTRUSTED_BRANCH_PREFIXES: Dependabot and the AI agents' branches, which the Layer 3
+roles don't trust; Layers 1 and 2 still run there), with a packaging change,
 for the impact map's ``platforms`` (all of them, with every connection type, when the
 impact map is missing or fails). Markers, per platform:
     # layer3:begin <platform>   ... lines ...   # layer3:end <platform>
@@ -66,9 +67,16 @@ IMPACT_MAP_TIMEOUT = 300
 PLATFORMS: tuple[str, ...] = ("aws", "gcp", "azure")
 ALL_CONNECTION_TYPES = "all"
 FORK_BRANCH = re.compile(r"^pull/\d+")
-# The Layer 3 roles' trust policy excludes these branches, so their jobs could not assume
-# the roles. Keep in step with the layer3-* jobs' branch filters in continue_config.yml.
-DEPENDABOT_PREFIX = "dependabot/"
+# The Layer 3 roles' trust policy excludes these branches (Dependabot, and branches pushed
+# by AI agents: none may reach AWS without a person), so their jobs could not assume the
+# roles. Keep in step with the trust policy and with the layer3-* jobs' branch filters in
+# continue_config.yml (tests/test_layer3_pipeline.py compares the filters with this list).
+UNTRUSTED_BRANCH_PREFIXES: tuple[str, ...] = (
+    "dependabot/",
+    "mcd-claude-orchestrator/",
+    "tank/",
+    "rybot/",
+)
 _CONNECTION_TYPE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 IMAGE_CHECK, LAYER3 = "image-check", "layer3"
@@ -250,8 +258,12 @@ class Layer3:
         }
 
 
-def is_dependabot_branch(branch: str | None) -> bool:
-    return bool(branch and branch.startswith(DEPENDABOT_PREFIX))
+def untrusted_branch_prefix(branch: str | None) -> str | None:
+    """The UNTRUSTED_BRANCH_PREFIXES entry the branch is under, None when it is trusted."""
+    for prefix in UNTRUSTED_BRANCH_PREFIXES:
+        if branch and branch.startswith(prefix):
+            return prefix
+    return None
 
 
 def select_layer3(
@@ -261,11 +273,12 @@ def select_layer3(
     selection: Selection | None,
     wired: list[str],
     *,
-    dependabot: bool = False,
+    untrusted_prefix: str | None = None,
 ) -> Layer3:
     """Which Layer 3 platforms run, given the image-check selection of the build.
 
-    Checked in this order: the switch, then who the build is for (kind, fork, dependabot),
+    Checked in this order: the switch, then who the build is for (kind, fork, a branch
+    prefix the roles don't trust),
     then what it changes."""
     if not enabled:
         return Layer3([], [], "layer3_enabled is false")
@@ -273,9 +286,11 @@ def select_layer3(
         return Layer3([], [], f"{kind} build")
     if fork:
         return Layer3([], [], "fork pull request (no access to the Layer 3 context)")
-    if dependabot:
+    if untrusted_prefix:
         return Layer3(
-            [], [], "dependabot branch (excluded from the Layer 3 roles' trust)"
+            [],
+            [],
+            f"{untrusted_prefix}* branch (excluded from the Layer 3 roles' trust)",
         )
     if selection is None or not selection.packaging_files:
         return Layer3([], [], "no packaging change")
@@ -419,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
         bool(FORK_BRANCH.match(branch) or os.environ.get("CIRCLE_PR_REPONAME")),
         selection,
         wired_platforms(template),
-        dependabot=is_dependabot_branch(branch),
+        untrusted_prefix=untrusted_branch_prefix(branch),
     )
     log(
         f"layer 3: {', '.join(layer3.platforms) or 'none'} ({layer3.reason})"

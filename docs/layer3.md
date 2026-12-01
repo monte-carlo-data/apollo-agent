@@ -16,10 +16,12 @@ Layer 3 jobs of a platform only when all of these hold:
 - `layer3_enabled` is true;
 - the pipeline is for a branch of this repository: not a tag, `dev`, `main`, a merge-queue
   branch (`gh-readonly-queue/*`) or a pull request from a fork;
-- the branch is not a Dependabot branch (`dependabot/*`). The roles' trust excludes those
-  branches for now (see [Roles](#roles)), so the jobs could not assume them and a
-  requirements bump would fail in `layer3-build-push-aws`. To be revisited: until then a
-  Dependabot packaging change gets Layers 1 and 2 only;
+- the branch is not one the roles' trust excludes (see [Roles](#roles)): a Dependabot
+  branch (`dependabot/*`) or a branch pushed by an AI agent (`mcd-claude-orchestrator/*`,
+  `tank/*`, `rybot/*`), none of which may reach AWS without a person. The jobs could not
+  assume the roles there, so a requirements bump would fail in `layer3-build-push-aws`.
+  A packaging change on those branches gets Layers 1 and 2 only (the image checks still
+  run); for Layer 3, a person pushes the change to a branch of their own;
 - the branch changes packaging (`requirements*`, `Dockerfile`, `.dockerignore`,
   `resources/`) against `main`;
 - the impact map lists the platform in `platforms`. If the impact map is missing or fails,
@@ -165,9 +167,11 @@ Security owns and creates both roles; their policies are specified next to the s
 | `mc-apollo-agent-ci-layer3-run` | `layer3-run-*` | lease items, read the Layer 3 repository, update the image of the tagged test function |
 
 Both trust CircleCI OIDC V2 tokens of this project for pushes to branches of this
-repository, excluding `pull/*` (fork pull requests) and, for now, `dependabot/*`. The setup
-script and the jobs' branch filters skip the same branches; change all three together. So
-**anyone who can push a branch to this repository can assume them**, from a job they write
+repository, excluding `pull/*` (fork pull requests), `dependabot/*` and the branches AI
+agents push: `mcd-claude-orchestrator/*`, `tank/*` and `rybot/*`. The setup script
+(`UNTRUSTED_BRANCH_PREFIXES`) and both jobs' branch filters skip the same branches; change
+all three together (a test fails when the script and the filters differ). So **anyone who
+can push any other branch to this repository can assume them**, from a job they write
 themselves, whether or not Layer 3 is enabled and whatever the context's
 restrictions. What bounds that: the build role reaches one dev-only repository, release tags
 there are immutable and checked against Docker Hub before use, and the run role can change

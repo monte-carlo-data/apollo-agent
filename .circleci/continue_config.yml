@@ -1008,8 +1008,10 @@ workflows:
       # image-check:end azure
       # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
       # layer3_enabled is true and the impact map selects the platform on a feature branch.
-      # The branch filters repeat what the setup decides: pull/* and dependabot/* are the
-      # branches the Layer 3 roles' trust excludes.
+      # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
+      # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
+      # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in
+      # scripts/image_checks/pipeline_setup.py, on both jobs.
       # Not required by build-ok.
       # layer3:begin aws
       - layer3-build-push:
@@ -1030,6 +1032,9 @@ workflows:
                 - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
+                - /^mcd-claude-orchestrator\/.*/
+                - /^tank\/.*/
+                - /^rybot\/.*/
       - layer3-run:
           name: layer3-run-aws
           platform: aws
@@ -1053,6 +1058,9 @@ workflows:
                 - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
+                - /^mcd-claude-orchestrator\/.*/
+                - /^tank\/.*/
+                - /^rybot\/.*/
       # layer3:end aws
       # dev and the merge queue (gh-readonly-queue/*) build the same images into different
       # repos. dev pushes to pre-release-agent (Docker Hub) and mcd-pre-release-agent (ECR),
