@@ -149,10 +149,8 @@ class TestPowerBiTokenProviderRawCreds(TestCase):
         self.assertIsNone(provider.token_for_host(None))
 
     def test_token_for_host_requires_normalized_host(self):
-        # token_for_host does an exact dict lookup; case/port normalization is the
-        # caller's responsibility (PowerBiProxyClient derives the host via
-        # urlparse().hostname). A non-normalized host string therefore misses and
-        # yields no token — pinning where normalization must happen.
+        # token_for_host does an exact dict lookup; normalization is the caller's job
+        # (PowerBiProxyClient matches the raw URL prefix case-insensitively).
         provider = PowerBiTokenProvider(_SP_ARGS)
         self.assertIsNone(provider.token_for_host("API.POWERBI.COM"))
 
