@@ -4,6 +4,10 @@ from urllib.parse import quote, urlparse
 import msal
 
 from apollo.integrations.http.http_proxy_client import HttpProxyClient
+from apollo.integrations.http.relative_path import (
+    has_dot_segment,
+    validate_relative_rest_path,
+)
 from apollo.integrations.powerbi.msal_auth import raise_for_msal_response
 
 ARM_HOST = "management.azure.com"
@@ -55,9 +59,12 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
     def _resolve_url(self, url: str) -> str:
         parsed = urlparse(url)
         if not parsed.scheme and not parsed.netloc:
-            return f"{self._factory_url}/{url.lstrip('/')}"
+            path = f"/{url.lstrip('/')}"
+            validate_relative_rest_path(path)
+            return f"{self._factory_url}{path}"
         if (
-            parsed.scheme != "https"
+            has_dot_segment(parsed.path)
+            or parsed.scheme != "https"
             or (parsed.hostname or "").lower() != ARM_HOST
             or parsed.port not in (None, 443)
         ):

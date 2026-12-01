@@ -140,6 +140,20 @@ class TestAzureDataFactoryProxyClient(TestCase):
         mock_app_cls.return_value.acquire_token_for_client.assert_not_called()
 
     @patch(_MSAL_SP)
+    def test_dot_segments_rejected(self, mock_app_cls):
+        for url in (
+            "../../providers/Microsoft.Storage/storageAccounts",
+            "pipelines/../../../x",
+            "/%2e%2e/x",
+            f"{_BASE}/../../x",
+        ):
+            with self.subTest(url=url):
+                mock_request, response = self._run(url)
+                mock_request.assert_not_called()
+                self.assertNotIn(ATTRIBUTE_NAME_RESULT, response.result)
+        mock_app_cls.return_value.acquire_token_for_client.assert_not_called()
+
+    @patch(_MSAL_SP)
     def test_token_acquired_per_request_with_one_app(self, mock_app_cls):
         mock_app = mock_app_cls.return_value
         mock_app.acquire_token_for_client.return_value = {"access_token": "t"}
