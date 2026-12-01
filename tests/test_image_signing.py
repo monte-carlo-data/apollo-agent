@@ -45,9 +45,11 @@ class FakeRun:
     def __init__(self, responses):
         self.responses = responses
         self.calls = []
+        self.kwargs = []
 
-    def __call__(self, cmd):
+    def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
+        self.kwargs.append(kwargs)
         answers = self.responses[tuple(cmd[:2]) if cmd[0] == "cosign" else cmd[0]]
         code, out, err = answers.pop(0) if len(answers) > 1 else answers[0]
         return subprocess.CompletedProcess(cmd, code, out, err)
@@ -280,3 +282,124 @@ def test_lambda_publish_uses_the_signing_context(env):
     entry = sign_entries()[f"build-and-push-lambda-{env}"]
     assert f"- agent-publish-{env}\n" in entry
     assert "- aether-" not in entry
+
+
+VERIFY_SCRIPT = ROOT / "scripts" / "image_signing" / "verify_image_signatures.py"
+verify_spec = importlib.util.spec_from_file_location("verify_image", VERIFY_SCRIPT)
+verify_image = importlib.util.module_from_spec(verify_spec)
+sys.modules[verify_spec.name] = verify_image
+verify_spec.loader.exec_module(verify_image)
+
+HUB = "https://registry-1.docker.io/v2/montecarlodata/agent/manifests/"
+ECR_HOST = "590183797493.dkr.ecr.us-east-1.amazonaws.com"
+ECR = f"https://{ECR_HOST}/v2/mcd-agent/manifests/"
+SIG = DIGEST.replace(":", "-") + ".sig"
+
+
+class FakeRegistry:
+    """Answers registry HEADs from {url: [digest, ...]}; the last answer repeats."""
+
+    def __init__(self, manifests):
+        self.manifests = manifests
+        self.headers = []
+
+    def __call__(self, url, headers):
+        self.headers.append(headers)
+        answers = self.manifests.get(url, [None])
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+
+def fake_verify(monkeypatch, manifests, cosign=(0, "", "")):
+    registry = FakeRegistry(manifests)
+    runner = FakeRun(
+        {
+            "aws": [(0, "ecr-password\n", "")],
+            ("cosign", "login"): [(0, "", "")],
+            ("cosign", "verify"): [cosign],
+        }
+    )
+    monkeypatch.setattr(verify_image, "http_head", registry)
+    monkeypatch.setattr(verify_image, "http_get_json", lambda url: {"token": "t"})
+    monkeypatch.setattr(verify_image, "run", runner)
+    monkeypatch.setattr(verify_image.time, "sleep", lambda s: None)
+    return registry, runner
+
+
+def verify_main(tmp_path, *args):
+    (tmp_path / "cosign.pub").write_text(PUB)
+    return verify_image.main(
+        ["--version", "1.2.3", "--key", str(tmp_path / "cosign.pub"), *args]
+    )
+
+
+def all_hub_tags(digest=DIGEST, latest=DIGEST):
+    tags = {f"{HUB}1.2.3-{t}": [digest] for t in verify_image.HUB_TARGETS}
+    tags.update({f"{HUB}latest-{t}": [latest] for t in verify_image.HUB_TARGETS})
+    return tags
+
+
+def test_verify_checks_every_hub_target_by_digest(monkeypatch, tmp_path, capsys):
+    registry, runner = fake_verify(monkeypatch, all_hub_tags())
+    assert verify_main(tmp_path, "--check-latest") == 0
+    verifies = runner.commands(["cosign", "verify"])
+    assert len(verifies) == len(verify_image.HUB_TARGETS)
+    assert {v[-1] for v in verifies} == {f"montecarlodata/agent@{DIGEST}"}
+    assert all("--insecure-ignore-tlog" not in v for v in verifies)
+    assert registry.headers[0]["Authorization"] == "Bearer t"
+    assert capsys.readouterr().out.endswith("all signatures verified\n")
+
+
+def test_verify_reports_each_failure_and_keeps_going(monkeypatch, tmp_path, capsys):
+    tags = all_hub_tags()
+    del tags[f"{HUB}1.2.3-azure"]
+    fake_verify(monkeypatch, tags, cosign=(1, "", "Error: no signatures found"))
+    assert verify_main(tmp_path) == 1
+    out = capsys.readouterr().out
+    assert "FAIL  montecarlodata/agent:1.2.3-azure  tag not found" in out
+    assert out.count("no signatures found") == len(verify_image.HUB_TARGETS) - 1
+
+
+def test_latest_is_checked_only_when_asked(monkeypatch, tmp_path, capsys):
+    other = "sha256:" + "cd" * 32
+    fake_verify(monkeypatch, all_hub_tags(latest=other))
+    assert verify_main(tmp_path) == 0
+    fake_verify(monkeypatch, all_hub_tags(latest=other))
+    assert verify_main(tmp_path, "--check-latest") == 1
+    assert f"latest-azure points to {other}" in capsys.readouterr().out
+
+
+def test_ecr_waits_for_the_signature_to_replicate(monkeypatch, tmp_path):
+    registry, runner = fake_verify(
+        monkeypatch, {f"{ECR}1.2.3": [DIGEST], f"{ECR}{SIG}": [None, None, DIGEST]}
+    )
+    assert verify_main(tmp_path, "--no-hub", "--ecr-regions", "us-east-1") == 0
+    assert len(registry.headers) == 4  # the tag, then three .sig polls
+    assert registry.headers[0]["Authorization"].startswith("Basic ")
+    (verify,) = runner.commands(["cosign", "verify"])
+    assert verify[-1] == f"{ECR_HOST}/mcd-agent@{DIGEST}"
+    # cosign gets the ECR login through a private DOCKER_CONFIG, password on stdin.
+    login_at = runner.calls.index(runner.commands(["cosign", "login"])[0])
+    verify_at = runner.calls.index(verify)
+    assert runner.calls[login_at][2] == ECR_HOST
+    assert runner.kwargs[login_at]["stdin"] == "ecr-password"
+    config = runner.kwargs[login_at]["env"]["DOCKER_CONFIG"]
+    assert runner.kwargs[verify_at]["env"]["DOCKER_CONFIG"] == config
+
+
+def test_ecr_signature_that_never_arrives_fails(monkeypatch, tmp_path, capsys):
+    _, runner = fake_verify(monkeypatch, {f"{ECR}1.2.3": [DIGEST]})
+    monkeypatch.setattr(verify_image, "SIG_POLL_SECONDS", 0)
+    args = ["--no-hub", "--ecr-regions", "us-east-1", "--wait-seconds", "0"]
+    assert verify_main(tmp_path, *args) == 1
+    assert runner.commands(["cosign", "verify"]) == []
+    assert "no signature in this region" in capsys.readouterr().out
+
+
+def test_insecure_ignore_tlog_is_passed_to_cosign(monkeypatch, tmp_path):
+    _, runner = fake_verify(monkeypatch, all_hub_tags())
+    assert verify_main(tmp_path, "--targets", "azure", "--insecure-ignore-tlog") == 0
+    assert "--insecure-ignore-tlog" in runner.commands(["cosign", "verify"])[0]
+
+
+def test_missing_key_is_a_usage_error(tmp_path):
+    assert verify_image.main(["--version", "1.2.3", "--key", str(tmp_path / "x")]) == 2
