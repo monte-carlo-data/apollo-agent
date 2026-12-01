@@ -14,16 +14,24 @@ job in a venv with boto3. The CircleCI logs of this repo are public, so:
     redact        copy stdin to stdout through the redaction filter.
     write-connection-ids   write the context's connection id map to a file for
                   mc_check.py, printing only the connection types.
-    update-image  point the test agent's Lambda function at an image tag
-                  (UpdateFunctionCode) and wait for the update; prints statuses only.
+    record-image  (build job) write the tag and manifest digest of the image docker just
+                  pushed to a small JSON file, which the workspace hands to the run job.
+    image-digest  print the digest of such a file, checking the tag it was written for.
+    update-image  point the test agent's Lambda function at an image digest
+                  (UpdateFunctionCode with <repository>@sha256:...), wait for the update
+                  and check the function's CodeSha256 is that digest. Never by tag: tags
+                  can be repointed between the push and the update. Prints statuses only.
     mirror-release   copy the published release manifest into the Layer 3 repository
                   (same digest) unless the tag is there, then check its digest.
-    verify-release   check the repository's release tag is the published image.
+    verify-release   check the repository's release tag is the published image;
+                  --digest-out writes that digest for the reset.
     validate      the validation gate: mc_check.py validate over the requested connection
                   types the agent has a test connection for, retried after a wait while it
                   reports FAIL (a just-updated agent can fail for a few minutes).
 
-Exit codes: 0 ok, 1 gate failed / mismatch, 2 usage, AWS or registry error, 3
+Exit codes: 0 ok, 1 gate failed / mismatch (also: the function is not at the requested
+digest after an update), 2 usage (a tag or malformed digest included), AWS, docker or
+registry error, 3
 (`mirror-release`, `verify-release`) the release is tagged but its image is not on Docker
 Hub yet: rerun the job once the release pipeline has finished. `quiet` exits with the
 command's code.
@@ -338,9 +346,140 @@ def load_connection_ids(path: Path) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------------------
+# Image digests. The function is only ever pointed at <repository>@sha256:<digest>: a tag
+# (rc tags are mutable) could be repointed by another branch between the push and the
+# update. A digest names one manifest, so what was built or verified is what runs.
+
+_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def checked_digest(value: Any) -> str:
+    # fullmatch: `$` alone would let a trailing newline through.
+    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
+        raise UsageError(
+            "an image digest must be sha256:<64 hex digits>; a tag is not accepted "
+            "(tags can be repointed)"
+        )
+    return value
+
+
+def function_image_uri(repository: str, digest: str) -> str:
+    return f"{repository}@{checked_digest(digest)}"
+
+
+def write_image_record(path: Path, tag: str, digest: str) -> None:
+    """{"tag", "digest"} of an image in the Layer 3 repository. Nothing else: the branch
+    image's record goes into the workspace, so no registry name or account id."""
+    record = {"tag": tag, "digest": checked_digest(digest)}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _private_file(path) as handle:
+        json.dump(record, handle)
+
+
+def read_image_record(path: Path, expect_tag: str | None) -> str:
+    """The digest of a record, refusing one written for another tag."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise UsageError(f"cannot read {path}: {type(error).__name__}") from None
+    if not isinstance(data, dict):
+        raise UsageError(f"{path} is not an image record")
+    tag = data.get("tag")
+    if expect_tag is not None and tag != expect_tag:
+        shown = tag if isinstance(tag, str) and re.fullmatch(r"[\w.-]+", tag) else "?"
+        raise UsageError(f"{path} is for tag {shown}, not {expect_tag}")
+    try:
+        return checked_digest(data.get("digest"))
+    except UsageError as error:
+        raise UsageError(f"{path}: {error}") from None
+
+
+# record-image (build job). The digest comes from docker's own record of the push
+# (RepoDigests of the local image, the entry for the Layer 3 repository), not from the
+# registry by tag: asking "what does the tag point at now" has the very race digests are
+# for. The push log's `digest:` line must agree when given.
+
+_PUSH_DIGEST = re.compile(r"digest: (sha256:[0-9a-f]{64})\b")
+
+
+def _docker_repo_digests(reference: str) -> tuple[int, str]:
+    command = ["docker", "image", "inspect", "--format", "{{json .RepoDigests}}"]
+    try:
+        proc = subprocess.run(command + [reference], capture_output=True, text=True)
+    except OSError:
+        return 127, ""
+    return proc.returncode, proc.stdout
+
+
+def pushed_digest(
+    repository: str, tag: str, inspect: Callable[[str], tuple[int, str]]
+) -> str:
+    """Digest docker pushed the local image `repository:tag` under. Errors never quote
+    docker's output: it names the registry."""
+    code, output = inspect(f"{repository}:{tag}")
+    if code != 0:
+        raise RegistryError(f"docker image inspect failed (exit {code})")
+    try:
+        entries = json.loads(output)
+    except ValueError:
+        raise RegistryError("docker image inspect did not print JSON") from None
+    if not isinstance(entries, list):
+        entries = []
+    prefix = repository + "@"
+    digests = sorted(
+        {
+            e[len(prefix) :]
+            for e in entries
+            if isinstance(e, str) and e.startswith(prefix)
+        }
+    )
+    if len(digests) != 1:
+        raise RegistryError(
+            f"docker has {len(digests)} pushed digests of the image in the Layer 3 "
+            "repository, expected 1"
+        )
+    if not _DIGEST.fullmatch(digests[0]):
+        raise RegistryError("docker reports a malformed digest")
+    return digests[0]
+
+
+def push_log_digest(path: Path) -> str | None:
+    try:
+        found = _PUSH_DIGEST.findall(path.read_text(errors="replace"))
+    except OSError:
+        return None
+    return found[-1] if found else None
+
+
+def record_image(
+    args: argparse.Namespace,
+    inspect: Callable[[str], tuple[int, str]] = _docker_repo_digests,
+) -> int:
+    repository = _repository(args)
+    try:
+        digest = pushed_digest(repository, args.tag, inspect)
+    except RegistryError as error:
+        print(f"could not read the pushed image's digest: {error}")
+        return EXIT_USAGE
+    if args.push_log is not None:
+        logged = push_log_digest(args.push_log)
+        if logged != digest:
+            said = f"says {logged}" if logged else "has no digest line"
+            print(
+                f"docker reports {digest} for the pushed image, but the push log {said}"
+            )
+            return EXIT_FAIL
+    write_image_record(args.out, args.tag, digest)
+    print(f"image {args.tag} was pushed as {digest} (recorded in {args.out.name})")
+    return EXIT_OK
+
+
+# ---------------------------------------------------------------------------------------
 # Lambda image update (the reset and the upgrade): UpdateFunctionCode on the test agent's
-# function, then wait for LastUpdateStatus. Only statuses and error codes are printed:
-# Lambda responses hold the function ARN, role, environment and image URI.
+# function with <repository>@<digest>, wait for LastUpdateStatus, then check CodeSha256
+# (for image functions: the image digest without `sha256:`). Only statuses, digests and
+# error codes are printed: Lambda responses hold the function ARN, role, environment and
+# image URI. The run role has UpdateFunctionCode and GetFunctionConfiguration only.
 
 
 def _client_error_code(error: Exception) -> str:
@@ -357,21 +496,30 @@ def wait_function_updated(
     poll: int,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
-) -> tuple[bool, str]:
-    """(done, status) once LastUpdateStatus leaves InProgress, or (False, "timeout")."""
+) -> tuple[bool, str, dict[str, Any]]:
+    """(done, status, last configuration) once LastUpdateStatus leaves InProgress, or
+    (False, "timeout ...", ...)."""
     deadline = clock() + timeout
     while True:
         config = client.get_function_configuration(FunctionName=function)
         status = config.get("LastUpdateStatus") or "Successful"
         state = config.get("State") or "Active"
         if status == "Successful" and state != "Pending":
-            return state != "Failed", f"{status}, state {state}"
+            return state != "Failed", f"{status}, state {state}", config
         if status == "Failed":
             reason = config.get("LastUpdateStatusReasonCode") or "no reason code"
-            return False, f"Failed ({reason})"
+            return False, f"Failed ({reason})", config
         if clock() >= deadline:
-            return False, f"timeout after {timeout}s ({status}, state {state})"
+            return False, f"timeout after {timeout}s ({status}, state {state})", config
         sleep(poll)
+
+
+def function_code_digest(config: dict[str, Any]) -> str | None:
+    """The image digest an image function runs, from GetFunctionConfiguration."""
+    code = config.get("CodeSha256")
+    if isinstance(code, str) and re.fullmatch(r"[0-9a-f]{64}", code):
+        return f"sha256:{code}"
+    return None
 
 
 def update_function_image(
@@ -385,7 +533,9 @@ def update_function_image(
         raise UsageError(
             f"{args.function_env} is not set (context apollo-agent-layer3?)"
         )
-    image = f"{_repository(args)}:{args.tag}"
+    digest = checked_digest(args.digest)
+    image = function_image_uri(_repository(args), digest)
+    what = f"{args.label} ({digest})" if args.label else digest
     if client is None:
         import boto3  # type: ignore[import-not-found]
 
@@ -393,15 +543,15 @@ def update_function_image(
     started = clock()
     try:
         # A previous update still in progress makes UpdateFunctionCode fail with a conflict.
-        done, status = wait_function_updated(
+        done, status, _ = wait_function_updated(
             client, function, args.timeout, args.poll, sleep, clock
         )
         if not done and status.startswith("timeout"):
             print(f"the function is still being updated: {status}")
             return EXIT_FAIL
-        print(f"updating the test agent's image to tag {args.tag}")
+        print(f"updating the test agent's image to {what}")
         client.update_function_code(FunctionName=function, ImageUri=image)
-        done, status = wait_function_updated(
+        done, status, config = wait_function_updated(
             client, function, args.timeout, args.poll, sleep, clock
         )
     except (
@@ -411,9 +561,19 @@ def update_function_image(
         return EXIT_USAGE
     elapsed = int(clock() - started)
     if not done:
-        print(f"image update to tag {args.tag} did not succeed: {status}")
+        print(f"image update to {what} did not succeed: {status}")
         return EXIT_FAIL
-    print(f"image update to tag {args.tag}: {status} after {elapsed}s")
+    running = function_code_digest(config)
+    if running != digest:
+        print(
+            "the function does not point at the requested image: its code is "
+            f"{running or 'unknown'}, requested {digest}"
+        )
+        return EXIT_FAIL
+    print(
+        f"image update to {what}: {status} after {elapsed}s; "
+        "the function points at that digest"
+    )
     return EXIT_OK
 
 
@@ -536,7 +696,6 @@ INDEX_TYPES = (
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
 )
-_DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
 def _get(
@@ -714,7 +873,11 @@ def verify_release(
     except RegistryError as error:
         print(f"could not check the release image: {error}")
         return EXIT_USAGE
-    return compare_release(args, current, published)
+    code = compare_release(args, current, published)
+    if code == EXIT_OK and args.digest_out is not None:
+        # The reset uses this digest: the one just checked, not a second lookup.
+        write_image_record(args.digest_out, args.tag, published)
+    return code
 
 
 def mirror_release(
@@ -825,10 +988,24 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--platform", required=True)
     p.add_argument("--out", required=True, type=Path)
 
-    p = sub.add_parser("update-image", help="point the test function at an image tag")
+    p = sub.add_parser("record-image", help="write the pushed image's tag and digest")
+    p.add_argument("--repository-env", required=True, help="env var: <registry>/<name>")
+    p.add_argument("--tag", required=True, help="tag the image was pushed under")
+    p.add_argument("--push-log", type=Path, help="docker push log that must agree")
+    p.add_argument("--out", required=True, type=Path)
+
+    p = sub.add_parser("image-digest", help="print the digest of an image record")
+    p.add_argument("--file", required=True, type=Path)
+    p.add_argument("--expect-tag", help="fail unless the record is for this tag")
+
+    # No --tag on purpose: the function is only ever pointed at a digest.
+    p = sub.add_parser(
+        "update-image", help="point the test function at an image digest"
+    )
     p.add_argument("--function-env", required=True, help="env var: function name")
     p.add_argument("--repository-env", required=True, help="env var: <registry>/<name>")
-    p.add_argument("--tag", required=True)
+    p.add_argument("--digest", required=True, help="sha256:<64 hex digits>")
+    p.add_argument("--label", help="what the digest is, for the log (e.g. its tag)")
     p.add_argument("--timeout", type=positive_int, default=600)
     p.add_argument("--poll", type=positive_int, default=5)
 
@@ -848,6 +1025,10 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         p.add_argument("--source-repository", default="montecarlodata/agent")
         if name == "mirror-release":
             p.add_argument("--log", required=True, type=Path)
+        else:
+            p.add_argument(
+                "--digest-out", type=Path, help="write the checked tag and digest here"
+            )
 
     p = sub.add_parser("validate", help="the validation gate")
     p.add_argument(
@@ -881,6 +1062,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "write-connection-ids":
             types = write_connection_ids(args.env, args.platform, args.out)
             print(f"test connections: {', '.join(types)}")
+            return EXIT_OK
+        if args.command == "record-image":
+            return record_image(args)
+        if args.command == "image-digest":
+            print(read_image_record(args.file, args.expect_tag))
             return EXIT_OK
         if args.command == "update-image":
             return update_function_image(args)

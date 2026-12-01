@@ -89,15 +89,39 @@ def test_no_packaging_change_is_off():
     assert setup.select_layer3(True, "branch", False, None, ["aws"]).platforms == []
 
 
-def test_dependabot_branch_is_off():
-    # The Layer 3 roles' trust excludes dependabot/*: the jobs could not assume them.
+UNTRUSTED_BRANCHES = [
+    ("dependabot/pip/requests-2.32.4", "dependabot/"),
+    ("mcd-claude-orchestrator/yet-1-fix", "mcd-claude-orchestrator/"),
+    ("tank/bump-deps", "tank/"),
+    ("rybot/cleanup", "rybot/"),
+]
+
+
+def test_untrusted_prefixes_are_the_ones_the_roles_trust_excludes():
+    # Security's trust policy for the Layer 3 roles: Dependabot and the AI-agent branches.
+    assert setup.UNTRUSTED_BRANCH_PREFIXES == (
+        "dependabot/",
+        "mcd-claude-orchestrator/",
+        "tank/",
+        "rybot/",
+    )
+
+
+@pytest.mark.parametrize("branch,prefix", UNTRUSTED_BRANCHES)
+def test_untrusted_branch_is_off(branch, prefix):
+    # The Layer 3 roles' trust excludes these branches: the jobs could not assume them.
     selection = _selection(_impact(["aws"], ["postgres"]))
     layer3 = setup.select_layer3(
-        True, "branch", False, selection, ["aws"], dependabot=True
+        True,
+        "branch",
+        False,
+        selection,
+        ["aws"],
+        untrusted_prefix=setup.untrusted_branch_prefix(branch),
     )
     assert layer3.platforms == [] and layer3.connection_types == []
     assert layer3.reason == (
-        "dependabot branch (excluded from the Layer 3 roles' trust)"
+        f"{prefix}* branch (excluded from the Layer 3 roles' trust)"
     )
     on = setup.select_layer3(True, "branch", False, selection, ["aws"])
     assert on.platforms == ["aws"] and on.reason == "impact map selection"
@@ -111,40 +135,49 @@ def test_dependabot_branch_is_off():
         (True, "branch", True, "fork pull request"),
     ],
 )
-def test_dependabot_check_comes_after_enabled_kind_and_fork(
-    enabled, kind, fork, reason
-):
+def test_untrusted_check_comes_after_enabled_kind_and_fork(enabled, kind, fork, reason):
     layer3 = setup.select_layer3(
         enabled,
         kind,
         fork,
         _selection(_impact(["aws"], ["postgres"])),
         ["aws"],
-        dependabot=True,
+        untrusted_prefix="tank/",
     )
     assert layer3.platforms == [] and reason in layer3.reason
 
 
-def test_dependabot_check_comes_before_the_packaging_check():
+def test_untrusted_check_comes_before_the_packaging_check():
     layer3 = setup.select_layer3(
-        True, "branch", False, _selection(packaging=()), ["aws"], dependabot=True
+        True,
+        "branch",
+        False,
+        _selection(packaging=()),
+        ["aws"],
+        untrusted_prefix="rybot/",
     )
-    assert "dependabot branch" in layer3.reason
+    assert "rybot/* branch" in layer3.reason
 
 
 @pytest.mark.parametrize(
     "branch,expected",
-    [
-        ("dependabot/pip/requests-2.32.4", True),
-        ("dependabot/docker/python-3.12", True),
-        ("fbenitez/dependabot/fix", False),
-        ("dependabot", False),
-        ("feature", False),
-        ("", False),
+    UNTRUSTED_BRANCHES
+    + [
+        ("dependabot/docker/python-3.12", "dependabot/"),
+        ("fbenitez/dependabot/fix", None),
+        ("fbenitez/tank/fix", None),
+        ("dependabot", None),
+        ("tank", None),
+        ("tanker/x", None),
+        ("rybot-fix", None),
+        ("mcd-claude-orchestrator", None),
+        ("feature", None),
+        ("", None),
+        (None, None),
     ],
 )
-def test_is_dependabot_branch(branch, expected):
-    assert setup.is_dependabot_branch(branch) is expected
+def test_untrusted_branch_prefix(branch, expected):
+    assert setup.untrusted_branch_prefix(branch) == expected
 
 
 def test_missing_impact_map_runs_everything_wired():
@@ -260,6 +293,12 @@ def test_real_config_with_layer3_aws():
     assert "layer3" not in build_ok
 
 
+def _ignore_regex(prefix):
+    """CircleCI branch filter for every branch under `prefix` (which ends with "/")."""
+    assert prefix.endswith("/")
+    return "/^" + prefix[:-1] + "\\/.*/"
+
+
 @pytest.mark.parametrize("job", ["layer3-build-push-aws", "layer3-run-aws"])
 def test_layer3_jobs_ignore_branches_the_roles_do_not_trust(job):
     config = CONTINUE.read_text()
@@ -270,13 +309,14 @@ def test_layer3_jobs_ignore_branches_the_roles_do_not_trust(job):
     ignored = re.findall(
         r"(?m)^\s+- (\S+)$", entry[entry.index("ignore:") :].split("\n", 1)[1]
     )
+    # Derived from the setup's list: a prefix added in one place only fails here.
     assert ignored == [
-        "dev",
-        "main",
-        "/^gh-readonly-queue\\/.*/",
+        *setup.UNCHECKED_BRANCHES,
+        _ignore_regex(setup.QUEUE_PREFIX),
         "/^pull\\/.*/",
-        "/^dependabot\\/.*/",
+        *(_ignore_regex(prefix) for prefix in setup.UNTRUSTED_BRANCH_PREFIXES),
     ]
+    assert len(ignored) == len(set(ignored))
 
 
 # -- the job scripts keep secrets out of the public log --------------------------------
@@ -294,12 +334,55 @@ def test_layer3_jobs_never_expose_logs(job):
     for forbidden in (
         "set -x",
         "store_artifacts",
-        "persist_to_workspace",
         "terraform",
         "cat ",
     ):
         assert forbidden not in body, forbidden
     assert body.count("-- docker push") == body.count("docker push")
+
+
+def _steps(body):
+    """The job's steps, each from its `      - ` line to the next one, without comments."""
+    lines = body[body.index("\n    steps:\n") :].split("\n")
+    text = "\n".join(line for line in lines if not line.lstrip().startswith("#"))
+    return re.split(r"(?m)^      - ", text)[1:]
+
+
+def _step(body, name):
+    found = [s for s in _steps(body) if f"name: {name}\n" in s]
+    assert len(found) == 1, name
+    return found[0]
+
+
+def test_build_job_persists_only_the_branch_image_record():
+    body = _job(CONTINUE.read_text(), "layer3-build-push")
+    steps_ = _steps(body)
+    persist = [s for s in steps_ if s.startswith("persist_to_workspace:")]
+    # .l3 also holds docker logs that name the registry: only the record leaves the job.
+    assert [s.split() for s in persist] == [
+        ["persist_to_workspace:", "root:", ".l3", "paths:", "-", "branch-image.json"]
+    ]
+    assert "attach_workspace" not in body
+    record = _step(body, "Record the pushed branch image's digest")
+    assert "ci_steps.py record-image --repository-env L3_IMAGE_REPOSITORY" in record
+    assert '--tag "$NEXT_VERSION"' in record
+    assert '--push-log "$L3_DIR/push-branch.log"' in record
+    assert '--out "$L3_DIR/branch-image.json"' in record
+    names = [s.split("\n", 1)[0] for s in steps_]
+    push = next(i for i, s in enumerate(steps_) if "name: Push the branch image" in s)
+    assert steps_.index(record) == push + 1
+    assert names[push + 2] == "persist_to_workspace:"
+
+
+def test_run_job_attaches_the_workspace_and_persists_nothing():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    steps_ = _steps(body)
+    assert "persist_to_workspace" not in body
+    attach = [s for s in steps_ if s.startswith("attach_workspace:")]
+    assert [s.split() for s in attach] == [["attach_workspace:", "at:", ".l3"]]
+    assert steps_.index(attach[0]) < steps_.index(
+        _step(body, "Reset the agent to the latest release image")
+    )
 
 
 def test_layer3_run_has_no_terraform_and_no_raw_aws_calls():
@@ -309,6 +392,49 @@ def test_layer3_run_has_no_terraform_and_no_raw_aws_calls():
     assert body.count("ci_steps.py update-image") == 2
     # the release digest is checked before the reset
     assert body.index("verify-release") < body.index("Reset the agent")
+
+
+@pytest.mark.parametrize(
+    "step,record,tag",
+    [
+        ("Reset the agent to the latest release image", "release", "$L3_RELEASE"),
+        ("Upgrade the agent to the branch image", "branch", "$NEXT_VERSION"),
+    ],
+)
+def test_run_job_updates_the_function_by_digest_never_by_tag(step, record, tag):
+    # Security: UpdateFunctionCode by image digest. rc tags stay mutable, so another
+    # branch could repoint one between push and update.
+    text = _step(_job(CONTINUE.read_text(), "layer3-run"), step)
+    assert text.count("ci_steps.py update-image") == 1
+    assert (
+        f'digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest '
+        f'--file "$L3_DIR/{record}-image.json" --expect-tag "{tag}")' in text
+    )
+    update = text[text.index("ci_steps.py update-image") :]
+    assert '--digest "$digest"' in update
+    assert f'--label "{tag}"' in update
+    assert "--tag" not in update
+    assert "$L3_IMAGE_REPOSITORY:" not in text  # no <repository>:<tag> reference
+
+
+def test_run_job_resets_to_the_digest_verify_release_checked():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    verify = _step(body, "Check the release image is the published one")
+    assert '--digest-out "$L3_DIR/release-image.json"' in verify
+    assert body.count("release-image.json") == 2  # written there, read by the reset
+
+
+def test_run_job_health_expects_the_branch_image_digest():
+    body = _job(CONTINUE.read_text(), "layer3-run")
+    health = _step(body, "Agent health (expect the branch version, build and image)")
+    assert (
+        'image-digest --file "$L3_DIR/branch-image.json" --expect-tag "$NEXT_VERSION")'
+        in health
+    )
+    assert '--expect-image-digest "$digest"' in health
+    assert '--expect-version "$NEXT_VERSION"' in health
+    assert "--expect-build << pipeline.number >>" in health
+    assert "--expect-image-tag" not in body
 
 
 def test_layer3_run_releases_the_lease_always():
@@ -443,15 +569,16 @@ def test_e2e_code_only(repo):
     assert "layer3" not in out and params["layer3_platforms"] == ""
 
 
-def test_e2e_dependabot_branch(repo):
+@pytest.mark.parametrize("branch,prefix", UNTRUSTED_BRANCHES)
+def test_e2e_untrusted_branch_keeps_the_image_checks(repo, branch, prefix):
     _change_packaging(repo)
-    out, params, log = _run(
-        repo, "true", {"CIRCLE_BRANCH": "dependabot/pip/pyodbc-5.2.0"}
-    )
+    out, params, log = _run(repo, "true", {"CIRCLE_BRANCH": branch})
+    # Layers 1 and 2 still run on these branches.
     assert "layer3" not in out and "image-check-lambda" in out
+    assert "image checks: lambda" in log
     assert params == {"layer3_platforms": "", "layer3_connection_types": ""}
     assert (
-        "layer 3: none (dependabot branch (excluded from the Layer 3 roles' trust))"
+        f"layer 3: none ({prefix}* branch (excluded from the Layer 3 roles' trust))"
         in log
     )
 

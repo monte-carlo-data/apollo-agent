@@ -400,11 +400,15 @@ jobs:
   # its connections through Monte Carlo. Only on org feature branches with a packaging change,
   # and only while the setup's layer3_enabled parameter is true; not part of build-ok.
   # No Terraform: the run job points the test agent's Lambda function at the release image
-  # (reset) and then the branch image (upgrade) with UpdateFunctionCode.
+  # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
+  # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
+  # could repoint one between the push and the update. The build job records the digest it
+  # pushed in .l3/branch-image.json (tag and digest only) and hands it over in the workspace.
   # The logs and artifacts of this repo are public: account ids, ARNs, agent and connection
   # ids must never reach them. So: no `set -x`; docker output only in files under .l3/ (never
-  # stored as artifacts or workspace), and AWS responses never printed: scripts/layer3/ci_steps.py
-  # prints summary lines, statuses, error codes or redacted `ERROR:` lines.
+  # stored as artifacts; of .l3/ only branch-image.json goes into the workspace), and AWS
+  # responses never printed: scripts/layer3/ci_steps.py prints summary lines, statuses,
+  # digests, error codes or redacted `ERROR:` lines.
   layer3-build-push:
     machine:
       image: ubuntu-2204:current
@@ -471,6 +475,18 @@ jobs:
             docker tag apollo-l3:branch "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
             python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/push-branch.log" --summary 'digest: sha256:' \
               -- docker push "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
+      - run:
+          # The run job updates the function to this digest, not to the tag. The digest is
+          # docker's own record of the push (RepoDigests), which must agree with the push log;
+          # not a lookup of the tag in the registry, which another branch could have repointed.
+          name: Record the pushed branch image's digest
+          command: |
+            python3 scripts/layer3/ci_steps.py record-image --repository-env L3_IMAGE_REPOSITORY \
+              --tag "$NEXT_VERSION" --push-log "$L3_DIR/push-branch.log" --out "$L3_DIR/branch-image.json"
+      - persist_to_workspace:
+          root: .l3
+          paths:
+            - branch-image.json
       # C-IMG release mirror: the run job resets the agent to the latest release first, from the
       # same repository. Only this job's role can push, so the mirror is here. It copies Docker
       # Hub's linux/amd64 manifest as is (same digest; Lambda needs a single-platform manifest)
@@ -543,6 +559,9 @@ jobs:
       L3_PY: /tmp/l3-venv/bin/python
     steps:
       - checkout
+      # .l3/branch-image.json: tag and digest of the image the build job pushed.
+      - attach_workspace:
+          at: .l3
       - generate-version-number-dev
       - layer3-release-version
       - run:
@@ -593,34 +612,43 @@ jobs:
             exit $rc
       - run:
           # Any branch can push with the build role: never reset the agent to a release tag that
-          # is not Docker Hub's published image (same manifest digest).
+          # is not Docker Hub's published image (same manifest digest). The checked digest is
+          # written for the reset, which uses it instead of the tag.
           name: Check the release image is the published one
           command: |
             "$L3_PY" scripts/layer3/ci_steps.py verify-release --repository-env L3_IMAGE_REPOSITORY \
-              --tag "$L3_RELEASE" --variant << parameters.image_variant >>
+              --tag "$L3_RELEASE" --variant << parameters.image_variant >> \
+              --digest-out "$L3_DIR/release-image.json"
       - layer3-lease-check
       - run:
           name: Reset the agent to the latest release image
           no_output_timeout: 20m
           command: |
+            # By digest (Docker Hub's published one, checked above), never by tag.
+            digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest --file "$L3_DIR/release-image.json" --expect-tag "$L3_RELEASE")
             "$L3_PY" scripts/layer3/ci_steps.py update-image --function-env << parameters.function_env >> \
-              --repository-env L3_IMAGE_REPOSITORY --tag "$L3_RELEASE" --timeout << parameters.update_timeout >>
+              --repository-env L3_IMAGE_REPOSITORY --digest "$digest" --label "$L3_RELEASE" \
+              --timeout << parameters.update_timeout >>
       - layer3-lease-check
       - run:
           name: Upgrade the agent to the branch image
           no_output_timeout: 20m
           command: |
+            # By digest (the one the build job pushed), never by tag: rc tags are mutable.
+            digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest --file "$L3_DIR/branch-image.json" --expect-tag "$NEXT_VERSION")
             "$L3_PY" scripts/layer3/ci_steps.py update-image --function-env << parameters.function_env >> \
-              --repository-env L3_IMAGE_REPOSITORY --tag "$NEXT_VERSION" --timeout << parameters.update_timeout >>
+              --repository-env L3_IMAGE_REPOSITORY --digest "$digest" --label "$NEXT_VERSION" \
+              --timeout << parameters.update_timeout >>
       - layer3-lease-check
       - run:
           name: Agent health (expect the branch version, build and image)
           no_output_timeout: 20m
           command: |
             # platform_info.image is the function's live ImageUri (the agent's GetFunction),
-            # so it reflects the update above.
+            # so it reflects the update above: <repository>@<digest>, with no tag.
+            digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest --file "$L3_DIR/branch-image.json" --expect-tag "$NEXT_VERSION")
             "$L3_PY" scripts/layer3/mc_check.py health --agent-id "$L3_AGENT_ID" --expect-version "$NEXT_VERSION" \
-              --expect-build << pipeline.number >> --expect-image-tag "$NEXT_VERSION" \
+              --expect-build << pipeline.number >> --expect-image-digest "$digest" \
               --initial-wait << parameters.health_initial_wait >> --timeout << parameters.health_timeout >>
       - layer3-lease-check
       - run:
@@ -1008,8 +1036,10 @@ workflows:
       # image-check:end azure
       # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
       # layer3_enabled is true and the impact map selects the platform on a feature branch.
-      # The branch filters repeat what the setup decides: pull/* and dependabot/* are the
-      # branches the Layer 3 roles' trust excludes.
+      # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
+      # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
+      # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in
+      # scripts/image_checks/pipeline_setup.py, on both jobs.
       # Not required by build-ok.
       # layer3:begin aws
       - layer3-build-push:
@@ -1030,6 +1060,9 @@ workflows:
                 - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
+                - /^mcd-claude-orchestrator\/.*/
+                - /^tank\/.*/
+                - /^rybot\/.*/
       - layer3-run:
           name: layer3-run-aws
           platform: aws
@@ -1053,6 +1086,9 @@ workflows:
                 - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
+                - /^mcd-claude-orchestrator\/.*/
+                - /^tank\/.*/
+                - /^rybot\/.*/
       # layer3:end aws
       # dev and the merge queue (gh-readonly-queue/*) build the same images into different
       # repos. dev pushes to pre-release-agent (Docker Hub) and mcd-pre-release-agent (ECR),
