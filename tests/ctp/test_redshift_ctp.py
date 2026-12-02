@@ -241,11 +241,17 @@ class TestRedshiftCtpIam(TestCase):
             self.assertIn("unsupported 'auth_type'", str(ctx.exception))
         self.mock_boto3.Session.assert_not_called()
 
-    def test_null_auth_type_uses_static_password(self):
-        result = self._resolve(
-            {"host": "h", "dbname": "d", "password": "fake-pw", "auth_type": None}
-        )
-        self.assertEqual("fake-pw", result["password"])
+    def test_null_or_empty_auth_type_uses_static_password(self):
+        for auth_type in (None, ""):
+            result = self._resolve(
+                {
+                    "host": "h",
+                    "dbname": "d",
+                    "password": "fake-pw",
+                    "auth_type": auth_type,
+                }
+            )
+            self.assertEqual("fake-pw", result["password"])
         self.mock_boto3.Session.assert_not_called()
 
     def test_no_auth_type_uses_static_password(self):

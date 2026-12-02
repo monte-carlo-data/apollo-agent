@@ -147,7 +147,8 @@ REDSHIFT_DEFAULT_CTP = CtpConfig(
         # the step, which rejects it with a clear error instead of a missing password.
         TransformStep(
             type="resolve_redshift_credentials",
-            when="raw.auth_type is defined and raw.auth_type is not none"
+            # An empty or null auth_type is treated as absent (password), per C1.
+            when="raw.auth_type is defined and raw.auth_type"
             " and raw.auth_type != 'password'",
             input={
                 "auth_type": "{{ raw.auth_type }}",
