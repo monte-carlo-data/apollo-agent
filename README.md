@@ -233,6 +233,7 @@ To release a new version:
 - This will trigger another build process that will publish the images to our `agent` repository in DockerHub and
   the ECR repo (for Lambda images only).
 - The tag must be on `main`: the `sign-prod-*` jobs refuse to sign a tag whose commit isn't on `main`.
+  Only signing is gated: the publish jobs still push that tag's images, unsigned.
 - Each published image is then signed by its own `sign-prod-*` job. If one fails, re-run that job only;
   never re-run the publish job (version tags are immutable).
 - A release is done when every `sign-prod-*` job is green. To check it from outside:
