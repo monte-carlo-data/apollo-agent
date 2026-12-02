@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 
 from botocore.config import Config
 
-from apollo.integrations.aws.aws_utils import AwsSession, assume_role
+from apollo.integrations.aws.aws_utils import AwsSession, assume_role, get_sts_client
 from apollo.integrations.aws.base_aws_proxy_client import BaseAwsProxyClient
 
 _ROLE = "arn:aws:iam::123456789012:role/narrow"
@@ -80,3 +80,36 @@ class TestAssumeRole(TestCase):
         kwargs = sts.assume_role.call_args.kwargs
         self.assertEqual("ext", kwargs["ExternalId"])
         self.assertTrue(kwargs["RoleSessionName"].startswith("mcd_"))
+
+
+class TestGetStsClient(TestCase):
+    def test_without_region_uses_the_default_client(self):
+        with patch("apollo.integrations.aws.aws_utils.boto3.client") as mock_client:
+            get_sts_client()
+        mock_client.assert_called_once_with("sts", config=None)
+
+    def test_with_region_uses_the_regional_endpoint(self):
+        # botocore's legacy default resolves STS to the global sts.amazonaws.com even
+        # with a region, which isn't reachable over PrivateLink.
+        for region, endpoint in (
+            ("us-east-1", "https://sts.us-east-1.amazonaws.com"),
+            ("ca-central-1", "https://sts.ca-central-1.amazonaws.com"),
+            ("cn-north-1", "https://sts.cn-north-1.amazonaws.com.cn"),
+        ):
+            client = get_sts_client(region, config=Config(connect_timeout=3))
+            self.assertEqual(endpoint, client.meta.endpoint_url)
+            self.assertEqual(3, client.meta.config.connect_timeout)
+
+    def test_regional_setting_does_not_leak_to_other_clients(self):
+        import boto3
+
+        before = boto3.client("sts", region_name="ca-central-1").meta.endpoint_url
+        get_sts_client("ca-central-1")
+        after = boto3.client("sts", region_name="ca-central-1").meta.endpoint_url
+        self.assertEqual(before, after)
+
+    def test_assume_role_with_region(self):
+        with patch("apollo.integrations.aws.aws_utils.get_sts_client") as mock_get:
+            mock_get.return_value.assume_role.return_value = _STS_RESPONSE
+            assume_role(_ROLE, region_name="ca-central-1")
+        mock_get.assert_called_once_with("ca-central-1", config=None)

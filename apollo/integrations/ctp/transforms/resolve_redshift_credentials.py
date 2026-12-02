@@ -1,171 +1,276 @@
-import time
-from typing import Optional
+from typing import Any, Optional
 
 import boto3
 
-from apollo.agent.utils import AgentUtils
+from apollo.integrations.aws.aws_utils import assume_role, get_boto_config
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
 from apollo.integrations.ctp.transforms.base import Transform
 from apollo.integrations.ctp.transforms.registry import TransformRegistry
 
+AUTH_TYPE_IAM = "iam"
+AUTH_TYPE_IAM_ASSUME_ROLE = "iam_assume_role"
+IAM_AUTH_TYPES = (AUTH_TYPE_IAM, AUTH_TYPE_IAM_ASSUME_ROLE)
+
+# Fail fast when the AWS endpoint is unreachable (e.g. a private network with no VPC
+# endpoint for the service) instead of waiting for botocore's 60s default x retries.
+_AWS_CONNECT_TIMEOUT_SECONDS = 10
+
+_ACCESS_DENIED_HINT = (
+    " Check the IAM permissions of the identity the agent uses"
+    " (its own role, or the assumed role) for this action."
+)
+
 
 class ResolveRedshiftCredentialsTransform(Transform):
     """
-    Resolves temporary Redshift credentials for a federated IAM user via
-    ``redshift:GetClusterCredentials``.
+    Resolves temporary Redshift credentials with IAM and stores the short-lived database
+    user and password in ``state.derived`` under the keys named by ``step.output``.
 
-    Calls the Redshift API with the supplied cluster / database parameters and
-    stores the short-lived ``DbUser`` and ``DbPassword`` values in ``state.derived``
-    under the keys named by ``step.output``.
+    - Provisioned cluster (``cluster_identifier``): ``redshift:GetClusterCredentials``
+      for ``db_user``.
+    - Redshift Serverless (``workgroup_name``): ``redshift-serverless:GetCredentials``;
+      the database user is derived by AWS from the calling IAM identity, ``db_user`` is
+      ignored.
+
+    The AWS identity is the agent's own (boto3 default credential chain), or
+    ``assumable_role`` assumed first with the agent's own identity. ``auth_type`` selects
+    explicitly: ``iam`` always uses the agent's own identity (any ``assumable_role`` is
+    ignored), ``iam_assume_role`` requires ``assumable_role``. Without ``auth_type`` (custom
+    CTP configs), ``assumable_role`` is assumed when present.
 
     Input keys:
-      - ``cluster_identifier``: Redshift cluster identifier (required)
-      - ``db_user``:            IAM user to map to a Redshift user (required)
       - ``db_name``:            Database name to connect to (required)
-      - ``aws_region``:         AWS region where the cluster lives (required)
-      - ``assumable_role``:     ARN of an IAM role to assume before calling the API (optional)
+      - ``aws_region``:         AWS region of the cluster / workgroup (required). STS and
+                                Redshift are called on their regional endpoints.
+      - ``cluster_identifier``: Provisioned cluster identifier (exactly one of this and
+                                ``workgroup_name``)
+      - ``workgroup_name``:     Redshift Serverless workgroup name
+      - ``db_user``:            Database user to get credentials for (required with
+                                ``cluster_identifier``)
+      - ``auth_type``:          ``iam`` or ``iam_assume_role`` (optional)
+      - ``assumable_role``:     ARN of an IAM role to assume before calling Redshift (optional)
       - ``external_id``:        External ID for role assumption (optional)
-      - ``duration_seconds``:   Credential lifetime in seconds, 900–3600 (optional; default 900)
+      - ``duration_seconds``:   Credential lifetime in seconds, 900–3600 (optional; AWS
+                                default 900)
 
     Output keys:
-      - ``user``:     key in ``state.derived`` where the resolved ``DbUser`` string is stored
-      - ``password``: key in ``state.derived`` where the resolved ``DbPassword`` string is stored
+      - ``user``:     key in ``state.derived`` where the resolved database user is stored
+      - ``password``: key in ``state.derived`` where the resolved password is stored
+
+    Error messages carry only the AWS error code, never the response message: AWS echoes
+    the role ARN, the database user and the cluster in it.
     """
 
-    required_input_keys = ("cluster_identifier", "db_user", "db_name", "aws_region")
-    optional_input_keys = ("assumable_role", "external_id", "duration_seconds")
+    required_input_keys = ("db_name", "aws_region")
+    optional_input_keys = (
+        "cluster_identifier",
+        "workgroup_name",
+        "db_user",
+        "auth_type",
+        "assumable_role",
+        "external_id",
+        "duration_seconds",
+    )
     required_output_keys = ("user", "password")
     optional_output_keys = ()
 
     def _execute(self, step: TransformStep, state: PipelineState) -> None:
-        cluster_identifier = TemplateEngine.render(
-            step.input["cluster_identifier"], state
-        )
-        db_user = TemplateEngine.render(step.input["db_user"], state)
-        db_name = TemplateEngine.render(step.input["db_name"], state)
-        aws_region = TemplateEngine.render(step.input["aws_region"], state)
-
-        assumable_role = TemplateEngine.render(
-            step.input.get("assumable_role", "{{ none }}"), state
-        )
-        external_id = TemplateEngine.render(
-            step.input.get("external_id", "{{ none }}"), state
-        )
-        duration_seconds = TemplateEngine.render(
-            step.input.get("duration_seconds", "{{ none }}"), state
+        db_name = self._require(step, state, "db_name", "required")
+        aws_region = self._require(step, state, "aws_region", "required")
+        cluster_identifier = _render_optional(step, state, "cluster_identifier")
+        workgroup_name = _render_optional(step, state, "workgroup_name")
+        db_user = _render_optional(step, state, "db_user")
+        auth_type = _render_optional(step, state, "auth_type")
+        assumable_role = _render_optional(step, state, "assumable_role")
+        external_id = _render_optional(step, state, "external_id")
+        duration_seconds = _parse_duration_seconds(
+            _render_optional(step, state, "duration_seconds"), step.type
         )
 
-        if duration_seconds is not None:
-            try:
-                duration_seconds = int(duration_seconds)
-            except (ValueError, TypeError) as exc:
-                raise CtpPipelineError(
-                    stage="transform_input",
-                    step_name=step.type,
-                    message=f"'duration_seconds' must be an integer, got: {duration_seconds!r}",
-                ) from exc
-            if not (900 <= duration_seconds <= 3600):
-                raise CtpPipelineError(
-                    stage="transform_input",
-                    message=f"'duration_seconds' must be between 900 and 3600, got {duration_seconds}",
-                )
-
-        db_user_out, db_password_out = self._get_cluster_credentials(
-            cluster_identifier=cluster_identifier,
-            db_user=db_user,
-            db_name=db_name,
-            aws_region=aws_region,
-            assumable_role=assumable_role,
-            external_id=external_id,
-            duration_seconds=duration_seconds,
-            step_name=step.type,
-        )
-
-        state.derived[step.output["user"]] = db_user_out
-        state.derived[step.output["password"]] = db_password_out
-
-    @staticmethod
-    def _get_cluster_credentials(
-        cluster_identifier: str,
-        db_user: str,
-        db_name: str,
-        aws_region: str,
-        assumable_role: Optional[str],
-        external_id: Optional[str],
-        duration_seconds: Optional[int],
-        step_name: str,
-    ) -> tuple[str, str]:
-        redshift_client = _create_redshift_client(
-            aws_region=aws_region,
-            assumable_role=assumable_role,
-            external_id=external_id,
-        )
-
-        params: dict = {
-            "DbUser": db_user,
-            "DbName": db_name,
-            "ClusterIdentifier": cluster_identifier,
-        }
-        if duration_seconds is not None:
-            params["DurationSeconds"] = duration_seconds
-
-        try:
-            response = redshift_client.get_cluster_credentials(**params)
-        except Exception as exc:
-            error_code = (
-                getattr(exc, "response", {})
-                .get("Error", {})
-                .get("Code", type(exc).__name__)
-            )
+        if bool(cluster_identifier) == bool(workgroup_name):
             raise CtpPipelineError(
                 stage="transform_execute",
-                step_name=step_name,
-                message=f"Failed to get Redshift cluster credentials: {error_code}",
-            ) from exc
+                step_name=step.type,
+                message="exactly one of 'cluster_identifier' (provisioned cluster) or "
+                "'workgroup_name' (Redshift Serverless) is required",
+            )
+        if cluster_identifier and not db_user:
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message="'db_user' is required with 'cluster_identifier'",
+            )
+        if auth_type is not None and auth_type not in IAM_AUTH_TYPES:
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message=f"unsupported 'auth_type', expected one of {list(IAM_AUTH_TYPES)}",
+            )
+        if auth_type == AUTH_TYPE_IAM:
+            # The agent's own identity: a role in the request must not change that.
+            assumable_role = external_id = None
+        elif auth_type == AUTH_TYPE_IAM_ASSUME_ROLE and not assumable_role:
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message=f"'assumable_role' is required with auth_type "
+                f"'{AUTH_TYPE_IAM_ASSUME_ROLE}'",
+            )
 
-        return response["DbUser"], response["DbPassword"]
+        session = _create_session(
+            aws_region=aws_region,
+            assumable_role=assumable_role,
+            external_id=external_id,
+            step_name=step.type,
+        )
+        if workgroup_name:
+            user, password = _get_serverless_credentials(
+                session=session,
+                workgroup_name=workgroup_name,
+                db_name=db_name,
+                duration_seconds=duration_seconds,
+                step_name=step.type,
+            )
+        else:
+            # Checked above: a cluster always comes with a db_user.
+            assert cluster_identifier and db_user
+            user, password = _get_cluster_credentials(
+                session=session,
+                cluster_identifier=cluster_identifier,
+                db_user=db_user,
+                db_name=db_name,
+                duration_seconds=duration_seconds,
+                step_name=step.type,
+            )
+
+        state.derived[step.output["user"]] = user
+        state.derived[step.output["password"]] = password
 
 
-def _create_redshift_client(
+def _render_optional(
+    step: TransformStep, state: PipelineState, key: str
+) -> Optional[Any]:
+    """Render an optional input, treating a missing key or an empty string as None."""
+    value = TemplateEngine.render(step.input.get(key, "{{ none }}"), state)
+    return None if value == "" else value
+
+
+def _parse_duration_seconds(value: Optional[Any], step_name: str) -> Optional[int]:
+    if value is None:
+        return None
+    try:
+        duration_seconds = int(value)
+    except (ValueError, TypeError) as exc:
+        raise CtpPipelineError(
+            stage="transform_input",
+            step_name=step_name,
+            message=f"'duration_seconds' must be an integer, got: {value!r}",
+        ) from exc
+    if not (900 <= duration_seconds <= 3600):
+        raise CtpPipelineError(
+            stage="transform_input",
+            step_name=step_name,
+            message=f"'duration_seconds' must be between 900 and 3600, got {duration_seconds}",
+        )
+    return duration_seconds
+
+
+def _error_code(exc: Exception) -> str:
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = response.get("Error", {}).get("Code")
+        if code:
+            return str(code)
+    return type(exc).__name__
+
+
+def _aws_error(action: str, exc: Exception, step_name: str) -> CtpPipelineError:
+    code = _error_code(exc)
+    hint = _ACCESS_DENIED_HINT if "AccessDenied" in code else ""
+    return CtpPipelineError(
+        stage="transform_execute",
+        step_name=step_name,
+        message=f"{action} failed: {code}.{hint}",
+    )
+
+
+def _create_session(
     aws_region: str,
     assumable_role: Optional[str],
     external_id: Optional[str],
-):
-    """Create a boto3 Redshift client, optionally assuming an IAM role first."""
-    if assumable_role:
-        session_name = f"mcd_{AgentUtils.generate_random_str(rand_len=5)}_{time.time()}"
-        assume_role_params: dict = {
-            "RoleArn": assumable_role,
-            "RoleSessionName": session_name,
-        }
-        if external_id:
-            assume_role_params["ExternalId"] = external_id
-
-        try:
-            assumed = boto3.client("sts").assume_role(**assume_role_params)
-        except Exception as exc:
-            error_code = (
-                getattr(exc, "response", {})
-                .get("Error", {})
-                .get("Code", type(exc).__name__)
-            )
-            raise CtpPipelineError(
-                stage="transform_execute",
-                message=f"Failed to assume role: {error_code}",
-            ) from exc
-        creds = assumed["Credentials"]
-        session = boto3.Session(
-            aws_access_key_id=creds["AccessKeyId"],
-            aws_secret_access_key=creds["SecretAccessKey"],
-            aws_session_token=creds["SessionToken"],
+    step_name: str,
+) -> boto3.Session:
+    """
+    The agent's own session for ``aws_region``, or a session for ``assumable_role``
+    assumed through the regional STS endpoint (the global endpoint is unreachable over
+    PrivateLink).
+    """
+    if not assumable_role:
+        return boto3.Session(region_name=aws_region)
+    try:
+        assumed = assume_role(
+            assumable_role,
+            external_id=external_id,
+            config=get_boto_config(connect_timeout=_AWS_CONNECT_TIMEOUT_SECONDS),
             region_name=aws_region,
         )
-    else:
-        session = boto3.Session(region_name=aws_region)
+    except Exception as exc:
+        raise _aws_error("sts:AssumeRole", exc, step_name) from exc
+    return boto3.Session(
+        aws_access_key_id=assumed.access_key_id,
+        aws_secret_access_key=assumed.secret_key,
+        aws_session_token=assumed.session_token,
+        region_name=aws_region,
+    )
 
-    return session.client("redshift")
+
+def _get_cluster_credentials(
+    session: boto3.Session,
+    cluster_identifier: str,
+    db_user: str,
+    db_name: str,
+    duration_seconds: Optional[int],
+    step_name: str,
+) -> tuple[str, str]:
+    params: dict[str, Any] = {
+        "DbUser": db_user,
+        "DbName": db_name,
+        "ClusterIdentifier": cluster_identifier,
+    }
+    if duration_seconds is not None:
+        params["DurationSeconds"] = duration_seconds
+    try:
+        client = session.client(
+            "redshift",
+            config=get_boto_config(connect_timeout=_AWS_CONNECT_TIMEOUT_SECONDS),
+        )
+        response = client.get_cluster_credentials(**params)
+    except Exception as exc:
+        raise _aws_error("redshift:GetClusterCredentials", exc, step_name) from exc
+    return response["DbUser"], response["DbPassword"]
+
+
+def _get_serverless_credentials(
+    session: boto3.Session,
+    workgroup_name: str,
+    db_name: str,
+    duration_seconds: Optional[int],
+    step_name: str,
+) -> tuple[str, str]:
+    params: dict[str, Any] = {"workgroupName": workgroup_name, "dbName": db_name}
+    if duration_seconds is not None:
+        params["durationSeconds"] = duration_seconds
+    try:
+        client = session.client(
+            "redshift-serverless",
+            config=get_boto_config(connect_timeout=_AWS_CONNECT_TIMEOUT_SECONDS),
+        )
+        response = client.get_credentials(**params)
+    except Exception as exc:
+        raise _aws_error("redshift-serverless:GetCredentials", exc, step_name) from exc
+    return response["dbUser"], response["dbPassword"]
 
 
 TransformRegistry.register(

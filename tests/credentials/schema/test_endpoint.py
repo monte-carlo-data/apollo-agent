@@ -352,6 +352,101 @@ def test_redshift_federated_variant_optional_fields(client):
     assert payload["errors"] == {}
 
 
+_RS_IAM_PROVISIONED = {
+    "host": "cluster.abc.eu-west-1.redshift.amazonaws.com",
+    "port": "5439",
+    "dbname": "analytics",
+    "auth_type": "iam",
+    "db_user": "mc_user",
+    "aws_region": "eu-west-1",
+    "cluster_identifier": "mc-cluster",
+}
+_RS_IAM_SERVERLESS = {
+    "host": "wg.000000000000.eu-west-1.redshift-serverless.amazonaws.com",
+    "port": 5439,
+    "dbname": "analytics",
+    "auth_type": "iam",
+    "aws_region": "eu-west-1",
+    "workgroup_name": "mc-wg",
+}
+
+
+@pytest.mark.parametrize(
+    "connect_args",
+    [
+        _RS_IAM_PROVISIONED,
+        _RS_IAM_SERVERLESS,
+        {
+            **_RS_IAM_PROVISIONED,
+            "auth_type": "iam_assume_role",
+            "assumable_role": "arn:aws:iam::000000000000:role/fake-role",
+            "external_id": "fake-external-id",
+        },
+        {
+            **_RS_IAM_SERVERLESS,
+            "auth_type": "iam_assume_role",
+            "assumable_role": "arn:aws:iam::000000000000:role/fake-role",
+        },
+        # Serverless may carry a db_user; it is ignored.
+        {**_RS_IAM_SERVERLESS, "db_user": "mc_user"},
+        # Connect timeout / keepalive keys are accepted as unknown keys.
+        {**_RS_IAM_PROVISIONED, "connect_timeout": 30, "keepalives_idle": 30},
+        # auth_type "password" is the explicit password variant.
+        {
+            "host": "cluster.abc.eu-west-1.redshift.amazonaws.com",
+            "dbname": "analytics",
+            "user": "mc_user",
+            "password": "fake-pwd",
+            "auth_type": "password",
+        },
+    ],
+    ids=[
+        "iam-provisioned",
+        "iam-serverless",
+        "assume-role-provisioned",
+        "assume-role-serverless",
+        "serverless-db-user",
+        "timeouts",
+        "password-auth-type",
+    ],
+)
+def test_redshift_iam_variants_valid(client, connect_args):
+    payload = _post_validate(client, "redshift", {"connect_args": connect_args})
+    assert payload["valid"] is True, payload["errors"]
+    assert payload["errors"] == {}
+
+
+@pytest.mark.parametrize(
+    "connect_args",
+    [
+        # Both a cluster and a workgroup: ambiguous.
+        {**_RS_IAM_PROVISIONED, "workgroup_name": "mc-wg"},
+        # Serverless needs an explicit IAM auth_type.
+        {k: v for k, v in _RS_IAM_SERVERLESS.items() if k != "auth_type"},
+        # Serverless needs a region.
+        {k: v for k, v in _RS_IAM_SERVERLESS.items() if k != "aws_region"},
+        # Provisioned IAM needs db_user.
+        {k: v for k, v in _RS_IAM_PROVISIONED.items() if k != "db_user"},
+        # Unknown auth_type.
+        {**_RS_IAM_PROVISIONED, "auth_type": "kerberos"},
+        # auth_type "password" without a password.
+        {**_RS_IAM_PROVISIONED, "auth_type": "password"},
+    ],
+    ids=[
+        "cluster-and-workgroup",
+        "serverless-no-auth-type",
+        "serverless-no-region",
+        "provisioned-no-db-user",
+        "unknown-auth-type",
+        "password-auth-type-no-password",
+    ],
+)
+def test_redshift_iam_variants_invalid(client, connect_args):
+    payload = _post_validate(client, "redshift", {"connect_args": connect_args})
+    assert payload["valid"] is False
+    assert "connect_args" in payload["errors"]
+
+
 # -- custom connector tests ------------------------------------------------
 
 
