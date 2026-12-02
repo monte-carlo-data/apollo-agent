@@ -1,5 +1,6 @@
+from contextlib import nullcontext
 from unittest import TestCase
-from unittest.mock import create_autospec, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 from requests import Response
 
@@ -10,6 +11,7 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_NAME_RESULT,
 )
 from apollo.integrations.powerbi.msal_auth import FABRIC_SCOPE, POWERBI_SCOPE
+from apollo.integrations.powerbi.powerbi_proxy_client import PowerBiProxyClient
 
 _MSAL_SP = "apollo.integrations.powerbi.msal_auth.msal.ConfidentialClientApplication"
 _MSAL_PU = "apollo.integrations.powerbi.msal_auth.msal.PublicClientApplication"
@@ -106,7 +108,7 @@ class TestPowerBiClient(TestCase):
     # ── Host normalization: port and case must still resolve to the Power BI host ──
 
     def test_powerbi_host_with_port_still_scoped(self):
-        # urlparse(url).hostname strips the port, so :443 still maps to api.powerbi.com.
+        # The explicit default port still maps to api.powerbi.com.
         url = "https://api.powerbi.com:443/v1.0/myorg/admin/dataflows"
         mock_request, response = self._run(url, _PRESHAPED_CREDENTIALS)
         mock_request.assert_called_with(
@@ -120,7 +122,7 @@ class TestPowerBiClient(TestCase):
         self._assert_ok(response)
 
     def test_powerbi_host_uppercase_still_scoped(self):
-        # urlparse(url).hostname lowercases the host, so a mixed-case host still matches.
+        # The host prefix match is case-insensitive.
         url = "https://API.PowerBI.com/v1.0/myorg/admin/dataflows"
         mock_request, response = self._run(url, _PRESHAPED_CREDENTIALS)
         mock_request.assert_called_with(
@@ -258,3 +260,92 @@ class TestPowerBiClient(TestCase):
             },
         )
         self._assert_ok(response)
+
+
+_DIRECT_CREDS = {"connect_args": _SP_CREDENTIALS}
+
+# Some fool urlparse into reporting the trusted host; others pass the prefix,
+# so only the backslash check rejects them.
+_BACKSLASH_URLS = [
+    "https://evil.example.com\\@api.powerbi.com/v1.0/myorg/groups",
+    "https://evil.example.com\\@api.fabric.microsoft.com/v1/workspaces",
+    "https://api.powerbi.com/v1.0\\@evil.example.com/x",
+    "https://api.fabric.microsoft.com:443/\\x",
+]
+
+_UNTRUSTED_URLS = _BACKSLASH_URLS + [
+    "https://api.powerbi.com@evil.example.com/v1.0/myorg",
+    "https://api.powerbi.com.evil.example.com/v1.0/myorg",
+    "http://api.powerbi.com/v1.0/myorg",
+    "https://api.powerbi.com",
+    "https://api.powerbi.com:8443/v1.0/myorg",
+    "https://evil.example.com/v1.0/myorg",
+]
+
+_TRUSTED_URLS = [
+    ("https://api.powerbi.com/v1.0/myorg/groups", POWERBI_SCOPE),
+    ("https://api.fabric.microsoft.com/v1/workspaces", FABRIC_SCOPE),
+    ("HTTPS://API.PowerBI.com/v1.0/myorg/groups", POWERBI_SCOPE),
+    ("https://api.powerbi.com:443/v1.0/myorg/groups", POWERBI_SCOPE),
+]
+
+
+def _ok_response() -> MagicMock:
+    resp = MagicMock()
+    resp.status_code = 200
+    resp.json.return_value = {}
+    resp.iter_content.return_value = iter([b"data"])
+    return resp
+
+
+class TestPowerBiProxyClientAuthHeader(TestCase):
+    """Direct client tests: the auth decision for do_request and download_bytes."""
+
+    def _do_request(self, url: str) -> tuple[dict, MagicMock]:
+        with patch(
+            "apollo.integrations.http.http_proxy_client.safe_request",
+            return_value=_ok_response(),
+        ) as mock_request, patch(
+            "apollo.integrations.powerbi.msal_auth.acquire_token", return_value="tok"
+        ) as mock_acquire:
+            PowerBiProxyClient(_DIRECT_CREDS).do_request(url, http_method="GET")
+        return mock_request.call_args.kwargs["headers"], mock_acquire
+
+    def _download_bytes(self, url: str) -> tuple[dict, MagicMock]:
+        # safety_policy is bypassed so the test pins the auth decision alone.
+        with patch(
+            "apollo.integrations.http.http_proxy_client.safety_policy",
+            lambda *_a, **_k: nullcontext(),
+        ), patch("requests.get", return_value=_ok_response()) as mock_get, patch(
+            "apollo.integrations.powerbi.msal_auth.acquire_token", return_value="tok"
+        ) as mock_acquire:
+            PowerBiProxyClient(_DIRECT_CREDS).download_bytes(url, no_auth=False)
+        return mock_get.call_args.kwargs["headers"], mock_acquire
+
+    def _assert_no_token(self, headers: dict, mock_acquire: MagicMock) -> None:
+        self.assertNotIn("Authorization", headers)
+        mock_acquire.assert_not_called()
+
+    def _assert_token(self, headers: dict, mock_acquire: MagicMock, scope: str) -> None:
+        self.assertEqual("Bearer tok", headers.get("Authorization"))
+        self.assertEqual([scope], mock_acquire.call_args.kwargs["scopes"])
+
+    def test_do_request_untrusted_url_gets_no_token(self):
+        for url in _UNTRUSTED_URLS:
+            with self.subTest(url=url):
+                self._assert_no_token(*self._do_request(url))
+
+    def test_download_bytes_backslash_url_gets_no_token(self):
+        for url in _BACKSLASH_URLS:
+            with self.subTest(url=url):
+                self._assert_no_token(*self._download_bytes(url))
+
+    def test_do_request_trusted_url_gets_scoped_token(self):
+        for url, scope in _TRUSTED_URLS:
+            with self.subTest(url=url):
+                self._assert_token(*self._do_request(url), scope)
+
+    def test_download_bytes_trusted_url_gets_scoped_token(self):
+        for url, scope in _TRUSTED_URLS:
+            with self.subTest(url=url):
+                self._assert_token(*self._download_bytes(url), scope)
