@@ -555,16 +555,26 @@ def test_e2e_enabled_packaging_branch(repo):
 
 
 def _declared_default(config):
-    """The declared default of the layer3_enabled pipeline parameter in a CircleCI config."""
-    block = re.search(
-        r"^parameters:\n  layer3_enabled:\n((?:    .*\n)+)",
-        config.read_text(),
-        flags=re.M,
+    """The declared default of the layer3_enabled pipeline parameter in a CircleCI config.
+
+    Read from the text: the bare venv these tests run in on CI has no YAML parser."""
+    text = config.read_text()
+    # The top-level parameters block, then the parameter's own block, wherever it is in it.
+    parameters = re.search(
+        r"^parameters:[ \t]*(?:#.*)?\n((?:(?:[ \t]+.*)?\n)+)", text, re.M
     )
-    assert (
-        block
-    ), f"{config.name} does not declare layer3_enabled first in its parameters"
-    return re.search(r"^    default: (\S+)$", block.group(1), flags=re.M).group(1)
+    assert parameters, f"{config.name} has no pipeline parameters"
+    block = re.search(
+        r"^  layer3_enabled:[ \t]*(?:#.*)?\n((?:(?: {3,}.*)?\n)+)",
+        parameters.group(1),
+        re.M,
+    )
+    assert block, f"{config.name} does not declare layer3_enabled"
+    default = re.search(
+        r"^    default:[ \t]*(true|false)[ \t]*(?:#.*)?$", block.group(1), re.M
+    )
+    assert default, f"{config.name}: layer3_enabled has no boolean default"
+    return default.group(1)
 
 
 def test_layer3_is_on_by_default():

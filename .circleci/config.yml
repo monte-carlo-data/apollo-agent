@@ -8,10 +8,12 @@
 # fails). Tags, dev, main and the merge queue get none: their build jobs check every
 # image they build. See docs/image-contract-tests.md.
 #
-# Layer 3 (docs/layer3.md) is on: layer3_enabled defaults to true, so the setup keeps its
-# jobs on org feature branches with a packaging change. Trigger a pipeline with
-# layer3_enabled=false to skip it once; set the default back to false to switch it off for
-# every branch (the setup then removes its jobs).
+# Layer 3 (docs/layer3.md) is on: layer3_enabled defaults to true. The setup keeps the AWS
+# jobs on an org feature branch whose packaging change the impact map ties to AWS and to at
+# least one connection type (to everything if the map is missing or fails). Trigger a
+# pipeline with layer3_enabled=false to skip it once. Setting the default back to false
+# makes it opt-in again, not impossible: a pipeline triggered with layer3_enabled=true
+# still runs it, and a branch keeps the old default until it has that change.
 version: 2.1
 setup: true
 

@@ -224,11 +224,17 @@ of them exist, and `layer3_enabled` defaults to `true` in `.circleci/config.yml`
 - Skip it for one pipeline: trigger the pipeline with the parameter
   `layer3_enabled = false` (CircleCI "Trigger Pipeline" or the API). A push always uses the
   default, so this is for a pipeline someone triggers by hand.
-- Switch it off for every branch: set `layer3_enabled`'s default back to `false` in
+- Make it opt-in again: set `layer3_enabled`'s default back to `false` in
   `.circleci/config.yml` and in `.circleci/continue_config.yml` (the continuation declares
   the same parameter; a test fails when the two defaults differ, and another when the
   setup's default is not `true`, so update that one in the same change). The setup then
-  removes the Layer 3 jobs from every pipeline.
+  removes the Layer 3 jobs from every pushed pipeline. This does not stop every run: a
+  pipeline triggered with `layer3_enabled = true` on an eligible branch still runs them,
+  and a branch keeps the old default until it has that change (until it merges `main`).
+- Stop every run: nothing in this repository does that. An org admin can remove the
+  variables from the context `apollo-agent-layer3`: the jobs then fail on their check of
+  the context, before they reach AWS (they are not required by `build-ok`). The roles
+  themselves are Security's (see [Roles](#roles)).
 
 To make it required later, add `layer3-run-aws` to `build-ok`'s `requires`, inside `layer3`
 markers like the `image-check` lines.
