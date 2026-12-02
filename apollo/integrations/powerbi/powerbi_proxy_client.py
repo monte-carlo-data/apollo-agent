@@ -3,10 +3,23 @@ from typing import (
     Dict,
     Optional,
 )
-from urllib.parse import urlparse
 
 from apollo.integrations.http.http_proxy_client import HttpProxyClient
-from apollo.integrations.powerbi.msal_auth import PowerBiTokenProvider
+from apollo.integrations.powerbi.msal_auth import HOST_SCOPES, PowerBiTokenProvider
+
+
+def _token_host(url: Optional[str]) -> Optional[str]:
+    """Return the ``HOST_SCOPES`` host ``url`` targets, or ``None``.
+
+    Raw-string check: parsers disagree on ``\\`` in the authority, so never trust a parsed host.
+    """
+    if not url or "\\" in url:
+        return None
+    lowered = url.lower()
+    for host in HOST_SCOPES:
+        if lowered.startswith((f"https://{host}/", f"https://{host}:443/")):
+            return host
+    return None
 
 
 class PowerBiProxyClient(HttpProxyClient):
@@ -29,7 +42,6 @@ class PowerBiProxyClient(HttpProxyClient):
         self._token_provider = PowerBiTokenProvider(self._credentials)
 
     def _attach_auth_header(self, headers: Dict, url: Optional[str] = None) -> None:
-        host = urlparse(url).hostname if url else None
-        token = self._token_provider.token_for_host(host)
+        token = self._token_provider.token_for_host(_token_host(url))
         if token:
             headers["Authorization"] = f"Bearer {token}"

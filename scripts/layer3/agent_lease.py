@@ -7,8 +7,9 @@ Contract C-LEASE of YET-3659 (Layer 3). One DynamoDB item per agent, keyed by
 free or expired, and only renewed or released by its owner.
 
     acquire  take the lease, waiting up to --wait seconds while another run holds it
-    hold     renew every --interval seconds until killed (a CircleCI background step);
-             on loss writes <lease>.lost next to the lease file and exits 4
+    hold     renew every --interval seconds until stopped with SIGTERM, which exits 0
+             (a CircleCI background step); on loss writes <lease>.lost next to the
+             lease file and exits 4
     renew    renew once
     release  give the lease back (a lease already lost or taken over is a warning)
     check    exit 4 when <lease>.lost exists
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 import time
 import uuid
@@ -45,6 +47,10 @@ CONDITION_FAILED = "ConditionalCheckFailedException"
 
 class LeaseLost(Exception):
     """The lease token no longer matches the item: it expired and someone else took it."""
+
+
+class Stopped(Exception):
+    """`hold` got SIGTERM: whoever started it is done and about to release the lease."""
 
 
 def log(message: str) -> None:
@@ -219,9 +225,32 @@ def hold(
     ttl: int,
     max_rounds: int | None = None,
 ) -> int:
-    """Renew every interval until killed. A failed renewal (AWS error) is retried at the
-    next interval; the lease only counts as lost when the token no longer matches or
-    its expiry passes without a successful renewal."""
+    """Renew every interval until SIGTERM, which is the normal way to stop: exit 0, with
+    no traceback and no "Terminated" line from the shell. A failed renewal (AWS error) is
+    retried at the next interval; the lease only counts as lost when the token no longer
+    matches or its expiry passes without a successful renewal."""
+
+    def stop(signum: int, frame: Any) -> None:
+        raise Stopped()
+
+    previous = signal.signal(signal.SIGTERM, stop)
+    try:
+        return hold_loop(client, table, lease_path, interval, ttl, max_rounds)
+    except Stopped:
+        print("stopped holding the lease")
+        return EXIT_OK
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def hold_loop(
+    client: Any,
+    table: str,
+    lease_path: Path,
+    interval: int,
+    ttl: int,
+    max_rounds: int | None,
+) -> int:
     rounds = 0
     while max_rounds is None or rounds < max_rounds:
         rounds += 1
@@ -298,7 +327,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--poll", type=positive_int, default=30)
     p.add_argument("--out", required=True, type=Path, help="lease file to write")
 
-    p = sub.add_parser("hold", help="renew every --interval seconds until killed")
+    p = sub.add_parser("hold", help="renew every --interval seconds until SIGTERM")
     p.add_argument("--table", required=True)
     p.add_argument("--lease", required=True, type=Path)
     p.add_argument("--interval", type=positive_int, default=60)

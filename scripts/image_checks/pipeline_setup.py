@@ -19,6 +19,20 @@ Markers in the template, for each target in TARGETS:
     # image-check:begin <target>   ... lines ...   # image-check:end <target>
     <a single line>  # image-check:<target>
 Blocks and lines of targets that are not selected are removed.
+
+Layer 3 (YET-3659, docs/layer3.md): the ``layer3-*-<platform>`` jobs deploy the branch
+image to a standing test agent. They are kept only with ``--layer3-enabled true``, on
+an org feature branch (not tags, ``dev``, ``main``, the merge queue, a fork PR or a branch
+under UNTRUSTED_BRANCH_PREFIXES: Dependabot and the AI agents' branches, which the Layer 3
+roles don't trust; Layers 1 and 2 still run there), with a packaging change,
+for the impact map's ``platforms`` (all of them, with every connection type, when the
+impact map is missing or fails). Markers, per platform:
+    # layer3:begin <platform>   ... lines ...   # layer3:end <platform>
+    <a single line>  # layer3:<platform>
+Only platforms with markers are wired; none is required. ``--parameters-out`` writes
+the continuation's pipeline parameters ``layer3_platforms`` and
+``layer3_connection_types`` (csv; ``all`` = every type the agent has a test connection
+for).
 """
 
 from __future__ import annotations
@@ -50,10 +64,25 @@ CHECK_FILES = (
     "scripts/image_checks/in_image.py",
 )
 IMPACT_MAP_TIMEOUT = 300
+PLATFORMS: tuple[str, ...] = ("aws", "gcp", "azure")
+ALL_CONNECTION_TYPES = "all"
+FORK_BRANCH = re.compile(r"^pull/\d+")
+# The Layer 3 roles' trust policy excludes these branches (Dependabot, and branches pushed
+# by AI agents: none may reach AWS without a person), so their jobs could not assume the
+# roles. Keep in step with the trust policy and with the layer3-* jobs' branch filters in
+# continue_config.yml (tests/test_layer3_pipeline.py compares the filters with this list).
+UNTRUSTED_BRANCH_PREFIXES: tuple[str, ...] = (
+    "dependabot/",
+    "mcd-claude-orchestrator/",
+    "tank/",
+    "rybot/",
+)
+_CONNECTION_TYPE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
-_BEGIN = re.compile(r"^\s*# image-check:begin (\S+)\s*$")
-_END = re.compile(r"^\s*# image-check:end (\S+)\s*$")
-_LINE = re.compile(r"#\s*image-check:(\S+)\s*$")
+IMAGE_CHECK, LAYER3 = "image-check", "layer3"
+_BEGIN = re.compile(r"^\s*# (image-check|layer3):begin (\S+)\s*$")
+_END = re.compile(r"^\s*# (image-check|layer3):end (\S+)\s*$")
+_LINE = re.compile(r"#\s*(image-check|layer3):(\S+)\s*$")
 
 
 def log(message: str) -> None:
@@ -154,53 +183,140 @@ def select_targets(
     return selection
 
 
-def render(template: str, targets: list[str]) -> str:
-    """Drop the blocks and lines of targets not in ``targets``; raises ValueError on bad markers."""
-    selected = set(targets)
-    seen: set[str] = set()
+def render(
+    template: str, targets: list[str], layer3_platforms: list[str] | None = None
+) -> str:
+    """Drop the blocks and lines of image targets not in ``targets`` and of Layer 3
+    platforms not in ``layer3_platforms``; raises ValueError on bad markers."""
+    selected = {IMAGE_CHECK: set(targets), LAYER3: set(layer3_platforms or [])}
+    seen: set[tuple[str, str]] = set()
     out: list[str] = []
-    open_block: str | None = None
+    open_block: tuple[str, str] | None = None
     for number, line in enumerate(template.splitlines(keepends=True), start=1):
         begin, end = _BEGIN.match(line), _END.match(line)
         if begin:
             if open_block:
                 raise ValueError(
-                    f"line {number}: block {begin.group(1)} opened inside {open_block}"
+                    f"line {number}: block {begin.group(2)} opened inside {open_block[1]}"
                 )
-            name = begin.group(1)
-            _known(name, number)
-            seen.add(name)
-            open_block = name
+            open_block = (begin.group(1), begin.group(2))
+            _known(*open_block, number)
+            seen.add(open_block)
             continue
         if end:
-            if end.group(1) != open_block:
+            if open_block != (end.group(1), end.group(2)):
+                closing = open_block[1] if open_block else None
                 raise ValueError(
-                    f"line {number}: end {end.group(1)} does not close {open_block}"
+                    f"line {number}: end {end.group(2)} does not close {closing}"
                 )
             open_block = None
             continue
         if open_block:
-            if open_block in selected:
+            if open_block[1] in selected[open_block[0]]:
                 out.append(line)
             continue
         tagged = _LINE.search(line)
         if tagged:
-            _known(tagged.group(1), number)
-            seen.add(tagged.group(1))
-            if tagged.group(1) not in selected:
+            family, name = tagged.group(1), tagged.group(2)
+            _known(family, name, number)
+            seen.add((family, name))
+            if name not in selected[family]:
                 continue
         out.append(line)
     if open_block:
-        raise ValueError(f"block {open_block} is never closed")
-    missing = sorted(set(TARGETS) - seen)
+        raise ValueError(f"block {open_block[1]} is never closed")
+    missing = sorted(t for t in TARGETS if (IMAGE_CHECK, t) not in seen)
     if missing:
         raise ValueError(f"template has no markers for {missing}")
     return "".join(out)
 
 
-def _known(target: str, number: int) -> None:
-    if target not in TARGETS:
-        raise ValueError(f"line {number}: unknown target {target!r}")
+def wired_platforms(template: str) -> list[str]:
+    """Layer 3 platforms the template has jobs for."""
+    begins = [_BEGIN.match(line) for line in template.splitlines()]
+    names = {m.group(2) for m in begins if m and m.group(1) == LAYER3}
+    return [p for p in PLATFORMS if p in names]
+
+
+def _known(family: str, name: str, number: int) -> None:
+    if family == IMAGE_CHECK and name not in TARGETS:
+        raise ValueError(f"line {number}: unknown target {name!r}")
+    if family == LAYER3 and name not in PLATFORMS:
+        raise ValueError(f"line {number}: unknown Layer 3 platform {name!r}")
+
+
+@dataclass
+class Layer3:
+    platforms: list[str]
+    connection_types: list[str]
+    reason: str
+
+    def parameters(self) -> dict[str, str]:
+        return {
+            "layer3_platforms": ",".join(self.platforms),
+            "layer3_connection_types": ",".join(self.connection_types),
+        }
+
+
+def untrusted_branch_prefix(branch: str | None) -> str | None:
+    """The UNTRUSTED_BRANCH_PREFIXES entry the branch is under, None when it is trusted."""
+    for prefix in UNTRUSTED_BRANCH_PREFIXES:
+        if branch and branch.startswith(prefix):
+            return prefix
+    return None
+
+
+def select_layer3(
+    enabled: bool,
+    kind: str,
+    fork: bool,
+    selection: Selection | None,
+    wired: list[str],
+    *,
+    untrusted_prefix: str | None = None,
+) -> Layer3:
+    """Which Layer 3 platforms run, given the image-check selection of the build.
+
+    Checked in this order: the switch, then who the build is for (kind, fork, a branch
+    prefix the roles don't trust),
+    then what it changes."""
+    if not enabled:
+        return Layer3([], [], "layer3_enabled is false")
+    if kind != "branch":
+        return Layer3([], [], f"{kind} build")
+    if fork:
+        return Layer3([], [], "fork pull request (no access to the Layer 3 context)")
+    if untrusted_prefix:
+        return Layer3(
+            [],
+            [],
+            f"{untrusted_prefix}* branch (excluded from the Layer 3 roles' trust)",
+        )
+    if selection is None or not selection.packaging_files:
+        return Layer3([], [], "no packaging change")
+    impact = selection.impact or {}
+    raw_platforms, raw_types = impact.get("platforms"), impact.get("connection_types")
+    if not isinstance(raw_platforms, list) or not isinstance(raw_types, list):
+        platforms, types = list(PLATFORMS), [ALL_CONNECTION_TYPES]
+        reason = "no usable impact map; every platform and connection type (fail-open)"
+    else:
+        platforms = [p for p in PLATFORMS if p in raw_platforms]
+        # Only plain type names: the value ends up in a job's shell command.
+        types = [
+            t
+            for t in dict.fromkeys(raw_types)
+            if isinstance(t, str) and _CONNECTION_TYPE.match(t)
+        ]
+        reason = "impact map selection"
+    unwired = [p for p in platforms if p not in wired]
+    if unwired:
+        reason += f"; not wired yet: {', '.join(unwired)}"
+    platforms = [p for p in platforms if p in wired]
+    if not platforms:
+        return Layer3([], [], f"no wired platform affected ({reason})")
+    if not types:
+        return Layer3([], [], f"no connection type affected ({reason})")
+    return Layer3(platforms, types, reason)
 
 
 def git(*args: str) -> str:
@@ -278,6 +394,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--targets", help="override: comma-separated targets, skipping selection"
     )
+    parser.add_argument(
+        "--layer3-enabled",
+        default="false",
+        choices=["true", "false"],
+        help="the setup config's layer3_enabled pipeline parameter",
+    )
+    parser.add_argument(
+        "--parameters-out",
+        type=Path,
+        help="write the continuation's pipeline parameters (JSON) here",
+    )
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
 
     kind = pipeline_kind(os.environ.get("CIRCLE_BRANCH"), os.environ.get("CIRCLE_TAG"))
@@ -299,7 +426,27 @@ def main(argv: list[str] | None = None) -> int:
                 f"selection failed ({type(exc).__name__}: {exc}); checking every target (fail-open)",
             )
     log(f"image checks: {', '.join(selection.targets) or 'none'} ({selection.reason})")
-    args.out.write_text(render(args.template.read_text(), selection.targets))
+    template = args.template.read_text()
+    branch = os.environ.get("CIRCLE_BRANCH") or ""
+    layer3 = select_layer3(
+        args.layer3_enabled == "true",
+        kind,
+        bool(FORK_BRANCH.match(branch) or os.environ.get("CIRCLE_PR_REPONAME")),
+        selection,
+        wired_platforms(template),
+        untrusted_prefix=untrusted_branch_prefix(branch),
+    )
+    log(
+        f"layer 3: {', '.join(layer3.platforms) or 'none'} ({layer3.reason})"
+        + (
+            f"; connection types: {','.join(layer3.connection_types)}"
+            if layer3.platforms
+            else ""
+        )
+    )
+    args.out.write_text(render(template, selection.targets, layer3.platforms))
+    if args.parameters_out:
+        args.parameters_out.write_text(json.dumps(layer3.parameters()) + "\n")
     return 0
 
 

@@ -174,13 +174,47 @@ def test_image_tag(image, tag):
     assert mc.image_tag(image) == tag
 
 
+DIGEST = "sha256:" + "c" * 64
+OTHER_DIGEST = "sha256:" + "d" * 64
+REGISTRY_IMAGE = "123.dkr.ecr.region.amazonaws.com/apollo-agent-ci"
+
+
+@pytest.mark.parametrize(
+    "image, digest",
+    [
+        (f"{REGISTRY_IMAGE}@{DIGEST}", DIGEST),
+        (f"{REGISTRY_IMAGE}:1.0@{DIGEST}", DIGEST),
+        (f"DOCKER|myacr.azurecr.io/agent@{DIGEST}", DIGEST),
+        (f"localhost:5000/agent@{DIGEST}", DIGEST),
+        (f"{REGISTRY_IMAGE}:1.2.3rc456", ""),
+        ("repo/agent:1.0@sha256:abc", ""),
+        (f"repo/agent@{DIGEST}0", ""),
+        (f"repo/agent@{DIGEST.upper()}", ""),
+        ("", ""),
+    ],
+)
+def test_image_digest(image, digest):
+    assert mc.image_digest(image) == digest
+
+
+def with_image(image):
+    payload = json.loads(json.dumps(HEALTH_RESPONSE))
+    returned = payload["data"]["testAgentReachability"]["additionalData"][
+        "returnedData"
+    ]
+    returned["platform_info"]["image"] = image
+    return payload
+
+
 def test_health_match_prints_only_kept_fields(fake, clock, capsys):
     fake.add("POST", "/graphql", (200, HEALTH_RESPONSE))
 
-    assert mc.main(health_args("--expect-image-tag", "1.2.3rc456")) == 0
+    assert mc.main(health_args()) == 0
 
     out = capsys.readouterr()
-    assert "version=1.2.3rc456 build=456 image_tag=1.2.3rc456" in out.out
+    assert "version=1.2.3rc456 build=456 image_tag=1.2.3rc456 image_digest=\n" in (
+        out.out
+    )
     assert SECRET not in out.out + out.err
     assert "ecr" not in out.out + out.err
     method, path, headers, body = fake.calls[0]
@@ -241,13 +275,70 @@ def test_health_initial_wait(fake, clock):
     assert clock.sleeps == [45]
 
 
-def test_health_image_tag_mismatch_times_out_with_6(fake, clock, capsys):
-    fake.add("POST", "/graphql", (200, HEALTH_RESPONSE))
-    rc = mc.main(
-        health_args("--expect-image-tag", "1.2.3rc456.post1", "--timeout", "60")
-    )
+def test_health_expects_the_image_digest(fake, clock, capsys):
+    # The function is updated by digest, so platform_info.image has no tag.
+    fake.add("POST", "/graphql", (200, with_image(f"{REGISTRY_IMAGE}@{DIGEST}")))
+    assert mc.main(health_args("--expect-image-digest", DIGEST)) == 0
+    out = capsys.readouterr()
+    assert f"version=1.2.3rc456 build=456 image_tag= image_digest={DIGEST}" in out.out
+    assert "agent reports the expected version, build and image digest" in out.out
+    assert "ecr" not in out.out + out.err and "amazonaws" not in out.out + out.err
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        f"{REGISTRY_IMAGE}@{OTHER_DIGEST}",  # another image
+        f"{REGISTRY_IMAGE}:1.2.3rc456",  # the right tag, but a tag proves nothing
+        f"{REGISTRY_IMAGE}@{DIGEST}0",
+    ],
+)
+def test_health_image_digest_mismatch_times_out_with_6(fake, clock, capsys, image):
+    # Version and build already match: only the digest keeps it waiting.
+    fake.add("POST", "/graphql", (200, with_image(image)))
+    rc = mc.main(health_args("--expect-image-digest", DIGEST, "--timeout", "60"))
     assert rc == 6
-    assert "timed out after 60s" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "timed out after 60s" in err and f"image_digest={DIGEST}" in err
+
+
+def test_health_waits_for_the_digest_after_the_version(fake, clock):
+    fake.add(
+        "POST",
+        "/graphql",
+        (200, with_image(f"{REGISTRY_IMAGE}@{OTHER_DIGEST}")),
+        (200, with_image(f"{REGISTRY_IMAGE}@{DIGEST}")),
+    )
+    assert mc.main(health_args("--expect-image-digest", DIGEST, "--poll", "15")) == 0
+    assert clock.sleeps == [15]
+
+
+def test_health_version_must_still_match_with_the_right_digest(fake, clock):
+    payload = old_version()
+    returned = payload["data"]["testAgentReachability"]["additionalData"][
+        "returnedData"
+    ]
+    returned["platform_info"]["image"] = f"{REGISTRY_IMAGE}@{DIGEST}"
+    fake.add("POST", "/graphql", (200, payload))
+    rc = mc.main(health_args("--expect-image-digest", DIGEST, "--timeout", "60"))
+    assert rc == 6
+
+
+@pytest.mark.parametrize(
+    "value", ["1.2.3rc456", "", "sha256:abc", "c" * 64, DIGEST.upper(), DIGEST + "0"]
+)
+def test_health_rejects_a_malformed_expected_digest(fake, clock, capsys, value):
+    assert mc.main(health_args("--expect-image-digest", value)) == 2
+    assert fake.calls == []
+    assert "sha256:<64 hex" in capsys.readouterr().err
+
+
+def test_health_has_no_expect_image_tag_option(fake, clock, capsys):
+    # Layer 3 was its only user; a tag can be repointed, so it is not evidence.
+    with pytest.raises(SystemExit) as exc:
+        mc.main(health_args("--expect-image-tag", "1.2.3rc456"))
+    assert exc.value.code == 2
+    capsys.readouterr()
 
 
 def test_health_network_error_keeps_polling(fake, clock):

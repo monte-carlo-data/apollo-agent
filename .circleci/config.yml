@@ -7,8 +7,21 @@
 # changed, for the targets the impact map selects (all four if the map is missing or
 # fails). Tags, dev, main and the merge queue get none: their build jobs check every
 # image they build. See docs/image-contract-tests.md.
+#
+# Layer 3 (docs/layer3.md) is on: layer3_enabled defaults to true. The setup keeps the AWS
+# jobs on an org feature branch whose packaging change the impact map ties to AWS and to at
+# least one connection type (to everything if the map is missing or fails). Trigger a
+# pipeline with layer3_enabled=false to skip it once. Setting the default back to false
+# makes it opt-in again, not impossible: a pipeline triggered with layer3_enabled=true
+# still runs it, and a branch keeps the old default until it has that change.
 version: 2.1
 setup: true
+
+parameters:
+  layer3_enabled:
+    description: Keep the Layer 3 jobs (feature branches with a packaging change only)
+    type: boolean
+    default: true
 
 orbs:
   continuation: circleci/continuation@2.0.1
@@ -26,13 +39,16 @@ jobs:
             python3 scripts/image_checks/pipeline_setup.py \
               --template .circleci/continue_config.yml \
               --out /tmp/continue_config.yml \
-              --checklist /tmp/impact_checklist.md
+              --checklist /tmp/impact_checklist.md \
+              --layer3-enabled << pipeline.parameters.layer3_enabled >> \
+              --parameters-out /tmp/continue_parameters.json
       - run:
           # Advisory only: the script exits 0 on any problem, including a missing token.
           name: Post the impact map's manual checklist on the PR
           command: python3 scripts/image_checks/pr_comment.py --body-file /tmp/impact_checklist.md
       - continuation/continue:
           configuration_path: /tmp/continue_config.yml
+          parameters: /tmp/continue_parameters.json
 
 workflows:
   setup:
