@@ -1,5 +1,11 @@
 # tests/ctp/test_redshift_ctp.py
 from unittest import TestCase
+from unittest.mock import MagicMock, patch
+
+import botocore.exceptions
+
+from apollo.integrations.aws.aws_utils import AwsSession
+from apollo.integrations.ctp.errors import CtpPipelineError
 
 from apollo.integrations.ctp.defaults.redshift import REDSHIFT_DEFAULT_CTP
 from apollo.integrations.ctp.pipeline import CtpPipeline
@@ -83,3 +89,214 @@ class TestRedshiftCtp(TestCase):
                 {"host": "h", "port": 5439, key: "mydb", "user": "u", "password": "p"},
             )
             self.assertEqual("mydb", result["dbname"], f"failed for key={key}")
+
+
+_TRANSFORM = "apollo.integrations.ctp.transforms.resolve_redshift_credentials"
+
+# DC -> agent wire for IAM auth (contract C4): no password, no custom ctp_config.
+_IAM_PROVISIONED = {
+    "host": "fake-cluster.abc123.us-east-1.redshift.amazonaws.com",
+    "port": 5439,
+    "dbname": "fakedb",
+    "auth_type": "iam",
+    "db_user": "fake_db_user",
+    "aws_region": "us-east-1",
+    "cluster_identifier": "fake-cluster",
+    "connect_timeout": 15,
+}
+_IAM_SERVERLESS = {
+    "host": "fake-wg.000000000000.us-east-1.redshift-serverless.amazonaws.com",
+    "port": 5439,
+    "dbname": "fakedb",
+    "auth_type": "iam",
+    "aws_region": "us-east-1",
+    "workgroup_name": "fake-wg",
+}
+_FAKE_ROLE = "arn:aws:iam::000000000000:role/fake-role"
+
+
+class TestRedshiftCtpIam(TestCase):
+    def setUp(self):
+        boto3_patch = patch(f"{_TRANSFORM}.boto3")
+        assume_patch = patch(f"{_TRANSFORM}.assume_role")
+        self.mock_boto3 = boto3_patch.start()
+        self.mock_assume = assume_patch.start()
+        self.addCleanup(boto3_patch.stop)
+        self.addCleanup(assume_patch.stop)
+        self.mock_assume.return_value = AwsSession(
+            "fake-access-key", "fake-secret-key", "fake-session-token"
+        )
+        self.redshift = MagicMock()
+        self.redshift.get_cluster_credentials.return_value = {
+            "DbUser": "IAM:fake_db_user",
+            "DbPassword": "fake-temp-password",
+        }
+        self.serverless = MagicMock()
+        self.serverless.get_credentials.return_value = {
+            "dbUser": "IAMR:fake-role",
+            "dbPassword": "fake-serverless-password",
+        }
+        self.mock_boto3.Session.return_value.client.side_effect = lambda service, **_: {
+            "redshift": self.redshift,
+            "redshift-serverless": self.serverless,
+        }[service]
+
+    def _resolve(self, connect_args, **kwargs):
+        return CtpRegistry.resolve(
+            "redshift", {"connect_args": connect_args, "autocommit": True}, **kwargs
+        )["connect_args"]
+
+    def test_iam_provisioned(self):
+        result = self._resolve(_IAM_PROVISIONED)
+        self.redshift.get_cluster_credentials.assert_called_once_with(
+            DbUser="fake_db_user", DbName="fakedb", ClusterIdentifier="fake-cluster"
+        )
+        self.mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
+        self.mock_assume.assert_not_called()
+        self.assertEqual("IAM:fake_db_user", result["user"])
+        self.assertEqual("fake-temp-password", result["password"])
+        self.assertEqual(
+            "fake-cluster.abc123.us-east-1.redshift.amazonaws.com", result["host"]
+        )
+        self.assertEqual("fakedb", result["dbname"])
+        self.assertEqual(15, result["connect_timeout"])
+        self.assertEqual(1, result["keepalives"])
+        # IAM-only inputs are not passed to psycopg2.
+        for key in ("auth_type", "db_user", "aws_region", "cluster_identifier"):
+            self.assertNotIn(key, result)
+
+    def test_iam_serverless(self):
+        result = self._resolve(_IAM_SERVERLESS)
+        self.serverless.get_credentials.assert_called_once_with(
+            workgroupName="fake-wg", dbName="fakedb"
+        )
+        self.redshift.get_cluster_credentials.assert_not_called()
+        self.assertEqual("IAMR:fake-role", result["user"])
+        self.assertEqual("fake-serverless-password", result["password"])
+        self.assertNotIn("workgroup_name", result)
+
+    def test_iam_assume_role(self):
+        result = self._resolve(
+            {
+                **_IAM_PROVISIONED,
+                "auth_type": "iam_assume_role",
+                "assumable_role": _FAKE_ROLE,
+                "external_id": "fake-external-id",
+            }
+        )
+        self.mock_assume.assert_called_once()
+        self.assertEqual(_FAKE_ROLE, self.mock_assume.call_args.args[0])
+        kwargs = self.mock_assume.call_args.kwargs
+        self.assertEqual("fake-external-id", kwargs["external_id"])
+        self.assertEqual("us-east-1", kwargs["region_name"])
+        self.assertEqual("fake-temp-password", result["password"])
+        for key in ("assumable_role", "external_id"):
+            self.assertNotIn(key, result)
+
+    def test_iam_assume_role_without_role_fails_clearly(self):
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._resolve({**_IAM_PROVISIONED, "auth_type": "iam_assume_role"})
+        self.assertIn("assumable_role", str(ctx.exception))
+
+    def test_iam_without_region_fails_clearly(self):
+        connect_args = {k: v for k, v in _IAM_PROVISIONED.items() if k != "aws_region"}
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._resolve(connect_args)
+        self.assertIn("aws_region", str(ctx.exception))
+
+    def test_iam_db_name_aliases(self):
+        for key in ("db_name", "dbname", "database"):
+            self.redshift.reset_mock()
+            connect_args = {k: v for k, v in _IAM_PROVISIONED.items() if k != "dbname"}
+            result = self._resolve({**connect_args, key: "otherdb"})
+            self.assertEqual("otherdb", result["dbname"])
+            self.assertEqual(
+                "otherdb",
+                self.redshift.get_cluster_credentials.call_args.kwargs["DbName"],
+            )
+
+    def test_iam_ignores_a_static_password(self):
+        result = self._resolve({**_IAM_PROVISIONED, "password": "fake-static"})
+        self.assertEqual("fake-temp-password", result["password"])
+
+    def test_password_auth_type_uses_static_password(self):
+        result = self._resolve(
+            {
+                "host": "h",
+                "dbname": "d",
+                "user": "u",
+                "password": "fake-pw",
+                "auth_type": "password",
+            }
+        )
+        self.assertEqual("fake-pw", result["password"])
+        self.assertEqual("u", result["user"])
+        self.mock_boto3.Session.assert_not_called()
+
+    def test_no_auth_type_uses_static_password(self):
+        # Older collectors: no auth_type, behavior unchanged and no AWS call.
+        result = self._resolve({"host": "h", "dbname": "d", "password": "fake-pw"})
+        self.assertEqual("fake-pw", result["password"])
+        self.assertEqual("awsuser", result["user"])
+        self.mock_boto3.Session.assert_not_called()
+
+    def test_no_auth_type_without_password_still_fails(self):
+        # Unchanged: without auth_type the default CTP needs a password.
+        with self.assertRaises(Exception):
+            self._resolve(
+                {k: v for k, v in _IAM_PROVISIONED.items() if k != "auth_type"}
+            )
+        self.mock_boto3.Session.assert_not_called()
+
+    def test_custom_ctp_config_unchanged(self):
+        # Connection Auth Rules: a custom ctp_config replaces the default steps, so
+        # the default IAM step doesn't run even with auth_type present.
+        ctp_config = {
+            "steps": [
+                {
+                    "type": "resolve_redshift_credentials",
+                    "input": {
+                        "cluster_identifier": "{{ raw.cluster_identifier }}",
+                        "db_user": "{{ raw.db_user }}",
+                        "db_name": "{{ raw.dbname }}",
+                        "aws_region": "{{ raw.aws_region }}",
+                        "assumable_role": "{{ raw.assumable_role }}",
+                    },
+                    "output": {"user": "fed_user", "password": "fed_password"},
+                }
+            ],
+            "mapper": {
+                "host": "{{ raw.host }}",
+                "port": "{{ raw.port }}",
+                "dbname": "{{ raw.dbname }}",
+                "user": "{{ derived.fed_user }}",
+                "password": "{{ derived.fed_password }}",
+            },
+        }
+        connect_args = {k: v for k, v in _IAM_PROVISIONED.items() if k != "auth_type"}
+        result = CtpRegistry.resolve_custom(
+            "redshift",
+            {"connect_args": {**connect_args, "assumable_role": _FAKE_ROLE}},
+            ctp_config,
+        )["connect_args"]
+        self.redshift.get_cluster_credentials.assert_called_once()
+        self.mock_assume.assert_called_once()
+        self.assertEqual("fake-temp-password", result["password"])
+        self.assertEqual("IAM:fake_db_user", result["user"])
+
+    def test_access_denied_does_not_leak(self):
+        error = botocore.exceptions.ClientError(
+            {
+                "Error": {
+                    "Code": "AccessDenied",
+                    "Message": f"{_FAKE_ROLE} fake_db_user",
+                }
+            },
+            "GetClusterCredentials",
+        )
+        self.redshift.get_cluster_credentials.side_effect = error
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._resolve(_IAM_PROVISIONED)
+        self.assertIn("AccessDenied", str(ctx.exception))
+        self.assertNotIn(_FAKE_ROLE, str(ctx.exception))
+        self.assertNotIn("fake_db_user", str(ctx.exception))

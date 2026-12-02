@@ -689,28 +689,58 @@ class TestResolveDatabricksOauthTransform(TestCase):
 
 # ── ResolveRedshiftCredentialsTransform ───────────────────────────────────────
 
+import botocore.exceptions
+
+from apollo.integrations.aws.aws_utils import AwsSession
 from apollo.integrations.ctp.transforms.resolve_redshift_credentials import (
     ResolveRedshiftCredentialsTransform,
 )
 
 _REDSHIFT_RAW = {
-    "cluster_identifier": "my-cluster",
-    "db_user": "iam_alice",
-    "db_name": "mydb",
+    "cluster_identifier": "fake-cluster",
+    "db_user": "fake_db_user",
+    "db_name": "fakedb",
     "aws_region": "us-east-1",
 }
 
 _FAKE_CREDENTIALS = {
-    "DbUser": "iam:iam_alice:123456",
-    "DbPassword": "AmazingPassword123!",
+    "DbUser": "IAM:fake_db_user",
+    "DbPassword": "fake-temp-password",
     "Expiration": "2099-01-01T00:00:00Z",
 }
 
+_FAKE_SERVERLESS_CREDENTIALS = {
+    "dbUser": "IAMR:fake-role",
+    "dbPassword": "fake-serverless-password",
+    "expiration": "2099-01-01T00:00:00Z",
+}
+
+_FAKE_ROLE = "arn:aws:iam::000000000000:role/fake-role"
+_FAKE_ASSUMED = AwsSession("fake-access-key", "fake-secret-key", "fake-session-token")
+_MODULE = "apollo.integrations.ctp.transforms.resolve_redshift_credentials"
+
+
+def _client_error(code: str, operation: str) -> botocore.exceptions.ClientError:
+    # AWS echoes the identity, role ARN, user and cluster in the message.
+    return botocore.exceptions.ClientError(
+        {
+            "Error": {
+                "Code": code,
+                "Message": f"User: {_FAKE_ROLE} is not authorized for fake_db_user "
+                "on fake-cluster",
+            }
+        },
+        operation,
+    )
+
 
 def _make_redshift_step(
-    extra_input=None, user_key="federated_user", password_key="federated_password"
+    extra_input=None,
+    user_key="federated_user",
+    password_key="federated_password",
+    raw=None,
 ):
-    inp = {k: "{{ raw." + k + " }}" for k in _REDSHIFT_RAW}
+    inp = {k: "{{ raw." + k + " }}" for k in (raw or _REDSHIFT_RAW)}
     if extra_input:
         inp.update(extra_input)
     return TransformStep(
@@ -720,139 +750,111 @@ def _make_redshift_step(
     )
 
 
-@patch("apollo.integrations.ctp.transforms.resolve_redshift_credentials.boto3")
+@patch(f"{_MODULE}.assume_role")
+@patch(f"{_MODULE}.boto3")
 class TestResolveRedshiftCredentialsTransform(TestCase):
-    def _mock_redshift_client(self, mock_boto3):
-        mock_client = MagicMock()
-        mock_client.get_cluster_credentials.return_value = _FAKE_CREDENTIALS
-        mock_boto3.Session.return_value.client.return_value = mock_client
-        return mock_client
+    def _mock_clients(self, mock_boto3):
+        """Mock the session's clients; returns (redshift, redshift-serverless)."""
+        redshift = MagicMock()
+        redshift.get_cluster_credentials.return_value = _FAKE_CREDENTIALS
+        serverless = MagicMock()
+        serverless.get_credentials.return_value = _FAKE_SERVERLESS_CREDENTIALS
+        mock_boto3.Session.return_value.client.side_effect = lambda service, **_: {
+            "redshift": redshift,
+            "redshift-serverless": serverless,
+        }[service]
+        return redshift, serverless
 
-    def test_stores_db_user_and_password_in_derived(self, mock_boto3):
-        mock_client = self._mock_redshift_client(mock_boto3)
-        state = PipelineState(raw=_REDSHIFT_RAW)
-        ResolveRedshiftCredentialsTransform().execute(_make_redshift_step(), state)
-        self.assertEqual("iam:iam_alice:123456", state.derived["federated_user"])
-        self.assertEqual("AmazingPassword123!", state.derived["federated_password"])
-
-    def test_calls_get_cluster_credentials_with_required_params(self, mock_boto3):
-        mock_client = self._mock_redshift_client(mock_boto3)
-        state = PipelineState(raw=_REDSHIFT_RAW)
-        ResolveRedshiftCredentialsTransform().execute(_make_redshift_step(), state)
-        mock_client.get_cluster_credentials.assert_called_once_with(
-            DbUser="iam_alice",
-            DbName="mydb",
-            ClusterIdentifier="my-cluster",
-        )
-
-    def test_duration_seconds_passed_when_provided(self, mock_boto3):
-        mock_client = self._mock_redshift_client(mock_boto3)
-        state = PipelineState(raw={**_REDSHIFT_RAW, "duration_seconds": 1800})
-        step = _make_redshift_step(
-            extra_input={"duration_seconds": "{{ raw.duration_seconds }}"}
-        )
+    def _execute(self, raw, extra_input=None, **kwargs):
+        state = PipelineState(raw=raw)
+        step = _make_redshift_step(extra_input=extra_input, raw=raw, **kwargs)
         ResolveRedshiftCredentialsTransform().execute(step, state)
-        call_kwargs = mock_client.get_cluster_credentials.call_args.kwargs
+        return state
+
+    # ── provisioned cluster ──
+
+    def test_stores_db_user_and_password_in_derived(self, mock_boto3, mock_assume):
+        self._mock_clients(mock_boto3)
+        state = self._execute(_REDSHIFT_RAW)
+        self.assertEqual("IAM:fake_db_user", state.derived["federated_user"])
+        self.assertEqual("fake-temp-password", state.derived["federated_password"])
+
+    def test_calls_get_cluster_credentials_with_required_params(
+        self, mock_boto3, mock_assume
+    ):
+        redshift, serverless = self._mock_clients(mock_boto3)
+        self._execute(_REDSHIFT_RAW)
+        redshift.get_cluster_credentials.assert_called_once_with(
+            DbUser="fake_db_user",
+            DbName="fakedb",
+            ClusterIdentifier="fake-cluster",
+        )
+        serverless.get_credentials.assert_not_called()
+
+    def test_duration_seconds_passed_when_provided(self, mock_boto3, mock_assume):
+        redshift, _ = self._mock_clients(mock_boto3)
+        self._execute({**_REDSHIFT_RAW, "duration_seconds": 1800})
+        call_kwargs = redshift.get_cluster_credentials.call_args.kwargs
         self.assertEqual(1800, call_kwargs["DurationSeconds"])
 
-    def test_invalid_duration_seconds_raises_ctp_error(self, mock_boto3):
-        state = PipelineState(raw={**_REDSHIFT_RAW, "duration_seconds": "abc"})
-        step = _make_redshift_step(
-            extra_input={"duration_seconds": "{{ raw.duration_seconds }}"}
-        )
+    def test_invalid_duration_seconds_raises_ctp_error(self, mock_boto3, mock_assume):
         with self.assertRaises(CtpPipelineError) as ctx:
-            ResolveRedshiftCredentialsTransform().execute(step, state)
+            self._execute({**_REDSHIFT_RAW, "duration_seconds": "abc"})
         self.assertIn("duration_seconds", str(ctx.exception))
 
-    def test_creates_session_with_correct_region(self, mock_boto3):
-        self._mock_redshift_client(mock_boto3)
-        state = PipelineState(raw=_REDSHIFT_RAW)
-        ResolveRedshiftCredentialsTransform().execute(_make_redshift_step(), state)
-        mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
-
-    def test_assumes_role_when_provided(self, mock_boto3):
-        mock_sts = MagicMock()
-        mock_sts.assume_role.return_value = {
-            "Credentials": {
-                "AccessKeyId": "AKIA...",
-                "SecretAccessKey": "secret",
-                "SessionToken": "token",
-            }
-        }
-        mock_boto3.client.return_value = mock_sts
-        self._mock_redshift_client(mock_boto3)
-
-        state = PipelineState(
-            raw={**_REDSHIFT_RAW, "assumable_role": "arn:aws:iam::123:role/MyRole"}
-        )
-        step = _make_redshift_step(
-            extra_input={"assumable_role": "{{ raw.assumable_role }}"}
-        )
-        ResolveRedshiftCredentialsTransform().execute(step, state)
-
-        mock_boto3.client.assert_called_with("sts")
-        mock_sts.assume_role.assert_called_once()
-        call_kwargs = mock_sts.assume_role.call_args.kwargs
-        self.assertEqual("arn:aws:iam::123:role/MyRole", call_kwargs["RoleArn"])
-
-    def test_assumes_role_with_external_id(self, mock_boto3):
-        mock_sts = MagicMock()
-        mock_sts.assume_role.return_value = {
-            "Credentials": {
-                "AccessKeyId": "AKIA...",
-                "SecretAccessKey": "secret",
-                "SessionToken": "token",
-            }
-        }
-        mock_boto3.client.return_value = mock_sts
-        self._mock_redshift_client(mock_boto3)
-
-        state = PipelineState(
-            raw={
-                **_REDSHIFT_RAW,
-                "assumable_role": "arn:aws:iam::123:role/MyRole",
-                "external_id": "ext-123",
-            }
-        )
-        step = _make_redshift_step(
-            extra_input={
-                "assumable_role": "{{ raw.assumable_role }}",
-                "external_id": "{{ raw.external_id }}",
-            }
-        )
-        ResolveRedshiftCredentialsTransform().execute(step, state)
-        call_kwargs = mock_sts.assume_role.call_args.kwargs
-        self.assertEqual("ext-123", call_kwargs["ExternalId"])
-
-    def test_api_error_raises_ctp_error(self, mock_boto3):
-        # Simulate a botocore ClientError — its str() echoes back DbUser/DbName/ClusterIdentifier,
-        # so the error message must use only the AWS error code, not str(exc).
-        client_error = Exception("some error")
-        client_error.response = {"Error": {"Code": "AccessDenied", "Message": "User: iam_alice is not authorized"}}  # type: ignore[attr-defined]
-        mock_client = MagicMock()
-        mock_client.get_cluster_credentials.side_effect = client_error
-        mock_boto3.Session.return_value.client.return_value = mock_client
-
-        state = PipelineState(raw=_REDSHIFT_RAW)
+    def test_duration_seconds_below_minimum_raises(self, mock_boto3, mock_assume):
         with self.assertRaises(CtpPipelineError) as ctx:
-            ResolveRedshiftCredentialsTransform().execute(_make_redshift_step(), state)
-        error_str = str(ctx.exception)
-        self.assertIn("AccessDenied", error_str)
-        # Verify credentials are NOT leaked into the error message
-        self.assertNotIn("iam_alice", error_str)
-        self.assertNotIn("mydb", error_str)
-        self.assertNotIn("my-cluster", error_str)
+            self._execute({**_REDSHIFT_RAW, "duration_seconds": 899})
+        self.assertIn("899", str(ctx.exception))
 
-    def test_custom_output_keys_used(self, mock_boto3):
-        self._mock_redshift_client(mock_boto3)
-        state = PipelineState(raw=_REDSHIFT_RAW)
-        step = _make_redshift_step(user_key="rs_user", password_key="rs_pass")
-        ResolveRedshiftCredentialsTransform().execute(step, state)
+    def test_duration_seconds_above_maximum_raises(self, mock_boto3, mock_assume):
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute({**_REDSHIFT_RAW, "duration_seconds": 3601})
+        self.assertIn("3601", str(ctx.exception))
+
+    def test_ambient_session_uses_region_and_no_sts(self, mock_boto3, mock_assume):
+        self._mock_clients(mock_boto3)
+        self._execute(_REDSHIFT_RAW)
+        mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
+        mock_assume.assert_not_called()
+
+    def test_client_has_a_connect_timeout(self, mock_boto3, mock_assume):
+        self._mock_clients(mock_boto3)
+        self._execute(_REDSHIFT_RAW)
+        config = mock_boto3.Session.return_value.client.call_args.kwargs["config"]
+        self.assertEqual(10, config.connect_timeout)
+
+    def test_api_error_raises_ctp_error_without_leaking(self, mock_boto3, mock_assume):
+        redshift, _ = self._mock_clients(mock_boto3)
+        redshift.get_cluster_credentials.side_effect = _client_error(
+            "AccessDenied", "GetClusterCredentials"
+        )
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute(_REDSHIFT_RAW)
+        error_str = str(ctx.exception)
+        self.assertIn("redshift:GetClusterCredentials failed: AccessDenied", error_str)
+        self.assertIn("IAM permissions", error_str)
+        for secret in ("fake_db_user", "fakedb", "fake-cluster", _FAKE_ROLE):
+            self.assertNotIn(secret, error_str)
+
+    def test_non_client_error_uses_exception_type(self, mock_boto3, mock_assume):
+        redshift, _ = self._mock_clients(mock_boto3)
+        redshift.get_cluster_credentials.side_effect = (
+            botocore.exceptions.NoCredentialsError()
+        )
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute(_REDSHIFT_RAW)
+        self.assertIn("NoCredentialsError", str(ctx.exception))
+        self.assertNotIn("IAM permissions", str(ctx.exception))
+
+    def test_custom_output_keys_used(self, mock_boto3, mock_assume):
+        self._mock_clients(mock_boto3)
+        state = self._execute(_REDSHIFT_RAW, user_key="rs_user", password_key="rs_pass")
         self.assertIn("rs_user", state.derived)
         self.assertIn("rs_pass", state.derived)
 
-    def test_missing_required_input_raises(self, mock_boto3):
-        for missing in ("cluster_identifier", "db_user", "db_name", "aws_region"):
+    def test_missing_required_input_key_raises(self, mock_boto3, mock_assume):
+        for missing in ("db_name", "aws_region"):
             inp = {k: "{{ raw." + k + " }}" for k in _REDSHIFT_RAW if k != missing}
             step = TransformStep(
                 type="resolve_redshift_credentials",
@@ -865,7 +867,37 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
                 )
             self.assertIn(missing, str(ctx.exception))
 
-    def test_missing_user_output_raises(self, mock_boto3):
+    def test_missing_target_raises(self, mock_boto3, mock_assume):
+        # Neither cluster_identifier nor workgroup_name: a clear error, no AWS call.
+        raw = {k: v for k, v in _REDSHIFT_RAW.items() if k != "cluster_identifier"}
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute(raw)
+        self.assertIn("cluster_identifier", str(ctx.exception))
+        self.assertIn("workgroup_name", str(ctx.exception))
+        mock_boto3.Session.assert_not_called()
+
+    def test_both_targets_raise(self, mock_boto3, mock_assume):
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute({**_REDSHIFT_RAW, "workgroup_name": "fake-workgroup"})
+        self.assertIn("exactly one", str(ctx.exception))
+        self.assertNotIn("fake-workgroup", str(ctx.exception))
+
+    def test_missing_db_user_for_cluster_raises(self, mock_boto3, mock_assume):
+        for raw in (
+            {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"},
+            {**_REDSHIFT_RAW, "db_user": ""},
+        ):
+            with self.assertRaises(CtpPipelineError) as ctx:
+                self._execute(raw)
+            self.assertIn("db_user", str(ctx.exception))
+
+    def test_empty_required_values_raise(self, mock_boto3, mock_assume):
+        for key in ("db_name", "aws_region"):
+            with self.assertRaises(CtpPipelineError) as ctx:
+                self._execute({**_REDSHIFT_RAW, key: ""})
+            self.assertIn(key, str(ctx.exception))
+
+    def test_missing_user_output_raises(self, mock_boto3, mock_assume):
         step = TransformStep(
             type="resolve_redshift_credentials",
             input={k: "{{ raw." + k + " }}" for k in _REDSHIFT_RAW},
@@ -877,7 +909,7 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
             )
         self.assertIn("user", str(ctx.exception))
 
-    def test_missing_password_output_raises(self, mock_boto3):
+    def test_missing_password_output_raises(self, mock_boto3, mock_assume):
         step = TransformStep(
             type="resolve_redshift_credentials",
             input={k: "{{ raw." + k + " }}" for k in _REDSHIFT_RAW},
@@ -889,51 +921,144 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
             )
         self.assertIn("password", str(ctx.exception))
 
-    def test_sts_error_raises_ctp_error_without_role_arn(self, mock_boto3):
-        import botocore.exceptions
+    # ── role assumption ──
 
-        role_arn = "arn:aws:iam::123456789012:role/SecretRole"
-        mock_sts = MagicMock()
-        mock_sts.assume_role.side_effect = botocore.exceptions.ClientError(
+    def test_assumes_role_when_provided(self, mock_boto3, mock_assume):
+        # No auth_type (custom CTP configs): assumable_role is assumed when present.
+        mock_assume.return_value = _FAKE_ASSUMED
+        self._mock_clients(mock_boto3)
+        self._execute({**_REDSHIFT_RAW, "assumable_role": _FAKE_ROLE})
+        mock_assume.assert_called_once()
+        self.assertEqual(_FAKE_ROLE, mock_assume.call_args.args[0])
+        mock_boto3.Session.assert_called_once_with(
+            aws_access_key_id="fake-access-key",
+            aws_secret_access_key="fake-secret-key",
+            aws_session_token="fake-session-token",
+            region_name="us-east-1",
+        )
+
+    def test_assume_role_uses_regional_sts_and_external_id(
+        self, mock_boto3, mock_assume
+    ):
+        mock_assume.return_value = _FAKE_ASSUMED
+        self._mock_clients(mock_boto3)
+        self._execute(
             {
-                "Error": {
-                    "Code": "AccessDenied",
-                    "Message": "Not authorized to assume role",
-                }
-            },
-            "AssumeRole",
+                **_REDSHIFT_RAW,
+                "aws_region": "ca-central-1",
+                "assumable_role": _FAKE_ROLE,
+                "external_id": "fake-external-id",
+            }
         )
-        mock_boto3.client.return_value = mock_sts
+        kwargs = mock_assume.call_args.kwargs
+        self.assertEqual("ca-central-1", kwargs["region_name"])
+        self.assertEqual("fake-external-id", kwargs["external_id"])
+        self.assertEqual(10, kwargs["config"].connect_timeout)
 
-        state = PipelineState(raw={**_REDSHIFT_RAW, "assumable_role": role_arn})
-        step = _make_redshift_step(
-            extra_input={"assumable_role": "{{ raw.assumable_role }}"}
+    def test_auth_type_iam_ignores_assumable_role(self, mock_boto3, mock_assume):
+        self._mock_clients(mock_boto3)
+        self._execute(
+            {
+                **_REDSHIFT_RAW,
+                "auth_type": "iam",
+                "assumable_role": _FAKE_ROLE,
+                "external_id": "fake-external-id",
+            }
         )
+        mock_assume.assert_not_called()
+        mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
+
+    def test_auth_type_iam_assume_role_assumes_role(self, mock_boto3, mock_assume):
+        mock_assume.return_value = _FAKE_ASSUMED
+        self._mock_clients(mock_boto3)
+        self._execute(
+            {
+                **_REDSHIFT_RAW,
+                "auth_type": "iam_assume_role",
+                "assumable_role": _FAKE_ROLE,
+            }
+        )
+        mock_assume.assert_called_once()
+
+    def test_auth_type_iam_assume_role_requires_role(self, mock_boto3, mock_assume):
+        for raw in (
+            {**_REDSHIFT_RAW, "auth_type": "iam_assume_role"},
+            {**_REDSHIFT_RAW, "auth_type": "iam_assume_role", "assumable_role": ""},
+        ):
+            with self.assertRaises(CtpPipelineError) as ctx:
+                self._execute(raw)
+            self.assertIn("assumable_role", str(ctx.exception))
+        mock_assume.assert_not_called()
+
+    def test_unsupported_auth_type_raises(self, mock_boto3, mock_assume):
         with self.assertRaises(CtpPipelineError) as ctx:
-            ResolveRedshiftCredentialsTransform().execute(step, state)
+            self._execute({**_REDSHIFT_RAW, "auth_type": "password"})
+        self.assertIn("auth_type", str(ctx.exception))
+
+    def test_sts_error_raises_ctp_error_without_role_arn(self, mock_boto3, mock_assume):
+        mock_assume.side_effect = _client_error("AccessDenied", "AssumeRole")
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute({**_REDSHIFT_RAW, "assumable_role": _FAKE_ROLE})
         error_str = str(ctx.exception)
-        # Error code must appear in the message
-        self.assertIn("AccessDenied", error_str)
-        # Role ARN must NOT be leaked into the error message
-        self.assertNotIn(role_arn, error_str)
+        self.assertIn("sts:AssumeRole failed: AccessDenied", error_str)
+        self.assertNotIn(_FAKE_ROLE, error_str)
+        self.assertNotIn("000000000000", error_str)
+        mock_boto3.Session.assert_not_called()
 
-    def test_duration_seconds_below_minimum_raises(self, mock_boto3):
-        state = PipelineState(raw={**_REDSHIFT_RAW, "duration_seconds": 899})
-        step = _make_redshift_step(
-            extra_input={"duration_seconds": "{{ raw.duration_seconds }}"}
+    # ── Redshift Serverless ──
+
+    def test_serverless_calls_get_credentials(self, mock_boto3, mock_assume):
+        redshift, serverless = self._mock_clients(mock_boto3)
+        raw = {
+            "workgroup_name": "fake-workgroup",
+            "db_name": "fakedb",
+            "aws_region": "us-east-1",
+            "duration_seconds": 1200,
+        }
+        state = self._execute(raw)
+        serverless.get_credentials.assert_called_once_with(
+            workgroupName="fake-workgroup", dbName="fakedb", durationSeconds=1200
+        )
+        redshift.get_cluster_credentials.assert_not_called()
+        self.assertEqual("IAMR:fake-role", state.derived["federated_user"])
+        self.assertEqual(
+            "fake-serverless-password", state.derived["federated_password"]
+        )
+
+    def test_serverless_ignores_db_user(self, mock_boto3, mock_assume):
+        _, serverless = self._mock_clients(mock_boto3)
+        self._execute(
+            {
+                "workgroup_name": "fake-workgroup",
+                "db_user": "fake_db_user",
+                "db_name": "fakedb",
+                "aws_region": "us-east-1",
+            }
+        )
+        serverless.get_credentials.assert_called_once_with(
+            workgroupName="fake-workgroup", dbName="fakedb"
+        )
+
+    def test_serverless_error_without_leaking(self, mock_boto3, mock_assume):
+        _, serverless = self._mock_clients(mock_boto3)
+        serverless.get_credentials.side_effect = _client_error(
+            "AccessDeniedException", "GetCredentials"
         )
         with self.assertRaises(CtpPipelineError) as ctx:
-            ResolveRedshiftCredentialsTransform().execute(step, state)
-        self.assertIn("899", str(ctx.exception))
-
-    def test_duration_seconds_above_maximum_raises(self, mock_boto3):
-        state = PipelineState(raw={**_REDSHIFT_RAW, "duration_seconds": 3601})
-        step = _make_redshift_step(
-            extra_input={"duration_seconds": "{{ raw.duration_seconds }}"}
+            self._execute(
+                {
+                    "workgroup_name": "fake-workgroup",
+                    "db_name": "fakedb",
+                    "aws_region": "us-east-1",
+                }
+            )
+        error_str = str(ctx.exception)
+        self.assertIn(
+            "redshift-serverless:GetCredentials failed: AccessDeniedException",
+            error_str,
         )
-        with self.assertRaises(CtpPipelineError) as ctx:
-            ResolveRedshiftCredentialsTransform().execute(step, state)
-        self.assertIn("3601", str(ctx.exception))
+        self.assertNotIn("fake-workgroup", error_str)
+        self.assertNotIn(_FAKE_ROLE, error_str)
 
-    def test_registered(self, mock_boto3):
+    def test_registered(self, mock_boto3, mock_assume):
         self.assertIsNotNone(TransformRegistry.get("resolve_redshift_credentials"))

@@ -2,6 +2,9 @@ from typing import NotRequired, Required, TypedDict
 
 from apollo.credentials.schema.common import SSL_OPTIONS_FIELD
 from apollo.integrations.ctp.models import CtpConfig, MapperConfig, TransformStep
+from apollo.integrations.ctp.transforms.resolve_redshift_credentials import (
+    IAM_AUTH_TYPES,
+)
 
 
 class RedshiftClientArgs(TypedDict):
@@ -10,10 +13,10 @@ class RedshiftClientArgs(TypedDict):
     port: Required[int]
     dbname: Required[str]
     user: Required[str]
-    # Present for password auth. For IAM-federated auth the secret carries no
-    # static password — it's supplied at connect time by the auth-rule's
-    # resolve_redshift_credentials step (minted via GetClusterCredentials) and
-    # merged into these client args before the connector runs. See SUP-532.
+    # The static password for password auth. For IAM auth the request carries no
+    # password: the resolve_redshift_credentials step (in the default pipeline when
+    # auth_type is iam / iam_assume_role, or in a custom CTP config) mints a temporary
+    # user and password, which replace user/password here. See SUP-532, YET-3860.
     password: Required[str]
     # SSL
     sslmode: NotRequired[str]
@@ -55,15 +58,26 @@ _REDSHIFT_COMMON_CONNECT_ARGS = {
     "ssl_mode": {"type": "string"},
 }
 
-# Redshift self-hosted credentials schema. Two auth modes, expressed as
-# ``oneof_schema`` variants (see snowflake.py for the canonical pattern):
-#   1. Monte Carlo-managed / password auth: username + static password.
-#   2. IAM-federated auth (Connection Auth Rules): the agent mints temporary
-#      credentials via GetClusterCredentials, so there is NO static password —
-#      the secret carries cluster_identifier / db_user / aws_region instead
-#      (consumed by the resolve_redshift_credentials transform in the custom
-#      CTP config). Requiring `password` here previously forced federated
-#      customers to add a dummy password. See SUP-532.
+# IAM fields shared by the provisioned and serverless IAM variants.
+_REDSHIFT_IAM_CONNECT_ARGS = {
+    "aws_region": {"type": "string", "required": True, "empty": False},
+    "assumable_role": {"type": "string"},
+    "external_id": {"type": "string"},
+    "duration_seconds": {"type": ["string", "integer"]},
+}
+
+# Redshift self-hosted credentials schema. Three variants, expressed as
+# ``oneof_schema`` (see snowflake.py for the canonical pattern):
+#   1. Password auth: username + static password (auth_type absent or "password").
+#   2. IAM auth, provisioned cluster: the agent mints temporary credentials via
+#      redshift:GetClusterCredentials, so there is NO static password; the request
+#      carries cluster_identifier / db_user / aws_region instead. With auth_type
+#      "iam" / "iam_assume_role" the default CTP resolves them; without auth_type a
+#      custom CTP config (Connection Auth Rules) does. See SUP-532.
+#   3. IAM auth, Redshift Serverless: redshift-serverless:GetCredentials for
+#      workgroup_name (auth_type required; db_user is derived from the IAM identity).
+# "iam_assume_role" additionally needs assumable_role; that is checked when the
+# credentials are resolved (cerberus can't make a field required by another's value).
 # Cerberus picks the matching variant; zero matches (no auth field) or more
 # than one (ambiguous) fails with a diagnostic listing every candidate.
 REDSHIFT_CREDENTIALS_SCHEMA = {
@@ -74,22 +88,33 @@ REDSHIFT_CREDENTIALS_SCHEMA = {
             # Password auth.
             {
                 **_REDSHIFT_COMMON_CONNECT_ARGS,
+                "auth_type": {"type": "string", "allowed": ["password"]},
                 "password": {"type": "string", "required": True, "empty": False},
             },
-            # IAM-federated auth (GetClusterCredentials). No static password;
-            # temporary DbUser/DbPassword are resolved at connect time.
+            # IAM auth, provisioned cluster (GetClusterCredentials). No static
+            # password; temporary DbUser/DbPassword are resolved at connect time.
             {
                 **_REDSHIFT_COMMON_CONNECT_ARGS,
+                **_REDSHIFT_IAM_CONNECT_ARGS,
+                "auth_type": {"type": "string", "allowed": list(IAM_AUTH_TYPES)},
                 "cluster_identifier": {
                     "type": "string",
                     "required": True,
                     "empty": False,
                 },
                 "db_user": {"type": "string", "required": True, "empty": False},
-                "aws_region": {"type": "string", "required": True, "empty": False},
-                "assumable_role": {"type": "string"},
-                "external_id": {"type": "string"},
-                "duration_seconds": {"type": ["string", "integer"]},
+            },
+            # IAM auth, Redshift Serverless (redshift-serverless:GetCredentials).
+            {
+                **_REDSHIFT_COMMON_CONNECT_ARGS,
+                **_REDSHIFT_IAM_CONNECT_ARGS,
+                "auth_type": {
+                    "type": "string",
+                    "required": True,
+                    "allowed": list(IAM_AUTH_TYPES),
+                },
+                "workgroup_name": {"type": "string", "required": True, "empty": False},
+                "db_user": {"type": "string"},
             },
         ],
     },
@@ -114,7 +139,34 @@ REDSHIFT_DEFAULT_CTP = CtpConfig(
                 "sslrootcert": "{{ derived.ssl_ca_path if derived.ssl_ca_path is defined else none }}",
                 "sslmode": "{{ raw.ssl_mode | default('require') if derived.ssl_ca_path is defined else raw.ssl_mode | default(none) }}",
             },
-        )
+        ),
+        # IAM auth (YET-3860): mint a temporary user/password with the agent's own
+        # identity (iam) or an assumed role (iam_assume_role). Requests without
+        # auth_type (older collectors) or with auth_type "password" skip this step
+        # and keep the static password path below unchanged.
+        TransformStep(
+            type="resolve_redshift_credentials",
+            when="raw.auth_type is defined and raw.auth_type in "
+            + repr(IAM_AUTH_TYPES),
+            input={
+                "auth_type": "{{ raw.auth_type }}",
+                "cluster_identifier": "{{ raw.cluster_identifier | default(none) }}",
+                "workgroup_name": "{{ raw.workgroup_name | default(none) }}",
+                "db_user": "{{ raw.db_user | default(none) }}",
+                "db_name": "{{ raw.db_name | default(raw.dbname) | default(raw.database) | default(none) }}",
+                "aws_region": "{{ raw.aws_region | default(none) }}",
+                "assumable_role": "{{ raw.assumable_role | default(none) }}",
+                "external_id": "{{ raw.external_id | default(none) }}",
+                "duration_seconds": "{{ raw.duration_seconds | default(none) }}",
+            },
+            output={"user": "iam_user", "password": "iam_password"},
+            # Step field_maps override the mapper's, so raw.user / raw.password
+            # are never read on this path.
+            field_map={
+                "user": "{{ derived.iam_user }}",
+                "password": "{{ derived.iam_password }}",
+            },
+        ),
     ],
     mapper=MapperConfig(
         name="redshift_client_args",
