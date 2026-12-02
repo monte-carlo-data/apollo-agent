@@ -84,12 +84,15 @@ def child_digests(ref: str) -> list[str]:
         manifests = json.loads(result.stdout).get("manifests", [])
     except (ValueError, AttributeError):
         manifests = None
-    if result.returncode != 0 or manifests is None:
+    if result.returncode != 0 or not isinstance(manifests, list):
         detail = result.stderr.strip() or "unreadable manifest"
         raise SigningError(f"could not read {ref}: {detail}")
-    digests = [m.get("digest", "") for m in manifests]
-    if not all(DIGEST_RE.match(d) for d in digests):
-        raise SigningError(f"index {ref} lists an invalid child digest")
+    digests: list[str] = []
+    for m in manifests:
+        digest = m.get("digest") if isinstance(m, dict) else None
+        if not isinstance(digest, str) or not DIGEST_RE.match(digest):
+            raise SigningError(f"index {ref} lists an invalid child digest")
+        digests.append(digest)
     return digests
 
 
