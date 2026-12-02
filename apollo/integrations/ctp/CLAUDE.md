@@ -93,9 +93,9 @@ in `PowerBiProxyClient` (`apollo/integrations/powerbi/`), which overrides
 (`apollo/integrations/powerbi/msal_auth.py`). The provider selects the MSAL scope by destination
 host — `api.powerbi.com` → the Power BI API scope, `api.fabric.microsoft.com` → the Microsoft
 Fabric scope, any other host → no token — minting and caching a token per scope. The proxy client
-takes the host from the raw URL (`_token_host`: https, default port, no backslash), never from
-`urlparse().hostname`, which a backslash in the authority can fool into naming a trusted host. This
-is the precedent for connectors whose credential _audience_ is only known at request time, not CTP
+takes the host from the raw URL (`_token_host`, via `raw_url_trusted_host`: https, default port,
+no backslash), never from `urlparse().hostname`, which a backslash in the authority can fool into
+naming a trusted host. This is the precedent for connectors whose credential _audience_ is only known at request time, not CTP
 time.
 (The generic `resolve_msal_token` transform that previously minted the Power BI token at CTP time
 was removed with this change; `msal_auth` holds the shared MSAL helpers, also used by the ADF client.)
@@ -113,6 +113,10 @@ URL (case-insensitive, no backslashes or dot segments), else it is rejected.
 
 Jinja2 templates are sandboxed (see `template.py`). Do not use `Environment()` directly —
 always go through the pipeline so the sandbox is enforced.
+
+Never decide where a credential goes from a parsed hostname (`urlsplit`/`urlparse`): they and
+urllib3 disagree on a backslash in the authority. Use `raw_url_trusted_host` in
+`apollo/integrations/http/relative_path.py`, which matches the raw URL string.
 
 ## Temp-file cleanup
 
