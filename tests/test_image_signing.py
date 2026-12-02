@@ -1,6 +1,7 @@
 """Tests for the image signing scripts and sign jobs, with cosign, docker, aws and the registry faked."""
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -47,6 +48,8 @@ MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE6NH/C8M2ib/k4bXuma2kxf6PVQ40
 N7sSQ/ldbkpQuJgA9ZSFsjsYMisgbipaxMT0vM53CqNBmL+XUIjnWAtQNw==
 -----END PUBLIC KEY-----
 """
+CHILDREN = ["sha256:" + "c1" * 32, "sha256:" + "c2" * 32]
+INDEX = json.dumps({"manifests": [{"digest": d} for d in CHILDREN]})
 
 
 class FakeRun:
@@ -63,7 +66,13 @@ class FakeRun:
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
         self.kwargs.append(kwargs)
-        answers = self.responses[tuple(cmd[:2]) if cmd[0] == "cosign" else cmd[0]]
+        if cmd[0] == "cosign":
+            key = tuple(cmd[:2])
+        elif cmd[0] == "docker" and "--raw" in cmd:
+            key = ("docker", "--raw")
+        else:
+            key = cmd[0]
+        answers = self.responses[key]
         code, out, err = answers.pop(0) if len(answers) > 1 else answers[0]
         return subprocess.CompletedProcess(cmd, code, out, err)
 
@@ -74,6 +83,7 @@ class FakeRun:
 def fake(monkeypatch, overrides=None):
     responses = {
         "docker": [(0, f'"{DIGEST}"\n', "")],
+        ("docker", "--raw"): [(0, INDEX, "")],
         "aws": [(0, f"{DIGEST}\n", "")],
         ("cosign", "public-key"): [(0, PUB, "")],
         ("cosign", "sign"): [(0, "", "")],
@@ -111,15 +121,61 @@ def test_signs_the_dockerhub_digest_in_the_legacy_format(monkeypatch, tmp_path):
         "--recursive",
     } <= set(sign)
     assert "--tlog-upload=false" not in sign
-    (verify,) = runner.commands(["cosign", "verify"])
-    assert verify == [
+    verifies = runner.commands(["cosign", "verify"])
+    assert verifies[0] == [
         "cosign",
         "verify",
         "--key",
         str(tmp_path / "s.pub"),
         f"montecarlodata/agent@{DIGEST}",
     ]
+    assert [v[-1] for v in verifies[1:]] == [
+        f"montecarlodata/agent@{c}" for c in CHILDREN
+    ]
+    assert runner.commands(["docker"])[1][-2:] == [
+        f"montecarlodata/agent@{DIGEST}",
+        "--raw",
+    ]
     assert (tmp_path / "s.pub").read_text() == PUB
+
+
+def test_without_recursive_only_the_digest_is_verified(monkeypatch, tmp_path):
+    runner = fake(monkeypatch)
+    assert main(tmp_path, "--image", "montecarlodata/agent:1.2.3-azure") == 0
+    assert len(runner.commands(["cosign", "verify"])) == 1
+    assert not [c for c in runner.calls if "--raw" in c]
+
+
+def test_a_single_manifest_has_no_children_to_verify(monkeypatch, tmp_path):
+    runner = fake(monkeypatch, {("docker", "--raw"): [(0, "{}", "")]})
+    args = ["--image", "montecarlodata/agent:1.2.3-azure", "--recursive"]
+    assert main(tmp_path, *args) == 0
+    assert len(runner.commands(["cosign", "verify"])) == 1
+
+
+def test_an_unsigned_child_fails(monkeypatch, tmp_path, capsys):
+    error = (1, "", "Error: no matching signatures: invalid signature")
+    verify = [(0, "[]", ""), (0, "[]", ""), error]
+    runner = fake(monkeypatch, {("cosign", "verify"): verify})
+    args = ["--image", "montecarlodata/agent:1.2.3-azure", "--recursive"]
+    assert main(tmp_path, *args) == 1
+    assert runner.commands(["cosign", "verify"])[-1][-1].endswith(CHILDREN[1])
+    assert CHILDREN[1] in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        (1, "", "ERROR: not found"),
+        (0, "not json", ""),
+        (0, "[]", ""),
+        (0, '{"manifests": [{}]}', ""),
+    ],
+)
+def test_an_unreadable_index_fails(monkeypatch, tmp_path, raw):
+    fake(monkeypatch, {("docker", "--raw"): [raw]})
+    args = ["--image", "montecarlodata/agent:1.2.3-azure", "--recursive"]
+    assert main(tmp_path, *args) == 1
 
 
 def test_ecr_digest_comes_from_describe_images_in_the_image_region(
@@ -137,6 +193,8 @@ def test_ecr_digest_comes_from_describe_images_in_the_image_region(
         sign[-1] == f"590183797493.dkr.ecr.us-east-1.amazonaws.com/mcd-agent@{DIGEST}"
     )
     assert "--recursive" not in sign
+    assert runner.commands(["docker"]) == []
+    assert len(runner.commands(["cosign", "verify"])) == 1
 
 
 def test_no_key_signs_nothing(monkeypatch, capsys):
@@ -242,6 +300,13 @@ def test_verify_gives_up_after_three_attempts(monkeypatch, tmp_path):
     runner = fake(monkeypatch, {("cosign", "verify"): [(1, "", "timeout")]})
     assert main(tmp_path, "--image", "montecarlodata/agent:1.2.3-azure") == 1
     assert len(runner.commands(["cosign", "verify"])) == 3
+
+
+def test_a_signature_not_yet_readable_is_retried(monkeypatch, tmp_path):
+    lagging = [(1, "", "Error: no signatures found"), (0, "[]", "")]
+    runner = fake(monkeypatch, {("cosign", "verify"): lagging})
+    assert main(tmp_path, "--image", "montecarlodata/agent:1.2.3-azure") == 0
+    assert len(runner.commands(["cosign", "verify"])) == 2
 
 
 def test_signature_failures_are_not_retried(monkeypatch, tmp_path):

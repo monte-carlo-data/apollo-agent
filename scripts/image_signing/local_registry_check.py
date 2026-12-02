@@ -174,10 +174,15 @@ def main(argv: list[str] | None = None) -> int:
             checks.expect(
                 "multi-arch --recursive signs and verifies", r.returncode == 0, r.stderr
             )
+            kids = children(multi)
+            checks.expect(
+                "sign_image verified every child",
+                f"and {len(kids)} child manifest(s)" in r.stdout,
+                r.stdout,
+            )
             index = f"{repo}@{digest_of(multi)}"
             tree = run(["cosign", "tree", index], check=False).stdout
             checks.expect("cosign tree shows the .sig tag", ".sig" in tree, tree)
-            kids = children(multi)
             checks.expect(
                 "index has platform and attestation children", len(kids) >= 4, str(kids)
             )
@@ -217,8 +222,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             v = cosign_verify(pub, f"{repo}@{digest_of(unsigned)}")
             checks.expect(
-                "unsigned digest fails, matched as not retryable",
-                v.returncode != 0 and bool(SIGNATURE_FAILURES.search(v.stderr)),
+                "unsigned digest fails with the retryable 'no signatures found'",
+                v.returncode != 0
+                and "no signatures found" in v.stderr
+                and not SIGNATURE_FAILURES.search(v.stderr),
                 v.stderr.strip(),
             )
             r = sign_image("--image", f"{repo}:missing", *base)

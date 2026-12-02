@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import json
 import os
 import re
 import subprocess
@@ -29,10 +30,10 @@ from pathlib import Path
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 VERIFY_ATTEMPTS = 3
 VERIFY_RETRY_SECONDS = 10
-# cosign errors that mean the signature is wrong, not that the registry is slow:
-# retrying them would only hide a real failure.
+# cosign errors that mean the signature is wrong: retrying them would only hide a real
+# failure. "no signatures found" is retried: a just-pushed .sig tag can lag.
 SIGNATURE_FAILURES = re.compile(
-    r"no matching signatures|no signatures found|invalid signature", re.IGNORECASE
+    r"no matching signatures|invalid signature", re.IGNORECASE
 )
 
 
@@ -74,6 +75,22 @@ def resolve_digest(image: str, registry: str) -> str:
         detail = result.stderr.strip() or digest or "no output"
         raise SigningError(f"could not resolve {image} to a digest: {detail}")
     return digest
+
+
+def child_digests(ref: str) -> list[str]:
+    """Digests of the manifests in the index at ``ref``; empty for a single manifest."""
+    result = run(["docker", "buildx", "imagetools", "inspect", ref, "--raw"])
+    try:
+        manifests = json.loads(result.stdout).get("manifests", [])
+    except (ValueError, AttributeError):
+        manifests = None
+    if result.returncode != 0 or manifests is None:
+        detail = result.stderr.strip() or "unreadable manifest"
+        raise SigningError(f"could not read {ref}: {detail}")
+    digests = [m.get("digest", "") for m in manifests]
+    if not all(DIGEST_RE.match(d) for d in digests):
+        raise SigningError(f"index {ref} lists an invalid child digest")
+    return digests
 
 
 def der_fingerprint(pem: str) -> str:
@@ -164,17 +181,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"COSIGN_KMS_KEY is not set: not signing {args.image}")
         return 0
     try:
-        digest = resolve_digest(args.image, args.registry)
-        ref = f"{split_ref(args.image)[0]}@{digest}"
+        repo = split_ref(args.image)[0]
+        ref = f"{repo}@{resolve_digest(args.image, args.registry)}"
         fingerprint = export_public_key(args.key, args.pub_out)
         if args.expected_pub:
             check_expected_pub(fingerprint, args.expected_pub)
         sign(args.key, ref, args.recursive, tlog=not args.no_tlog)
         verify(args.pub_out, ref, tlog=not args.no_tlog)
+        children = child_digests(ref) if args.recursive else []
+        for child in children:
+            verify(args.pub_out, f"{repo}@{child}", tlog=not args.no_tlog)
     except SigningError as e:
         print(f"IMAGE SIGNING FAILED: {e}", file=sys.stderr)
         return 1
-    print(f"signed and verified {ref} (key sha256 {fingerprint})")
+    print(
+        f"signed and verified {ref} and {len(children)} child manifest(s) "
+        f"(key sha256 {fingerprint})"
+    )
     return 0
 
 
