@@ -7,9 +7,11 @@ version: 2.1
 # Set by the setup (.circleci/config.yml, scripts/image_checks/pipeline_setup.py).
 parameters:
   layer3_enabled:
+    # Not read here. A pipeline triggered with layer3_enabled set passes it on to this config,
+    # which must declare it. Keep the default equal to the setup's (a test compares them).
     description: Declared for the setup's parameter of the same name; the setup already removed the Layer 3 jobs when false
     type: boolean
-    default: false
+    default: true
   layer3_platforms:
     description: Layer 3 platforms selected for this build, csv (empty = no Layer 3 jobs)
     type: string
@@ -398,7 +400,8 @@ jobs:
 
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
   # its connections through Monte Carlo. Only on org feature branches with a packaging change,
-  # and only while the setup's layer3_enabled parameter is true; not part of build-ok.
+  # and only while the setup's layer3_enabled parameter is true (its default); not part of
+  # build-ok.
   # No Terraform: the run job points the test agent's Lambda function at the release image
   # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
   # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
@@ -1046,7 +1049,8 @@ workflows:
                 - /^gh-readonly-queue\/.*/
       # image-check:end azure
       # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
-      # layer3_enabled is true and the impact map selects the platform on a feature branch.
+      # layer3_enabled is true (its default) and the impact map selects the platform on a
+      # feature branch.
       # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
       # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
       # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in
