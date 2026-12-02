@@ -946,6 +946,7 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
             {
                 **_REDSHIFT_RAW,
                 "aws_region": "ca-central-1",
+                "auth_type": "iam_assume_role",
                 "assumable_role": _FAKE_ROLE,
                 "external_id": "fake-external-id",
             }
@@ -954,6 +955,18 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
         self.assertEqual("ca-central-1", kwargs["region_name"])
         self.assertEqual("fake-external-id", kwargs["external_id"])
         self.assertEqual(10, kwargs["config"].connect_timeout)
+
+    def test_no_auth_type_keeps_global_sts(self, mock_boto3, mock_assume):
+        # Custom CTP configs (no auth_type) keep the global STS endpoint they have
+        # always used; their network may only allow that one.
+        mock_assume.return_value = _FAKE_ASSUMED
+        self._mock_clients(mock_boto3)
+        self._execute({**_REDSHIFT_RAW, "assumable_role": _FAKE_ROLE})
+        self.assertIsNone(mock_assume.call_args.kwargs["region_name"])
+        # The Redshift client itself is still regional.
+        self.assertEqual(
+            "us-east-1", mock_boto3.Session.call_args.kwargs["region_name"]
+        )
 
     def test_auth_type_iam_ignores_assumable_role(self, mock_boto3, mock_assume):
         self._mock_clients(mock_boto3)

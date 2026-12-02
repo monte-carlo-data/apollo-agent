@@ -123,6 +123,10 @@ class ResolveRedshiftCredentialsTransform(Transform):
             aws_region=aws_region,
             assumable_role=assumable_role,
             external_id=external_id,
+            # The default CTP (auth_type set) uses the regional STS endpoint, reachable
+            # over PrivateLink. Custom CTP configs (no auth_type) keep the global
+            # endpoint they have always used: their network may only allow that one.
+            regional_sts=auth_type is not None,
             step_name=step.type,
         )
         if workgroup_name:
@@ -200,12 +204,13 @@ def _create_session(
     aws_region: str,
     assumable_role: Optional[str],
     external_id: Optional[str],
+    regional_sts: bool,
     step_name: str,
 ) -> boto3.Session:
     """
-    The agent's own session for ``aws_region``, or a session for ``assumable_role``
-    assumed through the regional STS endpoint (the global endpoint is unreachable over
-    PrivateLink).
+    The agent's own session for ``aws_region``, or a session for ``assumable_role``,
+    assumed through the regional STS endpoint of ``aws_region`` when ``regional_sts``
+    (the global endpoint is unreachable over PrivateLink), else the global one.
     """
     if not assumable_role:
         return boto3.Session(region_name=aws_region)
@@ -214,7 +219,7 @@ def _create_session(
             assumable_role,
             external_id=external_id,
             config=get_boto_config(connect_timeout=_AWS_CONNECT_TIMEOUT_SECONDS),
-            region_name=aws_region,
+            region_name=aws_region if regional_sts else None,
         )
     except Exception as exc:
         raise _aws_error("sts:AssumeRole", exc, step_name) from exc

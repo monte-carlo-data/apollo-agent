@@ -143,11 +143,12 @@ REDSHIFT_DEFAULT_CTP = CtpConfig(
         # IAM auth (YET-3860): mint a temporary user/password with the agent's own
         # identity (iam) or an assumed role (iam_assume_role). Requests without
         # auth_type (older collectors) or with auth_type "password" skip this step
-        # and keep the static password path below unchanged.
+        # and keep the static password path below unchanged. Any other auth_type runs
+        # the step, which rejects it with a clear error instead of a missing password.
         TransformStep(
             type="resolve_redshift_credentials",
-            when="raw.auth_type is defined and raw.auth_type in "
-            + repr(IAM_AUTH_TYPES),
+            when="raw.auth_type is defined and raw.auth_type is not none"
+            " and raw.auth_type != 'password'",
             input={
                 "auth_type": "{{ raw.auth_type }}",
                 "cluster_identifier": "{{ raw.cluster_identifier | default(none) }}",
