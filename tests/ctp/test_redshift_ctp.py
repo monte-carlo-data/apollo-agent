@@ -233,6 +233,21 @@ class TestRedshiftCtpIam(TestCase):
         self.assertEqual("u", result["user"])
         self.mock_boto3.Session.assert_not_called()
 
+    def test_unknown_auth_type_fails_clearly(self):
+        # A typo or wrong case must not fall back to "'password' is undefined".
+        for auth_type in ("IAM", "kerberos"):
+            with self.assertRaises(CtpPipelineError) as ctx:
+                self._resolve({**_IAM_PROVISIONED, "auth_type": auth_type})
+            self.assertIn("unsupported 'auth_type'", str(ctx.exception))
+        self.mock_boto3.Session.assert_not_called()
+
+    def test_null_auth_type_uses_static_password(self):
+        result = self._resolve(
+            {"host": "h", "dbname": "d", "password": "fake-pw", "auth_type": None}
+        )
+        self.assertEqual("fake-pw", result["password"])
+        self.mock_boto3.Session.assert_not_called()
+
     def test_no_auth_type_uses_static_password(self):
         # Older collectors: no auth_type, behavior unchanged and no AWS call.
         result = self._resolve({"host": "h", "dbname": "d", "password": "fake-pw"})
