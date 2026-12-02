@@ -1444,9 +1444,8 @@ workflows:
           pre-steps:
             - checkout
             - generate-version-number-dev
-          # Stays on aether-dev: the agent-publish-dev role cannot push to mcd-queue-agent.
           context:
-            - aether-dev
+            - agent-publish-dev
             - docker
           requires:
             - run-linter
@@ -1611,7 +1610,7 @@ workflows:
           context:
             - mc-prod
           # Both ECR pushes: the image must be in the account the stack pulls from,
-          # aether-dev's registry or the legacy aws-dev one, before the update.
+          # the dev CaaS registry or the legacy aws-dev one, before the update.
           requires:
             - build-and-push-lambda-queue
             - push-lambda-aws-queue
