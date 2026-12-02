@@ -116,6 +116,28 @@ commands:
               docker buildx create --name apollo-builder --driver docker-container
               docker buildx inspect --builder apollo-builder --bootstrap
 
+  # The sha256 comes from the release's cosign_checksums.txt, whose Sigstore signature
+  # was verified (identity keyless@projectsigstore.iam.gserviceaccount.com) when pinned.
+  # Bump both together. linux-amd64 only: callers must run on an amd64
+  # machine executor (sign-image: ubuntu-2204).
+  install-cosign:
+    parameters:
+      version:
+        type: string
+        default: "3.1.6"
+      sha256:
+        type: string
+        default: "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+    steps:
+    - run:
+        name: Install cosign << parameters.version >>
+        command: |
+          curl -fsSL --retry 3 -o /tmp/cosign \
+            "https://github.com/sigstore/cosign/releases/download/v<< parameters.version >>/cosign-linux-amd64"
+          echo "<< parameters.sha256 >>  /tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+          cosign version
+
   # The ECR copy of the lambda image. Lambda and CloudFormation need a plain single-arch
   # manifest, so it is built with --provenance=false. push_latest picks the tags:
   # latest,<version> (dev) or <version> alone (merge queue). docker/build and
@@ -207,14 +229,14 @@ jobs:
       # the other scripts must work with the stdlib alone.
       # --noconftest: tests/conftest.py imports apollo. Test files that don't exist are skipped.
       - run:
-          name: Run CI script tests (image checks, impact map, Layer 3, golden agent) with a bare Python
+          name: Run CI script tests (image checks, impact map, Layer 3, golden agent, image signing) with a bare Python
           command: |
             python -m venv /tmp/bare-venv
             /tmp/bare-venv/bin/pip install --no-cache-dir --quiet "$(grep -E '^pytest==' requirements-dev.txt)" \
               "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
             tests=$(find tests -maxdepth 1 \( -name 'test_image_checks*.py' -o -name 'test_impact_map*.py' \
               -o -name 'test_agent_lease.py' -o -name 'test_mc_check.py' -o -name 'test_layer3*.py' \
-              -o -name 'test_golden_agent_*.py' \) | sort)
+              -o -name 'test_golden_agent_*.py' -o -name 'test_image_signing.py' \) | sort)
             # With no paths pytest would run all of tests/, which needs the agent's deps.
             if [ -z "$tests" ]; then echo "no CI script tests found"; exit 1; fi
             /tmp/bare-venv/bin/python -m pytest -p no:cacheprovider --noconftest $tests
@@ -795,6 +817,68 @@ jobs:
           code_version: << parameters.code_version >>
           push_latest: << parameters.push_latest >>
 
+  # Signs one published image by digest with the KMS key in COSIGN_KMS_KEY (agent-publish-*
+  # contexts) and verifies it. With COSIGN_KMS_KEY unset, dev signs nothing and prod
+  # (expected_pub) fails; COSIGN_SIGNING_DISABLED=true turns signing off in either.
+  # Separate from the publish jobs so a failed signature can be re-run without re-pushing
+  # immutable tags.
+  # Its pre-steps check out the code and set the version, as for the publish jobs.
+  sign-image:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      image:
+        description: Published image, by version tag
+        type: string
+      registry:
+        type: enum
+        enum: ["dockerhub", "ecr"]
+        default: dockerhub
+      recursive:
+        description: Also sign the index's child manifests (platforms and attestations)
+        type: boolean
+        default: true
+      expected_pub:
+        description: Committed public key the signing key must match; empty skips the check
+        type: string
+        default: ""
+    steps:
+      - run:
+          name: Only sign v* tags that are on main
+          command: |
+            if [ -n "${CIRCLE_TAG:-}" ]; then
+              git fetch --quiet origin main
+              if ! git merge-base --is-ancestor "$CIRCLE_SHA1" FETCH_HEAD; then
+                echo "$CIRCLE_TAG is not on main: refusing to sign"
+                exit 1
+              fi
+            fi
+      # KMS signing needs AWS credentials for Docker Hub images too.
+      - aws-cli/setup:
+          role_arn: "${AWS_ROLE_ARN}"
+          session_duration: "900"
+      - when:
+          condition:
+            equal: [dockerhub, << parameters.registry >>]
+          steps:
+            - docker/check:
+                use-docker-credentials-store: true
+      - when:
+          condition:
+            equal: [ecr, << parameters.registry >>]
+          steps:
+            - aws-ecr/ecr_login
+      - install-cosign
+      - run:
+          name: Sign and verify << parameters.image >>
+          command: |
+            args="--image << parameters.image >> --registry << parameters.registry >>"
+            if [ "<< parameters.recursive >>" = "true" ]; then args="$args --recursive"; fi
+            if [ -n "<< parameters.expected_pub >>" ]; then args="$args --expected-pub << parameters.expected_pub >>"; fi
+            python3 scripts/image_signing/sign_image.py $args
+      - store_artifacts:
+          path: signing.pub
+
   build-and-push-docs:
     docker:
       - image: python:3.13
@@ -1341,7 +1425,7 @@ workflows:
             - checkout
             - generate-version-number-dev
           context:
-            - aether-dev
+            - agent-publish-dev
             - docker
           requires:
             - run-linter
@@ -1360,6 +1444,7 @@ workflows:
           pre-steps:
             - checkout
             - generate-version-number-dev
+          # Stays on aether-dev: the agent-publish-dev role cannot push to mcd-queue-agent.
           context:
             - aether-dev
             - docker
@@ -1567,6 +1652,114 @@ workflows:
             branches:
               only:
                 - /^gh-readonly-queue\/.*/
+      # Image signing: one sign job per published image, after its push, on dev and v* tags
+      # only (never the merge queue). Nothing waits on them, golden agents included.
+      - sign-image:
+          name: sign-dev-system-base
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-system-base
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-base-images
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-oracle-pki
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-oracle-pki
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-base-images
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-azure
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-azure
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-cloudrun
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-cloudrun
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-aws-proxied
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-aws-proxied
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-aws-proxied
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-lambda
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-lambda
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-lambda-ecr
+          image: ${AWS_ECR_ACCOUNT_URL}/mcd-pre-release-agent:${NEXT_VERSION}
+          registry: ecr
+          recursive: false
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
       - build-and-push-base-images:
           name: build-and-push-prod-base-images
           docker_hub_repository: agent
@@ -1663,7 +1856,7 @@ workflows:
             - checkout
             - generate-version-number-prod
           context:
-            - aether-prod
+            - agent-publish-prod
             - docker
           requires:
             - run-linter
@@ -1687,6 +1880,126 @@ workflows:
           requires:
             - build-and-push-lambda-prod
           filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-system-base
+          image: montecarlodata/agent:${VERSION_TAG}-system-base
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-base-images
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-oracle-pki
+          image: montecarlodata/agent:${VERSION_TAG}-oracle-pki
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-base-images
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-azure
+          image: montecarlodata/agent:${VERSION_TAG}-azure
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-azure
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-cloudrun
+          image: montecarlodata/agent:${VERSION_TAG}-cloudrun
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-cloudrun
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-aws-proxied
+          image: montecarlodata/agent:${VERSION_TAG}-aws-proxied
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-aws-proxied
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-lambda
+          image: montecarlodata/agent:${VERSION_TAG}-lambda
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-lambda-prod
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-lambda-ecr
+          image: ${AWS_ECR_ACCOUNT_URL}/mcd-agent:${VERSION_TAG}
+          registry: ecr
+          recursive: false
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+          requires:
+            - build-and-push-lambda-prod
+          filters:
             tags:
               only: /^v.*/
             branches:
