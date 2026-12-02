@@ -136,6 +136,46 @@ class TestOverrideValidation(TestCase):
             _run(step, {"client_id": "id", "client_secret": "sec"})
         self.assertIn("attacker.example", str(ctx.exception))
 
+    def test_auth_url_override_with_backslash_raises(self):
+        # urlsplit and urllib3 disagree on a backslash in the authority (the first
+        # URL sends credentials to evil.example.com). The second passes the trusted
+        # prefix, so only the backslash check rejects it.
+        for url in (
+            "https://evil.example.com\\@anypoint.mulesoft.com/oauth",
+            "https://anypoint.mulesoft.com/oauth\\@evil.example.com",
+            "https://anypoint.mulesoft.com\\@evil.example.com/oauth",
+        ):
+            with self.subTest(url=url):
+                step = _make_step({**_DEFAULT_INPUT, "auth_url": url})
+                with self.assertRaises(CtpPipelineError) as ctx:
+                    _run(step, {"client_id": "id", "client_secret": "sec"})
+                self.assertIn("\\", str(ctx.exception))
+
+    def test_auth_url_override_without_path_after_host_raises(self):
+        for url in (
+            "https://anypoint.mulesoft.com@evil.example.com/oauth",
+            "https://anypoint.mulesoft.com.evil.example.com/oauth",
+            "https://anypoint.mulesoft.com:8443/oauth",
+            "https://anypoint.mulesoft.com",
+        ):
+            with self.subTest(url=url):
+                step = _make_step({**_DEFAULT_INPUT, "auth_url": url})
+                with self.assertRaises(CtpPipelineError):
+                    _run(step, {"client_id": "id", "client_secret": "sec"})
+
+    def test_auth_url_override_prefix_is_case_insensitive_and_allows_443(self):
+        for url in (
+            "HTTPS://Anypoint.MuleSoft.com/oauth",
+            "https://mpt.mulesoft.com:443/oauth",
+        ):
+            with self.subTest(url=url):
+                step = _make_step({**_DEFAULT_INPUT, "auth_url": url})
+                state = _run(step, {"client_id": "id", "client_secret": "sec"})
+                self.assertEqual(
+                    url,
+                    state.derived["mulesoft_oauth_config"]["access_token_endpoint"],
+                )
+
     def test_auth_url_override_with_no_region_uses_override(self):
         custom_auth = "https://eu1.anypoint.mulesoft.com/custom/oauth"
         step = _make_step({**_DEFAULT_INPUT, "auth_url": custom_auth})

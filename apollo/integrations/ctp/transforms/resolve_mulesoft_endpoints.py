@@ -96,9 +96,9 @@ class ResolveMulesoftEndpointsTransform(Transform):
 
     @staticmethod
     def _validate_override_url(url: str, step_name: str) -> str:
-        # Without this check, an attacker who can inject auth_url could redirect
-        # the OAuth POST (which sends client_id/client_secret in the body) to a
-        # host they control.
+        # The OAuth POST carries client_id/client_secret, so the override must target
+        # an allowlisted host. Check the raw string: urlsplit and urllib3 disagree on
+        # a backslash in the authority.
         parts = urlsplit(url)
         if parts.scheme != "https":
             raise CtpPipelineError(
@@ -106,14 +106,24 @@ class ResolveMulesoftEndpointsTransform(Transform):
                 step_name=step_name,
                 message=(f"Override URL must use https scheme; got '{parts.scheme}'."),
             )
-        host = parts.hostname or ""
-        if host not in _ALLOWED_HOSTS:
+        if "\\" in url:
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step_name,
+                message="Override URL must not contain '\\'.",
+            )
+        lowered = url.lower()
+        if not any(
+            lowered.startswith((f"https://{host}/", f"https://{host}:443/"))
+            for host in _ALLOWED_HOSTS
+        ):
             raise CtpPipelineError(
                 stage="transform_execute",
                 step_name=step_name,
                 message=(
-                    f"Override URL host '{host}' is not in the MuleSoft Anypoint "
-                    f"allowlist {sorted(_ALLOWED_HOSTS)}."
+                    f"Override URL host '{parts.hostname or ''}' is not in the "
+                    f"MuleSoft Anypoint allowlist {sorted(_ALLOWED_HOSTS)} "
+                    "(port 443 only, path required)."
                 ),
             )
         return url
