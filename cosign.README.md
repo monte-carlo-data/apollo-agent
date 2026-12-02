@@ -8,7 +8,7 @@ pipeline can sign with it.
   (all `<version>-<target>` tags and the `latest-*` tags that point to them) and the Lambda
   image in the `mcd-agent` ECR repositories of AWS account 590183797493, in every region.
   `<version>-generic` and `latest-generic` tags come from the generic agent and are not
-  covered by this key. Releases published before this file existed are not signed.
+  covered by this key. The first signed release is 1.15.0; earlier releases are not signed.
 - **Signature format:** a Cosign signature stored next to the image as the
   `sha256-<digest>.sig` tag, recorded in the public Rekor transparency log.
 - **Key fingerprint** (SHA-256 of the DER public key):

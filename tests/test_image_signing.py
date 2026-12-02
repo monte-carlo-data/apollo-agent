@@ -386,10 +386,12 @@ def test_nothing_waits_on_a_sign_job():
         assert not re.search(r"- sign-", requires), name
 
 
-@pytest.mark.parametrize("env", ["dev", "prod"])
-def test_lambda_publish_uses_the_signing_context(env):
-    entry = sign_entries()[f"build-and-push-lambda-{env}"]
-    assert f"- agent-publish-{env}\n" in entry
+@pytest.mark.parametrize(
+    "job, context", [("dev", "dev"), ("prod", "prod"), ("queue", "dev")]
+)
+def test_lambda_publish_uses_the_signing_context(job, context):
+    entry = sign_entries()[f"build-and-push-lambda-{job}"]
+    assert f"- agent-publish-{context}\n" in entry
     assert "- aether-" not in entry
 
 
