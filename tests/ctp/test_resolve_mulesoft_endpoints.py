@@ -137,8 +137,9 @@ class TestOverrideValidation(TestCase):
         self.assertIn("attacker.example", str(ctx.exception))
 
     def test_auth_url_override_with_backslash_raises(self):
-        # urlsplit reports the allowlisted host for these, but requests/urllib3
-        # would send the client credentials to evil.example.com.
+        # urlsplit and urllib3 disagree on a backslash in the authority (the first
+        # URL sends credentials to evil.example.com). The second passes the trusted
+        # prefix, so only the backslash check rejects it.
         for url in (
             "https://evil.example.com\\@anypoint.mulesoft.com/oauth",
             "https://anypoint.mulesoft.com/oauth\\@evil.example.com",

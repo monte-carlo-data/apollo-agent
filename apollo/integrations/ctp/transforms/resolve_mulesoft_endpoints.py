@@ -96,9 +96,9 @@ class ResolveMulesoftEndpointsTransform(Transform):
 
     @staticmethod
     def _validate_override_url(url: str, step_name: str) -> str:
-        # The OAuth POST carries client_id/client_secret, so the override must
-        # target an allowlisted host. Raw-string check: parsers disagree on `\\`
-        # in the authority, so never trust a parsed host.
+        # The OAuth POST carries client_id/client_secret, so the override must target
+        # an allowlisted host. Check the raw string: urlsplit and urllib3 disagree on
+        # a backslash in the authority.
         parts = urlsplit(url)
         if parts.scheme != "https":
             raise CtpPipelineError(
