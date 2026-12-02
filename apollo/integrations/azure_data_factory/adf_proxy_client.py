@@ -6,6 +6,7 @@ import msal
 from apollo.integrations.http.http_proxy_client import HttpProxyClient
 from apollo.integrations.http.relative_path import (
     has_dot_segment,
+    raw_url_trusted_host,
     validate_relative_rest_path,
 )
 from apollo.integrations.powerbi.msal_auth import (
@@ -45,13 +46,13 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
         self._tenant_id: str = connect_args["tenant_id"]
         self._client_id: str = connect_args["client_id"]
         self._client_secret: str = connect_args["client_secret"]
-        self._factory_url = (
-            f"https://{ARM_HOST}"
+        self._factory_path = (
             f"/subscriptions/{quote(connect_args['subscription_id'], safe='')}"
             f"/resourceGroups/{quote(connect_args['resource_group_name'], safe='')}"
             "/providers/Microsoft.DataFactory"
             f"/factories/{quote(connect_args['factory_name'], safe='')}"
         )
+        self._factory_url = f"https://{ARM_HOST}{self._factory_path}"
         # Created lazily: MSAL fetches the authority's metadata on construction.
         self._msal_app: Optional[msal.ConfidentialClientApplication] = None
 
@@ -59,12 +60,9 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
         return super().do_request(self._resolve_url(url), *args, **kwargs)
 
     def _in_factory(self, url: str) -> bool:
-        # Raw-string check: parsers disagree on `\\` and similar, so never trust a parsed host.
-        return (
-            "\\" not in url
-            and url.lower().startswith(f"{self._factory_url.lower()}/")
-            and not has_dot_segment(urlsplit(url).path)
-        )
+        return raw_url_trusted_host(
+            url, (ARM_HOST,), f"{self._factory_path}/"
+        ) is not None and not has_dot_segment(urlsplit(url).path)
 
     def _resolve_url(self, url: str) -> str:
         parsed = urlparse(url)

@@ -8,10 +8,13 @@ scheme or host, the credential would go to an attacker-controlled destination.
 appended path can't climb out of its prefix; ``has_dot_segment`` is the shared
 helper for that. ``validate_relative_rest_path`` is the single place these
 checks live, so all callers enforce the same rules.
+
+``raw_url_trusted_host`` is the matching check for absolute URLs that get a
+credential (Power BI, Azure Data Factory).
 """
 
 import urllib.parse
-from typing import Any
+from typing import Any, Iterable, Optional
 
 
 def validate_relative_rest_path(path: Any) -> None:
@@ -48,3 +51,23 @@ def has_dot_segment(path: str) -> bool:
     return any(
         urllib.parse.unquote(segment) in (".", "..") for segment in path.split("/")
     )
+
+
+def raw_url_trusted_host(
+    url: Optional[str], hosts: Iterable[str], path_prefix: str = "/"
+) -> Optional[str]:
+    """Return the host in ``hosts`` that ``url`` targets, or ``None``.
+
+    Matches the raw string: no backslash anywhere, then a case-insensitive prefix of
+    ``https://<host><path_prefix>`` or ``https://<host>:443<path_prefix>``. Never allowlist on a
+    parsed hostname: urlsplit and urllib3 disagree on a backslash in the authority.
+    ``path_prefix`` must start with ``/``; ``hosts`` are lowercase.
+    """
+    if not url or "\\" in url:
+        return None
+    lowered = url.lower()
+    path = path_prefix.lower()
+    for host in hosts:
+        if lowered.startswith((f"https://{host}{path}", f"https://{host}:443{path}")):
+            return host
+    return None
