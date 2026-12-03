@@ -39,9 +39,15 @@ class ResolveRedshiftCredentialsTransform(Transform):
 
     The AWS identity is the agent's own (boto3 default credential chain), or
     ``assumable_role`` assumed first with the agent's own identity. ``auth_type`` selects
-    explicitly: ``iam`` always uses the agent's own identity (any ``assumable_role`` is
-    ignored), ``iam_assume_role`` requires ``assumable_role``. Without ``auth_type`` (custom
-    CTP configs), ``assumable_role`` is assumed when present.
+    explicitly: ``iam`` always uses the agent's own identity and rejects an
+    ``assumable_role`` (connecting with a wider identity than the configured role would
+    go unnoticed; ``external_id`` is ignored), ``iam_assume_role`` requires
+    ``assumable_role``. Without ``auth_type`` (custom CTP configs), ``assumable_role`` is
+    assumed when present.
+
+    String inputs are rendered with ``TemplateEngine.render_str``: the native renderer
+    would turn an all-digit value (an account-ID external ID, a numeric user name) into
+    an int, which boto3 rejects.
 
     Input keys:
       - ``db_name``:            Database name to connect to (required)
@@ -80,16 +86,46 @@ class ResolveRedshiftCredentialsTransform(Transform):
     optional_output_keys = ()
 
     def _execute(self, step: TransformStep, state: PipelineState) -> None:
-        db_name = self._require(step, state, "db_name", "required")
-        aws_region = self._require(step, state, "aws_region", "required")
-        cluster_identifier = _render_optional(step, state, "cluster_identifier")
-        workgroup_name = _render_optional(step, state, "workgroup_name")
-        db_user = _render_optional(step, state, "db_user")
-        auth_type = _render_optional(step, state, "auth_type")
-        assumable_role = _render_optional(step, state, "assumable_role")
-        external_id = _render_optional(step, state, "external_id")
+        # The auth mode is checked first, so a wrong value is reported as such and not
+        # as whichever IAM field a password-shaped payload happens to lack.
+        auth_type = _render_str(step, state, "auth_type")
+        assumable_role = _render_str(step, state, "assumable_role")
+        external_id = _render_str(step, state, "external_id")
+        if auth_type is not None and auth_type not in IAM_AUTH_TYPES:
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message=f"unsupported 'auth_type', expected one of {list(IAM_AUTH_TYPES)}",
+            )
+        if auth_type == AUTH_TYPE_IAM:
+            if assumable_role:
+                # 'iam' connects as the agent's own identity, usually wider than the
+                # configured role: refuse rather than silently stop using the role.
+                raise CtpPipelineError(
+                    stage="transform_execute",
+                    step_name=step.type,
+                    message=f"'assumable_role' is only used with auth_type "
+                    f"'{AUTH_TYPE_IAM_ASSUME_ROLE}'; remove it or change auth_type",
+                )
+            external_id = None
+        elif auth_type == AUTH_TYPE_IAM_ASSUME_ROLE and not assumable_role:
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message=f"'assumable_role' is required with auth_type "
+                f"'{AUTH_TYPE_IAM_ASSUME_ROLE}'",
+            )
+
+        db_name = _require_str(step, state, "db_name")
+        aws_region = _require_str(step, state, "aws_region")
+        cluster_identifier = _render_str(step, state, "cluster_identifier")
+        workgroup_name = _render_str(step, state, "workgroup_name")
+        db_user = _render_str(step, state, "db_user")
         duration_seconds = _parse_duration_seconds(
-            _render_optional(step, state, "duration_seconds"), step.type
+            TemplateEngine.render(
+                step.input.get("duration_seconds", "{{ none }}"), state
+            ),
+            step.type,
         )
 
         if bool(cluster_identifier) == bool(workgroup_name):
@@ -98,22 +134,6 @@ class ResolveRedshiftCredentialsTransform(Transform):
                 step_name=step.type,
                 message="exactly one of 'cluster_identifier' (provisioned cluster) or "
                 "'workgroup_name' (Redshift Serverless) is required",
-            )
-        if auth_type is not None and auth_type not in IAM_AUTH_TYPES:
-            raise CtpPipelineError(
-                stage="transform_execute",
-                step_name=step.type,
-                message=f"unsupported 'auth_type', expected one of {list(IAM_AUTH_TYPES)}",
-            )
-        if auth_type == AUTH_TYPE_IAM:
-            # The agent's own identity: a role in the request must not change that.
-            assumable_role = external_id = None
-        elif auth_type == AUTH_TYPE_IAM_ASSUME_ROLE and not assumable_role:
-            raise CtpPipelineError(
-                stage="transform_execute",
-                step_name=step.type,
-                message=f"'assumable_role' is required with auth_type "
-                f"'{AUTH_TYPE_IAM_ASSUME_ROLE}'",
             )
         if cluster_identifier and not db_user and auth_type is None:
             # Custom CTP configs (no auth_type) keep requiring an explicit user.
@@ -141,37 +161,57 @@ class ResolveRedshiftCredentialsTransform(Transform):
                 duration_seconds=duration_seconds,
                 step_name=step.type,
             )
-        else:
-            assert cluster_identifier  # exactly one target, checked above
-            if db_user:
-                user, password = _get_cluster_credentials(
-                    session=session,
-                    cluster_identifier=cluster_identifier,
-                    db_user=db_user,
-                    db_name=db_name,
-                    duration_seconds=duration_seconds,
-                    step_name=step.type,
-                )
-            else:
-                # The database user is the IAM identity's (IAMR:<role-name>).
-                user, password = _get_cluster_credentials_with_iam(
-                    session=session,
-                    cluster_identifier=cluster_identifier,
-                    db_name=db_name,
-                    duration_seconds=duration_seconds,
-                    step_name=step.type,
-                )
+        elif cluster_identifier and db_user:
+            user, password = _get_cluster_credentials(
+                session=session,
+                cluster_identifier=cluster_identifier,
+                db_user=db_user,
+                db_name=db_name,
+                duration_seconds=duration_seconds,
+                step_name=step.type,
+            )
+        elif cluster_identifier:
+            # The database user is the IAM identity's (IAMR:<role-name>).
+            user, password = _get_cluster_credentials_with_iam(
+                session=session,
+                cluster_identifier=cluster_identifier,
+                db_name=db_name,
+                duration_seconds=duration_seconds,
+                step_name=step.type,
+            )
+        else:  # unreachable: exactly one target is checked above
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message="no Redshift target",
+            )
 
         state.derived[step.output["user"]] = user
         state.derived[step.output["password"]] = password
 
 
-def _render_optional(
-    step: TransformStep, state: PipelineState, key: str
-) -> Optional[Any]:
-    """Render an optional input, treating a missing key or an empty string as None."""
-    value = TemplateEngine.render(step.input.get(key, "{{ none }}"), state)
-    return None if value == "" else value
+def _render_str(step: TransformStep, state: PipelineState, key: str) -> Optional[str]:
+    """
+    Render an optional string input; a missing key or an empty string is None.
+    ``render_str``, not ``render``: these values reach boto3, which rejects an int, and
+    the native renderer turns an all-digit string (an account-ID external ID, a numeric
+    user or cluster name) into one.
+    """
+    if key not in step.input:
+        return None
+    return TemplateEngine.render_str(step.input[key], state) or None
+
+
+def _require_str(step: TransformStep, state: PipelineState, key: str) -> str:
+    """A required string input; the error names the key only, never the value."""
+    value = _render_str(step, state, key)
+    if value is None:
+        raise CtpPipelineError(
+            stage="transform_execute",
+            step_name=step.type,
+            message=f"'{key}' is required",
+        )
+    return value
 
 
 def _parse_duration_seconds(value: Optional[Any], step_name: str) -> Optional[int]:

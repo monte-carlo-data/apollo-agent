@@ -417,6 +417,16 @@ _RS_IAM_SERVERLESS = {
             "password": "fake-pwd",
             "auth_type": "",
         },
+        # Any other auth_type with a password connects with the password, as on main.
+        {
+            "host": "cluster.abc.eu-west-1.redshift.amazonaws.com",
+            "dbname": "analytics",
+            "user": "mc_user",
+            "password": "fake-pwd",
+            "auth_type": "Password",
+        },
+        {**_RS_IAM_PROVISIONED, "duration_seconds": 900},
+        {**_RS_IAM_PROVISIONED, "duration_seconds": "3600"},
     ],
     ids=[
         "iam-provisioned",
@@ -430,6 +440,9 @@ _RS_IAM_SERVERLESS = {
         "password-auth-type",
         "password-null-auth-type",
         "password-empty-auth-type",
+        "password-unknown-auth-type",
+        "duration-min-int",
+        "duration-max-string",
     ],
 )
 def test_redshift_iam_variants_valid(client, connect_args):
@@ -455,6 +468,25 @@ def test_redshift_iam_variants_valid(client, connect_args):
         },
         # Unknown auth_type.
         {**_RS_IAM_PROVISIONED, "auth_type": "kerberos"},
+        # iam connects as the agent's own role: a configured role is an error.
+        {
+            **_RS_IAM_PROVISIONED,
+            "assumable_role": "arn:aws:iam::000000000000:role/fake",
+        },
+        {
+            **{k: v for k, v in _RS_IAM_PROVISIONED.items() if k != "db_user"},
+            "assumable_role": "arn:aws:iam::000000000000:role/fake",
+        },
+        {**_RS_IAM_SERVERLESS, "assumable_role": "arn:aws:iam::000000000000:role/fake"},
+        # iam_assume_role needs the role.
+        {**_RS_IAM_PROVISIONED, "auth_type": "iam_assume_role"},
+        {**_RS_IAM_SERVERLESS, "auth_type": "iam_assume_role", "assumable_role": ""},
+        # duration_seconds is 900-3600, as an integer or its string form.
+        {**_RS_IAM_PROVISIONED, "duration_seconds": 1},
+        {**_RS_IAM_PROVISIONED, "duration_seconds": 99999},
+        {**_RS_IAM_PROVISIONED, "duration_seconds": "99999"},
+        {**_RS_IAM_PROVISIONED, "duration_seconds": "abc"},
+        {**_RS_IAM_PROVISIONED, "duration_seconds": True},
         # auth_type "password" without a password.
         {**_RS_IAM_PROVISIONED, "auth_type": "password"},
     ],
@@ -464,6 +496,16 @@ def test_redshift_iam_variants_valid(client, connect_args):
         "serverless-no-region",
         "provisioned-no-db-user-no-auth-type",
         "unknown-auth-type",
+        "iam-provisioned-with-role",
+        "iam-identity-with-role",
+        "iam-serverless-with-role",
+        "assume-role-without-role",
+        "assume-role-empty-role",
+        "duration-too-small",
+        "duration-too-large",
+        "duration-too-large-string",
+        "duration-not-a-number",
+        "duration-bool",
         "password-auth-type-no-password",
     ],
 )
