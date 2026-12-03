@@ -1,3 +1,4 @@
+import os
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -82,6 +83,17 @@ class TestAssumeRole(TestCase):
         self.assertTrue(kwargs["RoleSessionName"].startswith("mcd_"))
 
 
+# Fake static credentials: client construction resolves credentials, and without
+# these a runner with no AWS credentials would probe instance metadata.
+@patch.dict(
+    os.environ,
+    {
+        "AWS_ACCESS_KEY_ID": "fake-access-key",
+        "AWS_SECRET_ACCESS_KEY": "fake-secret-key",
+        "AWS_SESSION_TOKEN": "fake-session-token",
+        "AWS_EC2_METADATA_DISABLED": "true",
+    },
+)
 class TestGetStsClient(TestCase):
     def test_without_region_uses_the_default_client(self):
         with patch("apollo.integrations.aws.aws_utils.boto3.client") as mock_client:
