@@ -1,5 +1,9 @@
 # tests/ctp/test_transforms.py
+import time
+import traceback
 from unittest import TestCase
+
+import requests as req
 
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.transforms.registry import TransformRegistry
@@ -75,8 +79,6 @@ class TestTmpFileWriteTransform(TestCase):
         os.unlink(path)
 
     def test_missing_contents_raises(self):
-        from apollo.integrations.ctp.errors import CtpPipelineError
-
         state = PipelineState(raw={})
         step = TransformStep(
             type="tmp_file_write",
@@ -285,8 +287,6 @@ class TestOAuthTransform(TestCase):
 
     @patch("apollo.integrations.ctp.transforms.oauth.safe_request")
     def test_http_error_raises_ctp_error(self, mock_post):
-        import requests as req
-
         error_resp = MagicMock()
         error_resp.status_code = 401
         mock_post.return_value = error_resp
@@ -545,8 +545,6 @@ class TestGenerateJwtTransform(TestCase):
         self.assertEqual("secret-uuid", headers["kid"])
 
     def test_expiration_seconds_respected(self):
-        import time
-
         state = PipelineState(raw=_JWT_RAW)
         GenerateJwtTransform().execute(_make_jwt_step(expiration_seconds=10), state)
         token = state.derived["tableau_jwt"]
@@ -836,8 +834,6 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
     def test_aws_errors_do_not_leak_in_tracebacks(self, mock_boto3, mock_assume):
         # The factory logs failures with logger.exception: the formatted traceback,
         # chained causes included, must not carry AWS's message either.
-        import traceback
-
         no_user = {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"}
         serverless = {
             "workgroup_name": "fake-workgroup",
