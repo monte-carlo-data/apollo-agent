@@ -13,7 +13,7 @@ clickhouse-connect>=0.10.0  # cp314 wheels first shipped in 0.10.0 (YET-2254, az
 cryptography>=50.0.0  # CVE-2026-26007; >=48.0.1 for GHSA-537c-gmf6-5ccf (bundled OpenSSL OOB read, fixed in 48.0.1); >=49.0.0 for AIKIDO-2026-94131; >=50.0.0 for CVE-2026-69247 (CVE-2026-69249 needs only 49)
 databricks-sql-connector==4.8.0  # requires thrift>=0.24.0, which is what clears the thrift CVEs below; 4.2.5 held us at thrift 0.16.0 to match impyla's old pin. Default backend is still Thrift — the SEA/Rust kernel added in 4.3.0 is opt-in per connection (use_kernel=True) and we don't set it. 4.4.0 also raised the floor to Python 3.10 (we're on 3.13+) and started reporting cursor.rowcount for DML instead of a hardcoded -1. 4.2.6–4.7.x reject duplicate column names when concatenating Arrow results (databricks-sql-python#989); 4.8.0 fixes it, so don't go below 4.8.0
 databricks-sdk==0.39.0
-duckdb==1.5.3  # pinned to the exact version MotherDuck's server-side extension supports (it rejects both <1.5.3 and >1.5.3, e.g. 1.5.4)
+duckdb==2.0.1  # must be in the client range MotherDuck accepts (its duckdb-versions.json); 2.0.1 fixes CVE-2026-111497
 flask==3.1.3  # CVE-2026-27205: missing Vary: Cookie on some session accesses, fixed in 3.1.3
 flask-compress==1.14
 google-api-python-client==2.176.0  # Upgraded in VULN-620
