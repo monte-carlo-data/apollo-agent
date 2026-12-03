@@ -709,6 +709,12 @@ _FAKE_CREDENTIALS = {
     "Expiration": "2099-01-01T00:00:00Z",
 }
 
+_FAKE_IAM_IDENTITY_CREDENTIALS = {
+    "DbUser": "IAMR:fake-role",
+    "DbPassword": "fake-iam-identity-password",
+    "Expiration": "2099-01-01T00:00:00Z",
+}
+
 _FAKE_SERVERLESS_CREDENTIALS = {
     "dbUser": "IAMR:fake-role",
     "dbPassword": "fake-serverless-password",
@@ -757,6 +763,9 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
         """Mock the session's clients; returns (redshift, redshift-serverless)."""
         redshift = MagicMock()
         redshift.get_cluster_credentials.return_value = _FAKE_CREDENTIALS
+        redshift.get_cluster_credentials_with_iam.return_value = (
+            _FAKE_IAM_IDENTITY_CREDENTIALS
+        )
         serverless = MagicMock()
         serverless.get_credentials.return_value = _FAKE_SERVERLESS_CREDENTIALS
         mock_boto3.Session.return_value.client.side_effect = lambda service, **_: {
@@ -882,7 +891,59 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
         self.assertIn("exactly one", str(ctx.exception))
         self.assertNotIn("fake-workgroup", str(ctx.exception))
 
+    def test_cluster_without_db_user_uses_iam_identity(self, mock_boto3, mock_assume):
+        # With an IAM auth_type, no db_user means GetClusterCredentialsWithIAM: the
+        # database user is the IAM identity's (IAMR:<role-name>).
+        no_user = {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"}
+        for raw in (
+            {**no_user, "auth_type": "iam"},
+            {**_REDSHIFT_RAW, "db_user": "", "auth_type": "iam"},
+        ):
+            redshift, _ = self._mock_clients(mock_boto3)
+            state = self._execute(raw)
+            redshift.get_cluster_credentials_with_iam.assert_called_once_with(
+                ClusterIdentifier="fake-cluster", DbName="fakedb"
+            )
+            redshift.get_cluster_credentials.assert_not_called()
+            self.assertEqual("IAMR:fake-role", state.derived["federated_user"])
+            self.assertEqual(
+                "fake-iam-identity-password", state.derived["federated_password"]
+            )
+
+    def test_iam_identity_with_assumed_role_and_duration(self, mock_boto3, mock_assume):
+        mock_assume.return_value = _FAKE_ASSUMED
+        redshift, _ = self._mock_clients(mock_boto3)
+        raw = {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"}
+        self._execute(
+            {
+                **raw,
+                "auth_type": "iam_assume_role",
+                "assumable_role": _FAKE_ROLE,
+                "duration_seconds": 1200,
+            }
+        )
+        mock_assume.assert_called_once()
+        redshift.get_cluster_credentials_with_iam.assert_called_once_with(
+            ClusterIdentifier="fake-cluster", DbName="fakedb", DurationSeconds=1200
+        )
+
+    def test_iam_identity_error_without_leaking(self, mock_boto3, mock_assume):
+        redshift, _ = self._mock_clients(mock_boto3)
+        redshift.get_cluster_credentials_with_iam.side_effect = _client_error(
+            "AccessDenied", "GetClusterCredentialsWithIAM"
+        )
+        raw = {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"}
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._execute({**raw, "auth_type": "iam"})
+        error_str = str(ctx.exception)
+        self.assertIn(
+            "redshift:GetClusterCredentialsWithIAM failed: AccessDenied", error_str
+        )
+        for secret in ("fakedb", "fake-cluster", _FAKE_ROLE):
+            self.assertNotIn(secret, error_str)
+
     def test_missing_db_user_for_cluster_raises(self, mock_boto3, mock_assume):
+        # Without auth_type (custom CTP configs) db_user stays required.
         for raw in (
             {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"},
             {**_REDSHIFT_RAW, "db_user": ""},
