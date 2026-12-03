@@ -131,6 +131,10 @@ class TestRedshiftCtpIam(TestCase):
             "DbUser": "IAM:fake_db_user",
             "DbPassword": "fake-temp-password",
         }
+        self.redshift.get_cluster_credentials_with_iam.return_value = {
+            "DbUser": "IAMR:fake-role",
+            "DbPassword": "fake-iam-identity-password",
+        }
         self.serverless = MagicMock()
         self.serverless.get_credentials.return_value = {
             "dbUser": "IAMR:fake-role",
@@ -164,6 +168,27 @@ class TestRedshiftCtpIam(TestCase):
         # IAM-only inputs are not passed to psycopg2.
         for key in ("auth_type", "db_user", "aws_region", "cluster_identifier"):
             self.assertNotIn(key, result)
+
+    def test_iam_provisioned_without_db_user(self):
+        # db_user is optional (C4): the IAM identity becomes the database user.
+        for auth_type, extra in (
+            ("iam", {}),
+            ("iam_assume_role", {"assumable_role": _FAKE_ROLE}),
+        ):
+            self.redshift.reset_mock()
+            connect_args = {k: v for k, v in _IAM_PROVISIONED.items() if k != "db_user"}
+            result = self._resolve({**connect_args, "auth_type": auth_type, **extra})
+            self.redshift.get_cluster_credentials_with_iam.assert_called_once_with(
+                ClusterIdentifier="fake-cluster", DbName="fakedb"
+            )
+            self.redshift.get_cluster_credentials.assert_not_called()
+            self.assertEqual("IAMR:fake-role", result["user"])
+            self.assertEqual("fake-iam-identity-password", result["password"])
+
+    def test_iam_provisioned_with_db_user_unchanged(self):
+        self._resolve(_IAM_PROVISIONED)
+        self.redshift.get_cluster_credentials.assert_called_once()
+        self.redshift.get_cluster_credentials_with_iam.assert_not_called()
 
     def test_iam_serverless(self):
         result = self._resolve(_IAM_SERVERLESS)

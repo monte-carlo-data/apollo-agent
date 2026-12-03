@@ -387,6 +387,9 @@ _RS_IAM_SERVERLESS = {
             "auth_type": "iam_assume_role",
             "assumable_role": "arn:aws:iam::000000000000:role/fake-role",
         },
+        # Provisioned without db_user: the IAM identity is the database user.
+        {k: v for k, v in _RS_IAM_PROVISIONED.items() if k != "db_user"},
+        {**_RS_IAM_PROVISIONED, "db_user": ""},
         # Serverless may carry a db_user; it is ignored.
         {**_RS_IAM_SERVERLESS, "db_user": "mc_user"},
         # Connect timeout / keepalive keys are accepted as unknown keys.
@@ -405,6 +408,8 @@ _RS_IAM_SERVERLESS = {
         "iam-serverless",
         "assume-role-provisioned",
         "assume-role-serverless",
+        "provisioned-no-db-user",
+        "provisioned-empty-db-user",
         "serverless-db-user",
         "timeouts",
         "password-auth-type",
@@ -425,8 +430,12 @@ def test_redshift_iam_variants_valid(client, connect_args):
         {k: v for k, v in _RS_IAM_SERVERLESS.items() if k != "auth_type"},
         # Serverless needs a region.
         {k: v for k, v in _RS_IAM_SERVERLESS.items() if k != "aws_region"},
-        # Provisioned IAM needs db_user.
-        {k: v for k, v in _RS_IAM_PROVISIONED.items() if k != "db_user"},
+        # Without auth_type (custom CTP configs) provisioned IAM needs db_user.
+        {
+            k: v
+            for k, v in _RS_IAM_PROVISIONED.items()
+            if k not in ("db_user", "auth_type")
+        },
         # Unknown auth_type.
         {**_RS_IAM_PROVISIONED, "auth_type": "kerberos"},
         # auth_type "password" without a password.
@@ -436,7 +445,7 @@ def test_redshift_iam_variants_valid(client, connect_args):
         "cluster-and-workgroup",
         "serverless-no-auth-type",
         "serverless-no-region",
-        "provisioned-no-db-user",
+        "provisioned-no-db-user-no-auth-type",
         "unknown-auth-type",
         "password-auth-type-no-password",
     ],
