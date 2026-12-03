@@ -28,8 +28,11 @@ class ResolveRedshiftCredentialsTransform(Transform):
     Resolves temporary Redshift credentials with IAM and stores the short-lived database
     user and password in ``state.derived`` under the keys named by ``step.output``.
 
-    - Provisioned cluster (``cluster_identifier``): ``redshift:GetClusterCredentials``
-      for ``db_user``.
+    - Provisioned cluster (``cluster_identifier``) with ``db_user``:
+      ``redshift:GetClusterCredentials`` for that existing database user.
+    - Provisioned cluster without ``db_user`` (only with an IAM ``auth_type``):
+      ``redshift:GetClusterCredentialsWithIAM``; the database user is derived by AWS from
+      the calling IAM identity (``IAMR:<role-name>``) and created on first login.
     - Redshift Serverless (``workgroup_name``): ``redshift-serverless:GetCredentials``;
       the database user is derived by AWS from the calling IAM identity, ``db_user`` is
       ignored.
@@ -47,8 +50,8 @@ class ResolveRedshiftCredentialsTransform(Transform):
       - ``cluster_identifier``: Provisioned cluster identifier (exactly one of this and
                                 ``workgroup_name``)
       - ``workgroup_name``:     Redshift Serverless workgroup name
-      - ``db_user``:            Database user to get credentials for (required with
-                                ``cluster_identifier``)
+      - ``db_user``:            Database user to get credentials for (provisioned; optional
+                                with an IAM ``auth_type``, required without one)
       - ``auth_type``:          ``iam`` or ``iam_assume_role`` (optional)
       - ``assumable_role``:     ARN of an IAM role to assume before calling Redshift (optional)
       - ``external_id``:        External ID for role assumption (optional)
@@ -96,12 +99,6 @@ class ResolveRedshiftCredentialsTransform(Transform):
                 message="exactly one of 'cluster_identifier' (provisioned cluster) or "
                 "'workgroup_name' (Redshift Serverless) is required",
             )
-        if cluster_identifier and not db_user:
-            raise CtpPipelineError(
-                stage="transform_execute",
-                step_name=step.type,
-                message="'db_user' is required with 'cluster_identifier'",
-            )
         if auth_type is not None and auth_type not in IAM_AUTH_TYPES:
             raise CtpPipelineError(
                 stage="transform_execute",
@@ -117,6 +114,13 @@ class ResolveRedshiftCredentialsTransform(Transform):
                 step_name=step.type,
                 message=f"'assumable_role' is required with auth_type "
                 f"'{AUTH_TYPE_IAM_ASSUME_ROLE}'",
+            )
+        if cluster_identifier and not db_user and auth_type is None:
+            # Custom CTP configs (no auth_type) keep requiring an explicit user.
+            raise CtpPipelineError(
+                stage="transform_execute",
+                step_name=step.type,
+                message="'db_user' is required with 'cluster_identifier'",
             )
 
         session = _create_session(
@@ -138,16 +142,25 @@ class ResolveRedshiftCredentialsTransform(Transform):
                 step_name=step.type,
             )
         else:
-            # Checked above: a cluster always comes with a db_user.
-            assert cluster_identifier and db_user
-            user, password = _get_cluster_credentials(
-                session=session,
-                cluster_identifier=cluster_identifier,
-                db_user=db_user,
-                db_name=db_name,
-                duration_seconds=duration_seconds,
-                step_name=step.type,
-            )
+            assert cluster_identifier  # exactly one target, checked above
+            if db_user:
+                user, password = _get_cluster_credentials(
+                    session=session,
+                    cluster_identifier=cluster_identifier,
+                    db_user=db_user,
+                    db_name=db_name,
+                    duration_seconds=duration_seconds,
+                    step_name=step.type,
+                )
+            else:
+                # The database user is the IAM identity's (IAMR:<role-name>).
+                user, password = _get_cluster_credentials_with_iam(
+                    session=session,
+                    cluster_identifier=cluster_identifier,
+                    db_name=db_name,
+                    duration_seconds=duration_seconds,
+                    step_name=step.type,
+                )
 
         state.derived[step.output["user"]] = user
         state.derived[step.output["password"]] = password
@@ -254,6 +267,32 @@ def _get_cluster_credentials(
         response = client.get_cluster_credentials(**params)
     except Exception as exc:
         raise _aws_error("redshift:GetClusterCredentials", exc, step_name) from exc
+    return response["DbUser"], response["DbPassword"]
+
+
+def _get_cluster_credentials_with_iam(
+    session: boto3.Session,
+    cluster_identifier: str,
+    db_name: str,
+    duration_seconds: Optional[int],
+    step_name: str,
+) -> tuple[str, str]:
+    params: dict[str, Any] = {
+        "ClusterIdentifier": cluster_identifier,
+        "DbName": db_name,
+    }
+    if duration_seconds is not None:
+        params["DurationSeconds"] = duration_seconds
+    try:
+        client = session.client(
+            "redshift",
+            config=get_boto_config(connect_timeout=_AWS_CONNECT_TIMEOUT_SECONDS),
+        )
+        response = client.get_cluster_credentials_with_iam(**params)
+    except Exception as exc:
+        raise _aws_error(
+            "redshift:GetClusterCredentialsWithIAM", exc, step_name
+        ) from exc
     return response["DbUser"], response["DbPassword"]
 
 

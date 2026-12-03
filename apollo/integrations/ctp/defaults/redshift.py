@@ -66,7 +66,7 @@ _REDSHIFT_IAM_CONNECT_ARGS = {
     "duration_seconds": {"type": ["string", "integer"]},
 }
 
-# Redshift self-hosted credentials schema. Three variants, expressed as
+# Redshift self-hosted credentials schema. Four variants, expressed as
 # ``oneof_schema`` (see snowflake.py for the canonical pattern):
 #   1. Password auth: username + static password (auth_type absent or "password").
 #   2. IAM auth, provisioned cluster: the agent mints temporary credentials via
@@ -74,7 +74,10 @@ _REDSHIFT_IAM_CONNECT_ARGS = {
 #      carries cluster_identifier / db_user / aws_region instead. With auth_type
 #      "iam" / "iam_assume_role" the default CTP resolves them; without auth_type a
 #      custom CTP config (Connection Auth Rules) does. See SUP-532.
-#   3. IAM auth, Redshift Serverless: redshift-serverless:GetCredentials for
+#   3. IAM auth, provisioned cluster without db_user: redshift:GetClusterCredentialsWithIAM;
+#      the database user is derived from the IAM identity (IAMR:<role-name>). auth_type
+#      required; db_user absent or empty, so this never overlaps variant 2.
+#   4. IAM auth, Redshift Serverless: redshift-serverless:GetCredentials for
 #      workgroup_name (auth_type required; db_user is derived from the IAM identity).
 # "iam_assume_role" additionally needs assumable_role; that is checked when the
 # credentials are resolved (cerberus can't make a field required by another's value).
@@ -103,6 +106,23 @@ REDSHIFT_CREDENTIALS_SCHEMA = {
                     "empty": False,
                 },
                 "db_user": {"type": "string", "required": True, "empty": False},
+            },
+            # IAM auth, provisioned cluster, IAM identity as the database user
+            # (GetClusterCredentialsWithIAM).
+            {
+                **_REDSHIFT_COMMON_CONNECT_ARGS,
+                **_REDSHIFT_IAM_CONNECT_ARGS,
+                "auth_type": {
+                    "type": "string",
+                    "required": True,
+                    "allowed": list(IAM_AUTH_TYPES),
+                },
+                "cluster_identifier": {
+                    "type": "string",
+                    "required": True,
+                    "empty": False,
+                },
+                "db_user": {"type": "string", "nullable": True, "maxlength": 0},
             },
             # IAM auth, Redshift Serverless (redshift-serverless:GetCredentials).
             {
