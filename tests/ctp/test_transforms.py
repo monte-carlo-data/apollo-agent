@@ -833,6 +833,43 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
         config = mock_boto3.Session.return_value.client.call_args.kwargs["config"]
         self.assertEqual(10, config.connect_timeout)
 
+    def test_aws_errors_do_not_leak_in_tracebacks(self, mock_boto3, mock_assume):
+        # The factory logs failures with logger.exception: the formatted traceback,
+        # chained causes included, must not carry AWS's message either.
+        import traceback
+
+        no_user = {k: v for k, v in _REDSHIFT_RAW.items() if k != "db_user"}
+        serverless = {
+            "workgroup_name": "fake-workgroup",
+            "db_name": "fakedb",
+            "aws_region": "us-east-1",
+        }
+        cases = (
+            ("get_cluster_credentials", _REDSHIFT_RAW),
+            ("get_cluster_credentials_with_iam", {**no_user, "auth_type": "iam"}),
+            ("get_credentials", serverless),
+            ("assume_role", {**_REDSHIFT_RAW, "assumable_role": _FAKE_ROLE}),
+        )
+        for operation, raw in cases:
+            mock_boto3.reset_mock()
+            mock_assume.reset_mock()
+            redshift, serverless_client = self._mock_clients(mock_boto3)
+            mock_assume.return_value = _FAKE_ASSUMED
+            error = _client_error("AccessDenied", operation)
+            if operation == "assume_role":
+                mock_assume.side_effect = error
+            elif operation == "get_credentials":
+                serverless_client.get_credentials.side_effect = error
+            else:
+                getattr(redshift, operation).side_effect = error
+            with self.assertRaises(CtpPipelineError) as ctx:
+                self._execute(raw)
+            formatted = "".join(traceback.format_exception(ctx.exception))
+            self.assertIn("AccessDenied", formatted, operation)
+            for secret in (_FAKE_ROLE, "fake_db_user", "is not authorized"):
+                self.assertNotIn(secret, formatted, operation)
+            mock_assume.side_effect = None
+
     def test_api_error_raises_ctp_error_without_leaking(self, mock_boto3, mock_assume):
         redshift, _ = self._mock_clients(mock_boto3)
         redshift.get_cluster_credentials.side_effect = _client_error(

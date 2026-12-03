@@ -204,6 +204,10 @@ def _error_code(exc: Exception) -> str:
 
 
 def _aws_error(action: str, exc: Exception, step_name: str) -> CtpPipelineError:
+    """
+    Callers raise this ``from None``: AWS error messages echo the role ARN, database
+    user and cluster, and a chained cause would print them in logged tracebacks.
+    """
     code = _error_code(exc)
     hint = _ACCESS_DENIED_HINT if "AccessDenied" in code else ""
     return CtpPipelineError(
@@ -235,7 +239,7 @@ def _create_session(
             region_name=aws_region if regional_sts else None,
         )
     except Exception as exc:
-        raise _aws_error("sts:AssumeRole", exc, step_name) from exc
+        raise _aws_error("sts:AssumeRole", exc, step_name) from None
     return boto3.Session(
         aws_access_key_id=assumed.access_key_id,
         aws_secret_access_key=assumed.secret_key,
@@ -266,7 +270,7 @@ def _get_cluster_credentials(
         )
         response = client.get_cluster_credentials(**params)
     except Exception as exc:
-        raise _aws_error("redshift:GetClusterCredentials", exc, step_name) from exc
+        raise _aws_error("redshift:GetClusterCredentials", exc, step_name) from None
     return response["DbUser"], response["DbPassword"]
 
 
@@ -292,7 +296,7 @@ def _get_cluster_credentials_with_iam(
     except Exception as exc:
         raise _aws_error(
             "redshift:GetClusterCredentialsWithIAM", exc, step_name
-        ) from exc
+        ) from None
     return response["DbUser"], response["DbPassword"]
 
 
@@ -313,7 +317,7 @@ def _get_serverless_credentials(
         )
         response = client.get_credentials(**params)
     except Exception as exc:
-        raise _aws_error("redshift-serverless:GetCredentials", exc, step_name) from exc
+        raise _aws_error("redshift-serverless:GetCredentials", exc, step_name) from None
     return response["dbUser"], response["dbPassword"]
 
 

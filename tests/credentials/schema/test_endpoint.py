@@ -402,6 +402,21 @@ _RS_IAM_SERVERLESS = {
             "password": "fake-pwd",
             "auth_type": "password",
         },
+        # A null or empty auth_type means password auth, as in the default CTP.
+        {
+            "host": "cluster.abc.eu-west-1.redshift.amazonaws.com",
+            "dbname": "analytics",
+            "user": "mc_user",
+            "password": "fake-pwd",
+            "auth_type": None,
+        },
+        {
+            "host": "cluster.abc.eu-west-1.redshift.amazonaws.com",
+            "dbname": "analytics",
+            "user": "mc_user",
+            "password": "fake-pwd",
+            "auth_type": "",
+        },
     ],
     ids=[
         "iam-provisioned",
@@ -413,6 +428,8 @@ _RS_IAM_SERVERLESS = {
         "serverless-db-user",
         "timeouts",
         "password-auth-type",
+        "password-null-auth-type",
+        "password-empty-auth-type",
     ],
 )
 def test_redshift_iam_variants_valid(client, connect_args):

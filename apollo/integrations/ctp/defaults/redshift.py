@@ -91,7 +91,12 @@ REDSHIFT_CREDENTIALS_SCHEMA = {
             # Password auth.
             {
                 **_REDSHIFT_COMMON_CONNECT_ARGS,
-                "auth_type": {"type": "string", "allowed": ["password"]},
+                # Null or empty means password, as in the default CTP's step gate.
+                "auth_type": {
+                    "type": "string",
+                    "nullable": True,
+                    "allowed": ["password", ""],
+                },
                 "password": {"type": "string", "required": True, "empty": False},
             },
             # IAM auth, provisioned cluster (GetClusterCredentials). No static
