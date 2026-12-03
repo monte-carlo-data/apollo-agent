@@ -266,6 +266,53 @@ class TestRedshiftCtpIam(TestCase):
             self.assertIn("unsupported 'auth_type'", str(ctx.exception))
         self.mock_boto3.Session.assert_not_called()
 
+    def test_unknown_auth_type_with_password_resolves_as_on_main(self):
+        # main ignored auth_type, so a password payload with any other value connected
+        # with its password; keep that (the collector itself only sends known values).
+        result = self._resolve(
+            {
+                "host": "h",
+                "dbname": "d",
+                "user": "u",
+                "password": "fake-pw",
+                "auth_type": "Password",
+            }
+        )
+        self.assertEqual("fake-pw", result["password"])
+        self.assertEqual("u", result["user"])
+        self.mock_boto3.Session.assert_not_called()
+
+    def test_unknown_auth_type_without_password_names_auth_type(self):
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._resolve({"host": "h", "dbname": "d", "auth_type": "Password"})
+        self.assertIn("unsupported 'auth_type'", str(ctx.exception))
+
+    def test_iam_with_assumable_role_is_rejected(self):
+        with self.assertRaises(CtpPipelineError) as ctx:
+            self._resolve({**_IAM_PROVISIONED, "assumable_role": _FAKE_ROLE})
+        self.assertIn("assumable_role", str(ctx.exception))
+        self.mock_boto3.Session.assert_not_called()
+        self.mock_assume.assert_not_called()
+
+    def test_all_digit_values_reach_aws_as_strings(self):
+        self._resolve(
+            {
+                **_IAM_PROVISIONED,
+                "auth_type": "iam_assume_role",
+                "assumable_role": _FAKE_ROLE,
+                "external_id": "123456789012",
+                "db_user": "12345",
+                "cluster_identifier": "67890",
+                "dbname": "2024",
+            }
+        )
+        self.assertEqual(
+            "123456789012", self.mock_assume.call_args.kwargs["external_id"]
+        )
+        self.redshift.get_cluster_credentials.assert_called_once_with(
+            DbUser="12345", DbName="2024", ClusterIdentifier="67890"
+        )
+
     def test_null_or_empty_auth_type_uses_static_password(self):
         for auth_type in (None, ""):
             result = self._resolve(

@@ -1,4 +1,4 @@
-from typing import NotRequired, Required, TypedDict
+from typing import Any, Callable, NotRequired, Required, TypedDict
 
 from apollo.credentials.schema.common import SSL_OPTIONS_FIELD
 from apollo.integrations.ctp.models import CtpConfig, MapperConfig, TransformStep
@@ -58,31 +58,89 @@ _REDSHIFT_COMMON_CONNECT_ARGS = {
     "ssl_mode": {"type": "string"},
 }
 
-# IAM fields shared by the provisioned and serverless IAM variants.
-_REDSHIFT_IAM_CONNECT_ARGS = {
-    "aws_region": {"type": "string", "required": True, "empty": False},
-    "assumable_role": {"type": "string"},
-    "external_id": {"type": "string"},
-    "duration_seconds": {"type": ["string", "integer"]},
+
+def _check_duration_seconds(field: str, value: Any, error: Callable) -> None:
+    """900-3600, as an integer or its string form. Cerberus' min/max skip strings."""
+    if isinstance(value, bool):
+        error(field, "must be an integer between 900 and 3600")
+        return
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        error(field, "must be an integer between 900 and 3600")
+        return
+    if not 900 <= seconds <= 3600:
+        error(field, "must be between 900 and 3600")
+
+
+_DURATION_SECONDS_FIELD = {
+    "type": ["string", "integer"],
+    "check_with": _check_duration_seconds,
 }
 
-# Redshift self-hosted credentials schema. Four variants, expressed as
-# ``oneof_schema`` (see snowflake.py for the canonical pattern):
-#   1. Password auth: username + static password (auth_type absent or "password").
-#   2. IAM auth, provisioned cluster: the agent mints temporary credentials via
-#      redshift:GetClusterCredentials, so there is NO static password; the request
-#      carries cluster_identifier / db_user / aws_region instead. With auth_type
-#      "iam" / "iam_assume_role" the default CTP resolves them; without auth_type a
-#      custom CTP config (Connection Auth Rules) does. See SUP-532.
-#   3. IAM auth, provisioned cluster without db_user: redshift:GetClusterCredentialsWithIAM;
-#      the database user is derived from the IAM identity (IAMR:<role-name>). auth_type
-#      required; db_user absent or empty, so this never overlaps variant 2.
-#   4. IAM auth, Redshift Serverless: redshift-serverless:GetCredentials for
-#      workgroup_name (auth_type required; db_user is derived from the IAM identity).
-# "iam_assume_role" additionally needs assumable_role; that is checked when the
-# credentials are resolved (cerberus can't make a field required by another's value).
+# The IAM targets, by the credentials call the agent makes.
+_REDSHIFT_IAM_TARGETS = {
+    # Provisioned cluster with an existing database user: GetClusterCredentials.
+    "provisioned_db_user": {
+        "cluster_identifier": {"type": "string", "required": True, "empty": False},
+        "db_user": {"type": "string", "required": True, "empty": False},
+    },
+    # Provisioned cluster, IAM identity as the database user (IAMR:<role-name>):
+    # GetClusterCredentialsWithIAM. db_user absent or empty, so this never overlaps
+    # the variant above.
+    "provisioned_iam_identity": {
+        "cluster_identifier": {"type": "string", "required": True, "empty": False},
+        "db_user": {"type": "string", "nullable": True, "maxlength": 0},
+    },
+    # Redshift Serverless: redshift-serverless:GetCredentials (db_user is ignored).
+    "serverless": {
+        "workgroup_name": {"type": "string", "required": True, "empty": False},
+        "db_user": {"type": "string", "nullable": True},
+    },
+}
+
+# The IAM fields by auth_type. "iam" connects as the agent's own role, so a role in
+# the request is an error (it would silently stop being used); "iam_assume_role"
+# needs one. external_id is ignored with "iam".
+_REDSHIFT_IAM_MODES = {
+    "iam": {
+        "assumable_role": {"type": "string", "nullable": True, "maxlength": 0},
+        "external_id": {"type": "string", "nullable": True},
+    },
+    "iam_assume_role": {
+        "assumable_role": {"type": "string", "required": True, "empty": False},
+        "external_id": {"type": "string", "nullable": True},
+    },
+}
+
+_REDSHIFT_IAM_VARIANTS = [
+    {
+        **_REDSHIFT_COMMON_CONNECT_ARGS,
+        "auth_type": {"type": "string", "required": True, "allowed": [auth_type]},
+        "aws_region": {"type": "string", "required": True, "empty": False},
+        "duration_seconds": _DURATION_SECONDS_FIELD,
+        **mode_fields,
+        **target_fields,
+    }
+    for auth_type, mode_fields in _REDSHIFT_IAM_MODES.items()
+    for target_fields in _REDSHIFT_IAM_TARGETS.values()
+]
+
+# Redshift self-hosted credentials schema, expressed as ``oneof_schema`` variants
+# (see snowflake.py for the canonical pattern):
+#   - Password auth: username + static password. auth_type absent, null, empty,
+#     "password", or any value other than the IAM ones (the default CTP connects
+#     with the password then, as before IAM support).
+#   - Custom CTP config IAM auth (Connection Auth Rules, no auth_type): the agent
+#     mints temporary credentials with GetClusterCredentials for cluster_identifier /
+#     db_user / aws_region, optionally assuming assumable_role. See SUP-532.
+#   - Default-CTP IAM auth: one variant per auth_type ("iam", "iam_assume_role") and
+#     target (provisioned with db_user, provisioned with the IAM identity as the
+#     user, Serverless), so the validate endpoint reports what the agent would reject
+#     at connect time.
 # Cerberus picks the matching variant; zero matches (no auth field) or more
-# than one (ambiguous) fails with a diagnostic listing every candidate.
+# than one (ambiguous, e.g. both cluster_identifier and workgroup_name) fails with a
+# diagnostic listing every candidate.
 REDSHIFT_CREDENTIALS_SCHEMA = {
     "connect_args": {
         "type": "dict",
@@ -91,56 +149,29 @@ REDSHIFT_CREDENTIALS_SCHEMA = {
             # Password auth.
             {
                 **_REDSHIFT_COMMON_CONNECT_ARGS,
-                # Null or empty means password, as in the default CTP's step gate.
                 "auth_type": {
                     "type": "string",
                     "nullable": True,
-                    "allowed": ["password", ""],
+                    "forbidden": list(IAM_AUTH_TYPES),
                 },
                 "password": {"type": "string", "required": True, "empty": False},
             },
-            # IAM auth, provisioned cluster (GetClusterCredentials). No static
-            # password; temporary DbUser/DbPassword are resolved at connect time.
+            # Custom CTP config IAM auth (no auth_type).
             {
                 **_REDSHIFT_COMMON_CONNECT_ARGS,
-                **_REDSHIFT_IAM_CONNECT_ARGS,
-                "auth_type": {"type": "string", "allowed": list(IAM_AUTH_TYPES)},
+                "auth_type": {"type": "string", "nullable": True, "allowed": [""]},
                 "cluster_identifier": {
                     "type": "string",
                     "required": True,
                     "empty": False,
                 },
                 "db_user": {"type": "string", "required": True, "empty": False},
+                "aws_region": {"type": "string", "required": True, "empty": False},
+                "assumable_role": {"type": "string"},
+                "external_id": {"type": "string"},
+                "duration_seconds": _DURATION_SECONDS_FIELD,
             },
-            # IAM auth, provisioned cluster, IAM identity as the database user
-            # (GetClusterCredentialsWithIAM).
-            {
-                **_REDSHIFT_COMMON_CONNECT_ARGS,
-                **_REDSHIFT_IAM_CONNECT_ARGS,
-                "auth_type": {
-                    "type": "string",
-                    "required": True,
-                    "allowed": list(IAM_AUTH_TYPES),
-                },
-                "cluster_identifier": {
-                    "type": "string",
-                    "required": True,
-                    "empty": False,
-                },
-                "db_user": {"type": "string", "nullable": True, "maxlength": 0},
-            },
-            # IAM auth, Redshift Serverless (redshift-serverless:GetCredentials).
-            {
-                **_REDSHIFT_COMMON_CONNECT_ARGS,
-                **_REDSHIFT_IAM_CONNECT_ARGS,
-                "auth_type": {
-                    "type": "string",
-                    "required": True,
-                    "allowed": list(IAM_AUTH_TYPES),
-                },
-                "workgroup_name": {"type": "string", "required": True, "empty": False},
-                "db_user": {"type": "string"},
-            },
+            *_REDSHIFT_IAM_VARIANTS,
         ],
     },
     "ssl_options": SSL_OPTIONS_FIELD,
@@ -167,14 +198,16 @@ REDSHIFT_DEFAULT_CTP = CtpConfig(
         ),
         # IAM auth (YET-3860): mint a temporary user/password with the agent's own
         # identity (iam) or an assumed role (iam_assume_role). Requests without
-        # auth_type (older collectors) or with auth_type "password" skip this step
-        # and keep the static password path below unchanged. Any other auth_type runs
-        # the step, which rejects it with a clear error instead of a missing password.
+        # auth_type (older collectors), with a null/empty one, or with "password"
+        # skip this step and keep the static password path below unchanged. Any other
+        # value runs the step, which rejects it with a clear error, unless the request
+        # carries a password: then it connects with it, as before this change.
         TransformStep(
             type="resolve_redshift_credentials",
-            # An empty or null auth_type is treated as absent (password), per C1.
             when="raw.auth_type is defined and raw.auth_type"
-            " and raw.auth_type != 'password'",
+            " and raw.auth_type != 'password'"
+            " and (raw.auth_type in " + repr(IAM_AUTH_TYPES) + ""
+            " or raw.password is not defined or not raw.password)",
             input={
                 "auth_type": "{{ raw.auth_type }}",
                 "cluster_identifier": "{{ raw.cluster_identifier | default(none) }}",
