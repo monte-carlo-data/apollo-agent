@@ -31,6 +31,28 @@ class SqlServerOdbcArgs(TypedDict):
     kerberos: NotRequired[dict]
 
 
+# Driver 18 accepts mandatory/optional for Encrypt and the usual boolean spellings for
+# both flags; Driver 17's documentation only promises yes/no. Normalizing to yes/no means
+# a JSON boolean or a copied Encrypt=True reaches either driver in a form it documents.
+_ODBC_TRUE = "['true', 'yes', '1', 'mandatory']"
+_ODBC_FALSE = "['false', 'no', '0', 'optional']"
+
+
+def _odbc_flag(field: str, odbc_name: str) -> str:
+    """Template for an ODBC flag the customer may spell either way.
+
+    Anything outside the lists above is passed through verbatim, so Encrypt="strict"
+    (Driver 18 only) reaches the driver and is rejected by it rather than here.
+    """
+    return (
+        f"{{% set value = raw.{field} | default(raw.{odbc_name} | default(none)) %}}"
+        "{% set text = value | string | lower %}"
+        "{{ none if value is none"
+        f" else ('yes' if text in {_ODBC_TRUE}"
+        f" else ('no' if text in {_ODBC_FALSE} else value))" + " }}"
+    )
+
+
 _SQL_SERVER_BASE_FIELD_MAP = {
     "DRIVER": "{ODBC Driver 17 for SQL Server}",
     # SERVER combines host and port in ODBC native format: tcp:{host},{port}
@@ -46,6 +68,15 @@ _SQL_SERVER_BASE_FIELD_MAP = {
     # dropped back to the 840s default that happens to match on each side.
     "query_timeout_in_seconds": (
         "{{ raw.query_timeout_in_seconds | default(raw.query_timeout | default(none)) }}"
+    ),
+    # TLS. Emitted only when the customer sets them, so a connection that omits both
+    # keeps the driver's own defaults (Driver 17: Encrypt=no) exactly as before. Needed
+    # on the Windows-auth path in particular: it requires connect_args as a dict, and a
+    # dict only ever carries what this field map emits — a hand-written ODBC string,
+    # where these could be set directly, skips the kerberos step entirely.
+    "Encrypt": _odbc_flag("encrypt", "Encrypt"),
+    "TrustServerCertificate": _odbc_flag(
+        "trust_server_certificate", "TrustServerCertificate"
     ),
 }
 
@@ -161,7 +192,23 @@ MS_FABRIC_DEFAULT_CTP = CtpConfig(
 # informatica_v2 precedent. Without this the kerberos form would be rejected outright,
 # because the sql form requires user and password -- and the self-hosted credential JSON
 # is exactly how a Windows-auth connection is configured.
+# Both spellings are accepted: the rest of this credential is snake_case, but these two
+# are copied from ODBC connection strings often enough to be worth taking as written.
+# Declared (rather than left to allow_unknown) so the type is checked and the field is
+# visible to anyone reading the schema for what a credential may carry. Integers are
+# admitted because the mapper normalizes 1/0 like any other spelling; a value none of
+# the spellings cover reaches the driver whatever its type, and the driver rejects it.
+_ODBC_FLAG_TYPES = ["boolean", "string", "integer"]
+
+_ODBC_TLS_FIELDS = {
+    "encrypt": {"type": _ODBC_FLAG_TYPES},
+    "Encrypt": {"type": _ODBC_FLAG_TYPES},
+    "trust_server_certificate": {"type": _ODBC_FLAG_TYPES},
+    "TrustServerCertificate": {"type": _ODBC_FLAG_TYPES},
+}
+
 _SQL_SERVER_HOST_FIELDS = {
+    **_ODBC_TLS_FIELDS,
     "host": {"type": "string", "required": True, "empty": False},
     # Both types: the collector types port as a string (PluginConnectionSchema.port is
     # Optional[str]) while a customer hand-writing self-hosted JSON writes an integer.
@@ -212,6 +259,7 @@ _SQL_SERVER_CONNECT_ARGS_DICT_SCHEMA = {
 _AZURE_SQL_CONNECT_ARGS_DICT_SCHEMA = {
     "type": "dict",
     "schema": {
+        **_ODBC_TLS_FIELDS,
         "host": {"type": "string", "required": True, "empty": False},
         "port": {"type": "integer"},
         "user": {"type": "string", "required": True, "empty": False},
