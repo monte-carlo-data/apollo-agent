@@ -195,12 +195,16 @@ MS_FABRIC_DEFAULT_CTP = CtpConfig(
 # Both spellings are accepted: the rest of this credential is snake_case, but these two
 # are copied from ODBC connection strings often enough to be worth taking as written.
 # Declared (rather than left to allow_unknown) so the type is checked and the field is
-# visible to anyone reading the schema for what a credential may carry.
+# visible to anyone reading the schema for what a credential may carry. Integers are
+# admitted because the mapper normalizes 1/0 like any other spelling; a value none of
+# the spellings cover reaches the driver whatever its type, and the driver rejects it.
+_ODBC_FLAG_TYPES = ["boolean", "string", "integer"]
+
 _ODBC_TLS_FIELDS = {
-    "encrypt": {"type": ["boolean", "string"]},
-    "Encrypt": {"type": ["boolean", "string"]},
-    "trust_server_certificate": {"type": ["boolean", "string"]},
-    "TrustServerCertificate": {"type": ["boolean", "string"]},
+    "encrypt": {"type": _ODBC_FLAG_TYPES},
+    "Encrypt": {"type": _ODBC_FLAG_TYPES},
+    "trust_server_certificate": {"type": _ODBC_FLAG_TYPES},
+    "TrustServerCertificate": {"type": _ODBC_FLAG_TYPES},
 }
 
 _SQL_SERVER_HOST_FIELDS = {

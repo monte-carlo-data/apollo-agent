@@ -28,6 +28,23 @@ _ALL_CONFIGS = [
 ]
 
 
+# Every spelling the mapper normalizes, and what it emits. Shared with the credential
+# schema tests, so a value the mapper handles cannot be one the schema rejects.
+_TLS_FLAG_NORMALIZATION = [
+    (True, "yes"),
+    (False, "no"),
+    ("True", "yes"),
+    ("true", "yes"),
+    ("yes", "yes"),
+    ("mandatory", "yes"),
+    ("False", "no"),
+    ("no", "no"),
+    ("optional", "no"),
+    (1, "yes"),
+    (0, "no"),
+]
+
+
 def _resolve(config, credentials: dict) -> dict:
     return CtpPipeline().execute(config, credentials)
 
@@ -153,19 +170,7 @@ class TestSqlServerCtp(TestCase):
         self.assertNotIn("TrustServerCertificate", args)
 
     def test_tls_flags_normalized_to_yes_and_no(self):
-        for value, expected in [
-            (True, "yes"),
-            (False, "no"),
-            ("True", "yes"),
-            ("true", "yes"),
-            ("yes", "yes"),
-            ("mandatory", "yes"),
-            ("False", "no"),
-            ("no", "no"),
-            ("optional", "no"),
-            (1, "yes"),
-            (0, "no"),
-        ]:
+        for value, expected in _TLS_FLAG_NORMALIZATION:
             with self.subTest(value=value):
                 args = _resolve(
                     SQL_SERVER_DEFAULT_CTP,
@@ -801,6 +806,14 @@ class TestSqlServerKerberosCredentialsSchema(TestCase):
                 "encrypt": True,
             }
         )
+
+    def test_every_value_the_mapper_normalizes_passes_validation(self):
+        """The schema and the mapper have to agree on what a credential may carry."""
+        for value, _ in _TLS_FLAG_NORMALIZATION:
+            with self.subTest(value=value):
+                self._assert_valid(
+                    {**self._BASE, "keytab_base64": "a2V5", "encrypt": value}
+                )
 
     def test_tls_flag_of_the_wrong_type_rejected(self):
         self._assert_invalid(
