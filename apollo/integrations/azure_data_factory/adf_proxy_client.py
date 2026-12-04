@@ -46,13 +46,17 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
         self._tenant_id: str = connect_args["tenant_id"]
         self._client_id: str = connect_args["client_id"]
         self._client_secret: str = connect_args["client_secret"]
-        self._factory_path = (
-            f"/subscriptions/{quote(connect_args['subscription_id'], safe='')}"
-            f"/resourceGroups/{quote(connect_args['resource_group_name'], safe='')}"
-            "/providers/Microsoft.DataFactory"
-            f"/factories/{quote(connect_args['factory_name'], safe='')}"
+        # Resource group names may contain "(" and ")"; ARM may echo them raw or encoded.
+        self._factory_paths = tuple(
+            dict.fromkeys(
+                f"/subscriptions/{quote(connect_args['subscription_id'], safe='')}"
+                f"/resourceGroups/{quote(connect_args['resource_group_name'], safe=safe)}"
+                "/providers/Microsoft.DataFactory"
+                f"/factories/{quote(connect_args['factory_name'], safe='')}"
+                for safe in ("()", "")
+            )
         )
-        self._factory_url = f"https://{ARM_HOST}{self._factory_path}"
+        self._factory_url = f"https://{ARM_HOST}{self._factory_paths[0]}"
         # Created lazily: MSAL fetches the authority's metadata on construction.
         self._msal_app: Optional[msal.ConfidentialClientApplication] = None
 
@@ -60,9 +64,10 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
         return super().do_request(self._resolve_url(url), *args, **kwargs)
 
     def _in_factory(self, url: str) -> bool:
-        return raw_url_trusted_host(
-            url, (ARM_HOST,), f"{self._factory_path}/"
-        ) is not None and not has_dot_segment(urlsplit(url).path)
+        return any(
+            raw_url_trusted_host(url, (ARM_HOST,), f"{path}/") is not None
+            for path in self._factory_paths
+        ) and not has_dot_segment(urlsplit(url).path)
 
     def _resolve_url(self, url: str) -> str:
         parsed = urlparse(url)

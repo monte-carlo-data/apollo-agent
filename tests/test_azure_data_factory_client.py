@@ -162,6 +162,25 @@ class TestAzureDataFactoryProxyClient(TestCase):
         )
 
     @patch(_MSAL_SP)
+    def test_next_link_with_parenthesized_resource_group_allowed(self, mock_app_cls):
+        # Azure allows "(" and ")" in resource group names; ARM may echo them raw or encoded.
+        mock_app_cls.return_value.acquire_token_for_client.return_value = {
+            "access_token": "t"
+        }
+        creds = {**_CREDS, "resource_group_name": "rg(prod)"}
+        for rg in ("rg(prod)", "rg%28prod%29"):
+            with self.subTest(rg=rg):
+                next_link = (
+                    _BASE.replace("/rg/", f"/{rg}/")
+                    + "/pipelines?api-version=2018-06-01&$skiptoken=abc"
+                )
+                mock_request, _ = self._run(next_link, {"connect_args": creds})
+                self.assertEqual(next_link, mock_request.call_args[0][1])
+                self.assertEqual(
+                    "Bearer t", mock_request.call_args[1]["headers"]["Authorization"]
+                )
+
+    @patch(_MSAL_SP)
     def test_auth_header_only_inside_factory(self, mock_app_cls):
         mock_app = mock_app_cls.return_value
         mock_app.acquire_token_for_client.return_value = {"access_token": "t"}
