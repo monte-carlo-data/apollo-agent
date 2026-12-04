@@ -5,6 +5,7 @@ from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
 from apollo.integrations.ctp.transforms.base import Transform
 from apollo.integrations.ctp.transforms.registry import TransformRegistry
+from apollo.integrations.http.relative_path import raw_url_trusted_host
 
 _REGION_TO_AUTH_URL = {
     "US": "https://anypoint.mulesoft.com/accounts/api/v2/oauth2/token",
@@ -97,8 +98,7 @@ class ResolveMulesoftEndpointsTransform(Transform):
     @staticmethod
     def _validate_override_url(url: str, step_name: str) -> str:
         # The OAuth POST carries client_id/client_secret, so the override must target
-        # an allowlisted host. Check the raw string: urlsplit and urllib3 disagree on
-        # a backslash in the authority.
+        # an allowlisted host; see raw_url_trusted_host for why the check is raw.
         parts = urlsplit(url)
         if parts.scheme != "https":
             raise CtpPipelineError(
@@ -112,11 +112,7 @@ class ResolveMulesoftEndpointsTransform(Transform):
                 step_name=step_name,
                 message="Override URL must not contain '\\'.",
             )
-        lowered = url.lower()
-        if not any(
-            lowered.startswith((f"https://{host}/", f"https://{host}:443/"))
-            for host in _ALLOWED_HOSTS
-        ):
+        if raw_url_trusted_host(url, _ALLOWED_HOSTS) is None:
             raise CtpPipelineError(
                 stage="transform_execute",
                 step_name=step_name,

@@ -93,17 +93,33 @@ in `PowerBiProxyClient` (`apollo/integrations/powerbi/`), which overrides
 (`apollo/integrations/powerbi/msal_auth.py`). The provider selects the MSAL scope by destination
 host — `api.powerbi.com` → the Power BI API scope, `api.fabric.microsoft.com` → the Microsoft
 Fabric scope, any other host → no token — minting and caching a token per scope. The proxy client
-takes the host from the raw URL (`_token_host`: https, default port, no backslash), never from
-`urlparse().hostname`, which a backslash in the authority can fool into naming a trusted host. This
-is the precedent for connectors whose credential _audience_ is only known at request time, not CTP
+takes the host from the raw URL (`_token_host`, via `raw_url_trusted_host`: https, default port,
+no backslash), never from `urlparse().hostname`, which a backslash in the authority can fool into
+naming a trusted host. This is the precedent for connectors whose credential _audience_ is only known at request time, not CTP
 time.
 (The generic `resolve_msal_token` transform that previously minted the Power BI token at CTP time
-was removed with this change; `msal_auth.acquire_token` is now the single home for the MSAL logic.)
+was removed with this change; `msal_auth` holds the shared MSAL helpers, also used by the ADF client.)
+
+**Azure Data Factory** (`azure-data-factory` connection type) — follows the Power BI deferred-auth
+pattern: `defaults/azure_data_factory.py` passes the six raw fields (`tenant_id`, `client_id`,
+`client_secret`, `subscription_id`, `resource_group_name`, `factory_name`) through, and
+`AzureDataFactoryProxyClient` (`apollo/integrations/azure_data_factory/`) asks MSAL for the ARM
+token on every request (MSAL's cache reuses it within one client instance, not until expiry) and
+attaches it only for URLs under the factory URL. The DC sends factory-relative paths, which the
+client joins onto the factory URL; an absolute URL (Azure's `nextLink`) must start with the factory
+URL (case-insensitive, no backslashes or dot segments), else it is rejected.
+`factory_matches(subscription_id, resource_group_name, factory_name)` returns `{"matches": bool}`,
+ignoring case. The DC uses it to drop webhook alerts for another factory without reading the secret.
+It returns a dict because the agent turns a falsy result into `{}`.
 
 ## Security note
 
 Jinja2 templates are sandboxed (see `template.py`). Do not use `Environment()` directly —
 always go through the pipeline so the sandbox is enforced.
+
+Never decide where a credential goes from a parsed hostname (`urlsplit`/`urlparse`): they and
+urllib3 disagree on a backslash in the authority. Use `raw_url_trusted_host` in
+`apollo/integrations/http/relative_path.py`, which matches the raw URL string.
 
 ## Temp-file cleanup
 

@@ -5,21 +5,13 @@ from typing import (
 )
 
 from apollo.integrations.http.http_proxy_client import HttpProxyClient
+from apollo.integrations.http.relative_path import raw_url_trusted_host
 from apollo.integrations.powerbi.msal_auth import HOST_SCOPES, PowerBiTokenProvider
 
 
 def _token_host(url: Optional[str]) -> Optional[str]:
-    """Return the ``HOST_SCOPES`` host ``url`` targets, or ``None``.
-
-    Raw-string check: parsers disagree on ``\\`` in the authority, so never trust a parsed host.
-    """
-    if not url or "\\" in url:
-        return None
-    lowered = url.lower()
-    for host in HOST_SCOPES:
-        if lowered.startswith((f"https://{host}/", f"https://{host}:443/")):
-            return host
-    return None
+    """Return the ``HOST_SCOPES`` host ``url`` targets, or ``None``."""
+    return raw_url_trusted_host(url, HOST_SCOPES)
 
 
 class PowerBiProxyClient(HttpProxyClient):
