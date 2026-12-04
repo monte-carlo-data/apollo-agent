@@ -50,16 +50,19 @@ _DC_CONNECT_ARGS = {
     "client_secret": _CLIENT_SECRET,
 }
 
-# ODBC connect_args dict produced by CTP (used for direct proxy client tests).
+# ODBC connect_args dict produced by CTP (used for direct proxy client tests). Key order
+# matters only because the expected string below is literal: it follows the field map,
+# where Fabric's Encrypt/TrustServerCertificate override entries the shared base map
+# already declares, and a dict update keeps a key in its original position.
 _CONNECT_ARGS_DICT = {
     "DRIVER": "{ODBC Driver 17 for SQL Server}",
     "SERVER": _SERVER,
     "UID": f"{_CLIENT_ID}@{_TENANT_ID}",
     "PWD": _CLIENT_SECRET,
-    "DATABASE": _DATABASE,
-    "Authentication": "ActiveDirectoryServicePrincipal",
     "Encrypt": "yes",
     "TrustServerCertificate": "no",
+    "DATABASE": _DATABASE,
+    "Authentication": "ActiveDirectoryServicePrincipal",
 }
 
 # ODBC connection string produced by MsFabricProxyClient from _CONNECT_ARGS_DICT.
@@ -68,10 +71,10 @@ _EXPECTED_ODBC_STRING = (
     f"SERVER={_SERVER};"
     f"UID={_CLIENT_ID}@{_TENANT_ID};"
     f"PWD={_CLIENT_SECRET};"
-    f"DATABASE={_DATABASE};"
-    f"Authentication=ActiveDirectoryServicePrincipal;"
     f"Encrypt=yes;"
-    f"TrustServerCertificate=no"
+    f"TrustServerCertificate=no;"
+    f"DATABASE={_DATABASE};"
+    f"Authentication=ActiveDirectoryServicePrincipal"
 )
 
 

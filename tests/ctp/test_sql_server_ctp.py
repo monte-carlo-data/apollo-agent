@@ -28,6 +28,23 @@ _ALL_CONFIGS = [
 ]
 
 
+# Every spelling the mapper normalizes, and what it emits. Shared with the credential
+# schema tests, so a value the mapper handles cannot be one the schema rejects.
+_TLS_FLAG_NORMALIZATION = [
+    (True, "yes"),
+    (False, "no"),
+    ("True", "yes"),
+    ("true", "yes"),
+    ("yes", "yes"),
+    ("mandatory", "yes"),
+    ("False", "no"),
+    ("no", "no"),
+    ("optional", "no"),
+    (1, "yes"),
+    (0, "no"),
+]
+
+
 def _resolve(config, credentials: dict) -> dict:
     return CtpPipeline().execute(config, credentials)
 
@@ -142,6 +159,69 @@ class TestSqlServerCtp(TestCase):
                 self.assertEqual("{ODBC Driver 17 for SQL Server}", args["DRIVER"])
                 self.assertEqual("Yes", args["MARS_Connection"])
 
+    # ── TLS flags ──────────────────────────────────────────────────────
+
+    _SQL_CREDENTIAL = {"host": "h", "port": 1433, "user": "u", "password": "p"}
+
+    def test_tls_flags_are_absent_when_not_supplied(self):
+        """The driver keeps its own defaults — no existing connection changes."""
+        args = _resolve(SQL_SERVER_DEFAULT_CTP, dict(self._SQL_CREDENTIAL))
+        self.assertNotIn("Encrypt", args)
+        self.assertNotIn("TrustServerCertificate", args)
+
+    def test_tls_flags_normalized_to_yes_and_no(self):
+        for value, expected in _TLS_FLAG_NORMALIZATION:
+            with self.subTest(value=value):
+                args = _resolve(
+                    SQL_SERVER_DEFAULT_CTP,
+                    {
+                        **self._SQL_CREDENTIAL,
+                        "encrypt": value,
+                        "trust_server_certificate": value,
+                    },
+                )
+                self.assertEqual(expected, args["Encrypt"])
+                self.assertEqual(expected, args["TrustServerCertificate"])
+
+    def test_odbc_spelling_accepted(self):
+        """Customers copy these two out of an ODBC connection string."""
+        args = _resolve(
+            SQL_SERVER_DEFAULT_CTP,
+            {
+                **self._SQL_CREDENTIAL,
+                "Encrypt": "True",
+                "TrustServerCertificate": "True",
+            },
+        )
+        self.assertEqual("yes", args["Encrypt"])
+        self.assertEqual("yes", args["TrustServerCertificate"])
+
+    def test_snake_case_wins_over_the_odbc_spelling(self):
+        args = _resolve(
+            SQL_SERVER_DEFAULT_CTP,
+            {**self._SQL_CREDENTIAL, "encrypt": "no", "Encrypt": "yes"},
+        )
+        self.assertEqual("no", args["Encrypt"])
+
+    def test_unrecognised_tls_value_passes_through_to_the_driver(self):
+        """Encrypt=strict is Driver 18 only — the driver rejects it, not the mapper."""
+        args = _resolve(
+            SQL_SERVER_DEFAULT_CTP, {**self._SQL_CREDENTIAL, "encrypt": "strict"}
+        )
+        self.assertEqual("strict", args["Encrypt"])
+
+    def test_tls_flags_on_the_azure_variants(self):
+        for config in (
+            AZURE_SQL_DATABASE_DEFAULT_CTP,
+            AZURE_DEDICATED_SQL_POOL_DEFAULT_CTP,
+        ):
+            with self.subTest(config=config.name):
+                args = _resolve(
+                    config,
+                    {**self._SQL_CREDENTIAL, "db_name": "d", "encrypt": True},
+                )
+                self.assertEqual("yes", args["Encrypt"])
+
 
 # ══════════════════════════════════════════════════════════════════════
 # Windows Authentication (Kerberos) — PRO-3016
@@ -237,6 +317,16 @@ class TestSqlServerKerberosCtp(TestCase):
         # The collector sends `database` in connect_args, so dropping it here silently
         # lands every Windows-auth session in master instead of failing.
         self.assertEqual("mcdemo", args["DATABASE"])
+
+    def test_kerberos_keeps_the_tls_flags(self):
+        """Windows auth needs connect_args as a dict, and a dict carries only what the
+        field map emits — a hand-written ODBC string, where these could be set directly,
+        skips this step entirely."""
+        args = self._resolve_kerberos(encrypt=True, trust_server_certificate=True)
+        self.assertEqual("yes", args["Encrypt"])
+        self.assertEqual("yes", args["TrustServerCertificate"])
+        self.assertEqual("yes", args["Trusted_Connection"])
+        self.assertNotIn("PWD", args)
 
     def test_credential_with_neither_user_nor_username_does_not_explode(self):
         """`{{ raw.user | default(raw.username) }}` evaluates its argument eagerly, so a
@@ -696,6 +786,39 @@ class TestSqlServerKerberosCredentialsSchema(TestCase):
         creds = {**self._BASE, "keytab_base64": "a2V5"}
         del creds["principal"]
         self._assert_invalid(creds)
+
+    def test_tls_flags_accepted_on_the_kerberos_form(self):
+        for flags in (
+            {"encrypt": True, "trust_server_certificate": True},
+            {"encrypt": "yes", "trust_server_certificate": "no"},
+            {"Encrypt": "True", "TrustServerCertificate": "True"},
+        ):
+            with self.subTest(flags=flags):
+                self._assert_valid({**self._BASE, "keytab_base64": "a2V5", **flags})
+
+    def test_tls_flags_accepted_on_the_sql_form(self):
+        self._assert_valid(
+            {
+                "host": "db.example.com",
+                "port": 1433,
+                "user": "u",
+                "password": "p",
+                "encrypt": True,
+            }
+        )
+
+    def test_every_value_the_mapper_normalizes_passes_validation(self):
+        """The schema and the mapper have to agree on what a credential may carry."""
+        for value, _ in _TLS_FLAG_NORMALIZATION:
+            with self.subTest(value=value):
+                self._assert_valid(
+                    {**self._BASE, "keytab_base64": "a2V5", "encrypt": value}
+                )
+
+    def test_tls_flag_of_the_wrong_type_rejected(self):
+        self._assert_invalid(
+            {**self._BASE, "keytab_base64": "a2V5", "encrypt": ["yes"]}
+        )
 
     def test_legacy_odbc_string_form_still_accepted(self):
         """The docs document connect_args as a pre-built ODBC string; unchanged."""
