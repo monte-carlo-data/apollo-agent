@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlparse, urlsplit
 
 import msal
@@ -26,6 +26,10 @@ _REQUIRED_FIELDS = (
 )
 
 
+def _casefold_ids(*ids: str) -> Tuple[str, ...]:
+    return tuple(i.casefold() for i in ids)
+
+
 class AzureDataFactoryProxyClient(HttpProxyClient):
     """
     Azure Data Factory proxy client.
@@ -46,6 +50,11 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
         self._tenant_id: str = connect_args["tenant_id"]
         self._client_id: str = connect_args["client_id"]
         self._client_secret: str = connect_args["client_secret"]
+        self._factory_ids = _casefold_ids(
+            connect_args["subscription_id"],
+            connect_args["resource_group_name"],
+            connect_args["factory_name"],
+        )
         # Resource group names may contain "(" and ")"; ARM may echo them raw or encoded.
         self._factory_paths = tuple(
             dict.fromkeys(
@@ -59,6 +68,15 @@ class AzureDataFactoryProxyClient(HttpProxyClient):
         self._factory_url = f"https://{ARM_HOST}{self._factory_paths[0]}"
         # Created lazily: MSAL fetches the authority's metadata on construction.
         self._msal_app: Optional[msal.ConfidentialClientApplication] = None
+
+    def factory_matches(
+        self, subscription_id: str, resource_group_name: str, factory_name: str
+    ) -> Dict[str, bool]:
+        """``{"matches": bool}``: whether these ids name the configured factory, ignoring case
+        as ARM does. No value read from the customer's secret leaves the agent.
+        """
+        ids = _casefold_ids(subscription_id, resource_group_name, factory_name)
+        return {"matches": ids == self._factory_ids}
 
     def do_request(self, url: str, *args: Any, **kwargs: Any) -> Any:  # type: ignore[override]
         return super().do_request(self._resolve_url(url), *args, **kwargs)
