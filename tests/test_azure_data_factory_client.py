@@ -257,3 +257,48 @@ class TestAzureDataFactoryProxyClient(TestCase):
         mock_request, response = self._run("pipelines")
         mock_request.assert_not_called()
         self.assertIn("invalid_client", str(response.result))
+
+
+class TestAzureDataFactoryFactoryMatches(TestCase):
+    def setUp(self) -> None:
+        ProxyClientFactory._clients_cache.clear()
+        self._agent = Agent(LoggingUtils())
+
+    def _matches(self, **kwargs: str):
+        with patch(_MSAL_SP) as mock_app_cls, patch("requests.request") as mock_request:
+            response = self._agent.execute_operation(
+                connection_type="azure-data-factory",
+                operation_name="factory_matches",
+                operation_dict={
+                    "trace_id": "1234",
+                    "commands": [{"method": "factory_matches", "kwargs": kwargs}],
+                },
+                credentials=_CREDS,
+            )
+        # The check never reaches Azure.
+        mock_app_cls.assert_not_called()
+        mock_request.assert_not_called()
+        return response.result.get(ATTRIBUTE_NAME_RESULT)
+
+    def test_configured_factory_matches_ignoring_case(self):
+        self.assertEqual(
+            {"matches": True},
+            self._matches(
+                subscription_id="SUB ID", resource_group_name="RG", factory_name="Adf"
+            ),
+        )
+
+    def test_other_factory_does_not_match(self):
+        for kwargs in (
+            dict(subscription_id="other", resource_group_name="rg", factory_name="adf"),
+            dict(
+                subscription_id="sub id",
+                resource_group_name="other",
+                factory_name="adf",
+            ),
+            dict(
+                subscription_id="sub id", resource_group_name="rg", factory_name="other"
+            ),
+        ):
+            with self.subTest(**kwargs):
+                self.assertEqual({"matches": False}, self._matches(**kwargs))
