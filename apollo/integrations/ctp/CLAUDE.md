@@ -108,6 +108,9 @@ token on every request (MSAL's cache reuses it within one client instance, not u
 attaches it only for URLs under the factory URL. The DC sends factory-relative paths, which the
 client joins onto the factory URL; an absolute URL (Azure's `nextLink`) must start with the factory
 URL (case-insensitive, no backslashes or dot segments), else it is rejected.
+`factory_matches(subscription_id, resource_group_name, factory_name)` returns `{"matches": bool}`,
+ignoring case. The DC uses it to drop webhook alerts for another factory without reading the secret.
+It returns a dict because the agent turns a falsy result into `{}`.
 
 ## Security note
 
