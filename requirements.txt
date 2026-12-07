@@ -435,7 +435,7 @@ s3transfer==0.10.4
     # via boto3
 salesforce-cdp-connector==1.0.19
     # via -r requirements.in
-simple-salesforce==1.12.6
+simple-salesforce==1.12.11
     # via -r requirements.in
 six==1.16.0
     # via
