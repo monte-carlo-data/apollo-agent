@@ -29,7 +29,7 @@ gunicorn==27.0.1  # Successive request-smuggling / message-framing fixes: AIKIDO
 hdbcli==2.18.27
 ibm-db>=3.2.8; platform_machine != "aarch64"  # cp314 wheels first shipped in 3.2.8 (YET-2254, azure image on Python 3.14); IBM ships no Linux arm64 driver (YET-3019)
 jinja2>=3.1.6
-lxml>=6.1.0  # CVE-2026-41066 (XXE)
+lxml>=6.2.1  # CVE-2026-41066 (XXE), VULN-2846; 6.2.1 completes the GHSA-59qx-3jjv-x996 fix
 lambda-git==0.1.1
 looker-sdk==24.2.0
 mcp==1.30.0  # K2-1344: generic MCP client (apollo/integrations/mcp). 1.x, not 2.x: 2.x moved to httpx2 and a new client API. Also pulls server-side packages (starlette, uvicorn, sse-starlette, python-multipart, pydantic-settings) that the agent never imports
