@@ -176,7 +176,7 @@ COPY --chown=mcdagent:mcdagent requirements.txt ./
 #   to the `wheel convert` path traversal (fixed in 0.48.0), and pins what it
 #   vendors. Nothing here builds wheels, so drop it, code included.
 # - AIKIDO-2026-777134: setuptools also vendors platformdirs 4.4.0 (fixed in
-#   4.11.11). Nothing in setuptools imports it; our own copy is pinned. The `ls`
+#   4.14.0). Nothing in setuptools imports it; our own copy is pinned. The `ls`
 #   fails the build if a setuptools bump moves it.
 # - Secret scanners flag the public test keys in pycryptodome's self-tests as HIGH
 #   "private key" findings, and pandas'/impyla's test URLs and tokens as
