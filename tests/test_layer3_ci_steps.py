@@ -1046,6 +1046,15 @@ def test_validate_warn_fails_with_fail_on_warn(tmp_path, capsys):
     assert "--fail-on-warn" in capsys.readouterr().out
 
 
+def test_validate_expected_warnings_pass_with_fail_on_warn(tmp_path, capsys):
+    # EXPECTED: the connection's only warnings are on mc_check.py's expected list.
+    report = tmp_path / "report.json"
+    runner = Runner([0], ("PASS", "EXPECTED"), report)
+    args = _validate_args(tmp_path, "all", fail_on_warn=True)
+    assert steps.validate(args, runner, lambda s: None) == 0
+    assert "gate: PASS" in capsys.readouterr().out
+
+
 def test_validate_without_connection_ids(tmp_path):
     args = _validate_args(tmp_path, "all")
     _connections(tmp_path, ids="x")  # rewrites args.connections
