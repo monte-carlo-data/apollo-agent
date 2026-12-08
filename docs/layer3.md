@@ -154,8 +154,23 @@ from deploying what it wants to the test agent, which the run role's limits boun
 
 `ci_steps.py validate` runs `mc_check.py validate` on the connection types that are both in
 `layer3_connection_types` and in the context's connection id map. Requested types with
-no test connection are printed as manual-checklist items and do not fail the job. If none of
-the requested types has a test connection, nothing is validated and the job passes.
+no test connection are printed as manual-checklist items and do not fail the job.
+
+If none of the requested types has a test connection (or no type was requested), every
+test connection in the map is validated instead, so a run never passes without validating
+anything:
+
+```
+no test connection on this agent (manual checklist): athena, glue
+none of the requested connection types has a test connection here; validating every test connection instead: postgres, snowflake, sql-server
+```
+
+The requested types stay on the manual checklist: the fallback does not cover them. The
+rest of the gate is the same as for any run (outcomes, retries, expected warnings and
+stale notices). `mc_check.py` only gets types that have a test connection, so its summary
+counts the connections it validated and `NOT_COVERED` is 0 in CI; the types with no test
+connection are the ones on the manual-checklist line. Only when the map itself is empty
+is nothing validated, and the job passes.
 
 | outcome per connection | job |
 |---|---|
@@ -164,6 +179,8 @@ the requested types has a test connection, nothing is validated and the job pass
 | WARN (at least one warning that is not on the list) | **passes** (default) |
 | FAIL | fails, after retries |
 | every connection BACKEND or SKIP (nothing validated) | fails, after retries |
+| no requested type has a test connection | every test connection is validated; the rows above apply |
+| the agent has no test connection at all | passes, nothing validated |
 
 Validation can fail for a couple of minutes right after a change to the agent (seen after
 applies that touched its secret-read policy). So a FAIL is retried: 3 runs, 90 s apart (`validate_attempts`, `validate_retry_wait` on `layer3-run`).

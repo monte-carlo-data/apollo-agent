@@ -992,14 +992,109 @@ def test_validate_runs_mc_check_on_the_intersection(tmp_path, capsys):
     assert sleeps == []
 
 
-def test_validate_nothing_covered_passes_without_mc_check(tmp_path, capsys):
+def _types(command):
+    return command[command.index("--types") + 1]
+
+
+ALL_MAPPED = "postgres,snowflake,sql-server"
+FALLBACK = (
+    f"validating every test connection instead: {', '.join(ALL_MAPPED.split(','))}"
+)
+
+
+def test_validate_nothing_covered_validates_every_test_connection(tmp_path, capsys):
+    runner = Runner([0])
+    args = _validate_args(tmp_path, "athena,glue")
+    assert steps.validate(args, runner, lambda s: None) == 0
+    # Same command as a normal run, with every mapped type.
+    assert runner.commands[0][2:] == [
+        "validate",
+        "--connection-ids",
+        f"{args.connections}:connection_ids",
+        "--types",
+        ALL_MAPPED,
+        "--report",
+        str(args.report),
+    ]
+    assert capsys.readouterr().out.splitlines() == [
+        "no test connection on this agent (manual checklist): athena, glue",
+        f"none of the requested connection types has a test connection here; {FALLBACK}",
+        "gate: PASS",
+    ]
+
+
+def test_validate_partly_covered_does_not_fall_back(tmp_path, capsys):
+    runner = Runner([0])
+    args = _validate_args(tmp_path, "athena,snowflake")
+    assert steps.validate(args, runner, lambda s: None) == 0
+    assert _types(runner.commands[0]) == "snowflake"
+    assert capsys.readouterr().out.splitlines() == [
+        "no test connection on this agent (manual checklist): athena",
+        "validating: snowflake",
+        "gate: PASS",
+    ]
+
+
+@pytest.mark.parametrize("requested", ["", " , "])
+def test_validate_empty_request_validates_every_test_connection(
+    tmp_path, capsys, requested
+):
+    runner = Runner([0])
+    args = _validate_args(tmp_path, requested)
+    assert steps.validate(args, runner, lambda s: None) == 0
+    assert _types(runner.commands[0]) == ALL_MAPPED
+    assert capsys.readouterr().out.splitlines() == [
+        f"no connection type was requested; {FALLBACK}",
+        "gate: PASS",
+    ]
+
+
+@pytest.mark.parametrize("requested", ["athena,glue", "all", ""])
+def test_validate_empty_connection_map_passes_without_mc_check(
+    tmp_path, capsys, requested
+):
     runner = Runner([])
-    assert (
-        steps.validate(_validate_args(tmp_path, "athena,glue"), runner, lambda s: None)
-        == 0
-    )
+    args = _validate_args(tmp_path, requested)
+    _connections(tmp_path, ids={})  # rewrites args.connections
+    assert steps.validate(args, runner, lambda s: None) == 0
     assert runner.commands == []
-    assert "nothing to validate" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "this agent has no test connection; nothing to validate" in out
+    assert "instead" not in out and "gate:" not in out
+
+
+def test_validate_fallback_fail_is_retried_then_fails(tmp_path, capsys):
+    runner, sleeps = Runner([1, 1, 1]), []
+    args = _validate_args(tmp_path, "athena")
+    assert steps.validate(args, runner, sleeps.append) == 1
+    assert [_types(c) for c in runner.commands] == [ALL_MAPPED] * 3
+    assert sleeps == [90, 90]
+    out = capsys.readouterr().out
+    assert out.count(FALLBACK) == 1 and "gate: FAIL (a connection failed" in out
+
+
+def test_validate_fallback_nothing_validated_fails(tmp_path, capsys):
+    # mc_check.py exits 7 when every fallback connection ends BACKEND or SKIP.
+    runner = Runner([7, 7], ())
+    args = _validate_args(tmp_path, "athena", attempts=2, retry_wait=5)
+    assert steps.validate(args, runner, lambda s: None) == 1
+    assert "no connection could be validated" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "outcomes, fail_on_warn, code",
+    [
+        (("PASS", "EXPECTED", "WARN"), False, 0),
+        (("PASS", "EXPECTED", "PASS"), True, 0),
+        (("PASS", "EXPECTED", "WARN"), True, 1),
+    ],
+)
+def test_validate_fallback_warn_and_expected_gate_as_usual(
+    tmp_path, outcomes, fail_on_warn, code
+):
+    runner = Runner([0], outcomes, tmp_path / "report.json")
+    args = _validate_args(tmp_path, "athena", fail_on_warn=fail_on_warn)
+    assert steps.validate(args, runner, lambda s: None) == code
 
 
 def test_validate_retries_a_fail_then_passes(tmp_path, capsys):

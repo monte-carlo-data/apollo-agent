@@ -26,8 +26,9 @@ job in a venv with boto3. The CircleCI logs of this repo are public, so:
     verify-release   check the repository's release tag is the published image;
                   --digest-out writes that digest for the reset.
     validate      the validation gate: mc_check.py validate over the requested connection
-                  types the agent has a test connection for, retried after a wait while it
-                  reports FAIL (a just-updated agent can fail for a few minutes).
+                  types the agent has a test connection for (every test connection when
+                  it has one for none of them), retried after a wait while it reports
+                  FAIL (a just-updated agent can fail for a few minutes).
 
 Exit codes: 0 ok, 1 gate failed / mismatch (also: the function is not at the requested
 digest after an update), 2 usage (a tag or malformed digest included), AWS, docker or
@@ -618,13 +619,21 @@ def validate(
         print(
             f"no test connection on this agent (manual checklist): {', '.join(uncovered)}"
         )
-    if not types:
-        print(
-            "none of the requested connection types has a test connection here; "
-            "nothing to validate"
-        )
+    if not connection_ids:
+        print("this agent has no test connection; nothing to validate")
         return EXIT_OK
-    print(f"validating: {', '.join(types)}")
+    if types:
+        print(f"validating: {', '.join(types)}")
+    else:
+        # Nothing requested can be validated here: validate every test connection, so
+        # the run still checks the image on the agent.
+        types = sorted(connection_ids)
+        why = (
+            "none of the requested connection types has a test connection here"
+            if requested
+            else "no connection type was requested"
+        )
+        print(f"{why}; validating every test connection instead: {', '.join(types)}")
     command = [
         sys.executable,
         str(args.mc_check),
