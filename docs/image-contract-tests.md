@@ -71,7 +71,9 @@ CircleCI dynamic config (project setting "Enable dynamic config using setup work
    `# image-check:begin <target>` / `# image-check:end <target>` markers, and lines tagged
    `# image-check:<target>` (in `build-ok`'s `requires`). The setup job drops the ones for
    targets it didn't select. Tags, `dev`, `main` and the merge queue get none of them, so
-   their workflows are exactly what they were before dynamic config.
+   their workflows are exactly what they were before dynamic config. The one addition is
+   in the merge queue: a queued change with a packaging change also gets the
+   [Layer 3](layer3.md) jobs, which `build-ok` requires there.
 3. The setup job also posts the impact map's `--format markdown` manual checklist as one
    sticky PR comment (`scripts/image_checks/pr_comment.py`). It never fails the build, and
    it is a no-op until a token is provided in `IMPACT_MAP_GITHUB_TOKEN`. The setup job runs

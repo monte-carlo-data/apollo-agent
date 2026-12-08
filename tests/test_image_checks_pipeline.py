@@ -92,7 +92,7 @@ def test_non_packaging_files(path):
         ("feature/x", None, "branch"),
         ("dev", None, "protected"),
         ("main", None, "protected"),
-        ("gh-readonly-queue/main/pr-12-abc", None, "protected"),
+        ("gh-readonly-queue/main/pr-12-abc", None, "queue"),
         (None, "v1.2.3", "tag"),
         ("", "v1.2.3", "tag"),
         (None, None, "protected"),
@@ -469,7 +469,7 @@ def test_unexpected_selection_error_fails_open(tmp_path, monkeypatch):
     monkeypatch.setenv("CIRCLE_BRANCH", "feature")
     monkeypatch.delenv("CIRCLE_TAG", raising=False)
 
-    def boom(args):
+    def boom(args, checklist):
         raise RuntimeError("unexpected")
 
     monkeypatch.setattr(setup, "select_branch", boom)
