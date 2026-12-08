@@ -29,7 +29,9 @@ files, `{"tag", "digest"}`:
 `ci_steps.py image-digest --file F --expect-tag T` prints a file's digest for
 `--digest "$(...)"`.
 
-`ci_steps.py validate` calls `mc_check.py validate --connection-ids c.json:connection_ids`.
+`ci_steps.py validate` calls `mc_check.py validate --connection-ids c.json:connection_ids`
+with the requested types that have a test connection, or with every type in the map when
+none of them has one (it prints which).
 `--connection-ids FILE[:PATH]` takes a dotted path into any JSON file; the report's `platform`
 comes from the nearest `platform` key on that path.
 

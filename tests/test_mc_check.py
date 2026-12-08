@@ -942,6 +942,70 @@ def test_no_stale_notice_for_backend_skip_or_types_not_validated(
     assert all(r["stale_expected_warnings"] == [] for r in results)
 
 
+def test_gate_fallback_counts_and_expected_warnings(
+    fake, clock, tmp_path, outputs, capsys
+):
+    # ci_steps.py validate with a request the agent covers nothing of: mc_check.py gets
+    # every mapped type, so all of them count as validated and none as NOT_COVERED.
+    steps_spec = importlib.util.spec_from_file_location(
+        "layer3_ci_steps_for_mc_check", SCRIPT.with_name("ci_steps.py")
+    )
+    steps = importlib.util.module_from_spec(steps_spec)
+    sys.modules[steps_spec.name] = steps
+    steps_spec.loader.exec_module(steps)
+
+    connections = tmp_path / "connections.json"
+    ids = {"glue": "conn-gl", "athena": "conn-at"}
+    connections.write_text(json.dumps({"platform": "aws", "connection_ids": ids}))
+    listed = tmp_path / "expected.toml"
+    listed.write_text(EXPECTED_LIST + EXPECTED_LIST.replace("glue", "snowflake"))
+    fake.add("POST", "/api/v2/connections/conn-gl/validate", accepted("r-gl"))
+    fake.add(
+        "GET",
+        "/api/v2/validations/r-gl",
+        completed_with(validation("listed_a"), warned("listed_b")),
+    )
+    fake.add("POST", "/api/v2/connections/conn-at/validate", accepted("r-at"))
+    fake.add("GET", "/api/v2/validations/r-at", completed_with(validation("ok")))
+    codes = []
+
+    def runner(command):
+        codes.append(mc.main([*command[2:], "--expected-warnings", str(listed)]))
+        return codes[-1]
+
+    args = steps.parse_args(
+        [
+            "validate",
+            "--connections",
+            str(connections),
+            "--requested",
+            "snowflake,postgres",
+            "--report",
+            str(tmp_path / "report.json"),
+            "--fail-on-warn",
+        ]
+    )
+    assert steps.validate(args, runner, clock.sleep) == 0
+    assert codes == [0]
+    assert capsys.readouterr().out.splitlines() == [
+        "no test connection on this agent (manual checklist): snowflake, postgres",
+        "none of the requested connection types has a test connection here; "
+        "validating every test connection instead: athena, glue",
+        "athena: PASS",
+        "glue: EXPECTED",
+        "  - listed_b: EXPECTED",
+        # Stale notices are for validated connections only: none for snowflake.
+        "stale expected warning: glue listed_a passed; remove it from expected.toml",
+        "summary: FAIL=0 PASS=1 EXPECTED=1 WARN=0 SKIP=0 BACKEND=0 NOT_COVERED=0",
+        "gate: PASS",
+    ]
+    results = report(tmp_path)["results"]
+    assert [(r["connection_type"], r["outcome"]) for r in results] == [
+        ("athena", "PASS"),
+        ("glue", "EXPECTED"),
+    ]
+
+
 def test_a_connection_type_with_no_entries_is_unchanged(
     fake, clock, tmp_path, outputs, capsys
 ):
