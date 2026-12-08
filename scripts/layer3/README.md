@@ -37,7 +37,7 @@ comes from the nearest `platform` key on that path.
 |---|---|---|
 | `ci_steps.py` | Python >= 3.9; stdlib, plus boto3 for `update-image` (and `verify-release` when installed, else the AWS CLI) | see `--help`: 0 ok, 1 gate failed or mismatch (including: the function is not at the requested digest after an update, or docker and the push log disagree on the pushed digest), 2 usage (a tag or malformed digest, an image record that is missing or for another tag), AWS, docker or registry error, 3 release image not published on Docker Hub yet (rerun later) |
 | `agent_lease.py` | Python >= 3.11, boto3, AWS credentials and region from the environment | 0 ok, 2 usage/AWS error, 3 agent busy past `--wait`, 4 lease lost |
-| `mc_check.py` | stdlib only; `MCD_API_ID`, `MCD_API_TOKEN`, `MCD_API_BASE` (default dev API) | health: 0 match, 6 timeout (version, build or image digest not reported in time); validate: 0 something validated and no FAIL, 1 any FAIL, 7 nothing validated (all BACKEND / NOT_COVERED / SKIP, or no types); 2 usage |
+| `mc_check.py` | Python >= 3.11, stdlib only; `MCD_API_ID`, `MCD_API_TOKEN`, `MCD_API_BASE` (default dev API) | health: 0 match, 6 timeout (version, build or image digest not reported in time); validate: 0 something validated (PASS, EXPECTED or WARN) and no FAIL, 1 any FAIL, 7 nothing validated (all BACKEND / NOT_COVERED / SKIP, or no types); 2 usage, or `expected_warnings.toml` unreadable |
 
 Run `<script> <command> --help` for the options.
 
@@ -53,9 +53,17 @@ The CI logs of this repo are public. What the scripts print:
 - `mc_check.py`: health prints version, build and the image's tag and digest only; validate prints
   connection types, validation names and outcomes only. No ids, raw responses, stack
   traces, `additional_data` or validation messages.
-- `report.json` holds connection types, ids, outcomes and failed validation names.
+- `report.json` holds connection types, ids, outcomes and failed validation names, plus
+  which warnings were expected and which expected ones are stale.
   `--include-messages` adds the validations' friendly messages, which can contain hosts,
   users or account names: a report written with it must not be published.
+
+`mc_check.py validate` reads `expected_warnings.toml` (next to it; `--expected-warnings FILE`
+for another one): the warnings that are there on every run by design. A listed validation
+that warns prints as `EXPECTED` instead of `WARN`, and a connection with no other warning
+ends `EXPECTED`. A listed validation that fails is still a `FAIL`; one that passes gets a
+`stale expected warning` line. How to add or remove an entry: `docs/layer3.md`, "Expected
+warnings".
 
 Tests: `tests/test_agent_lease.py`, `tests/test_mc_check.py`, `tests/test_layer3_*.py` (no network), run by
 `run-linter`. Locally, without the repo's conftest:

@@ -1,0 +1,29 @@
+# Warnings the Layer 3 validations report on every run by design, read by
+# scripts/layer3/mc_check.py. How to maintain it: docs/layer3.md, "Expected warnings".
+#
+# A listed validation that warns prints as EXPECTED instead of WARN. One that fails is
+# still a FAIL. One that passes gets a "stale expected warning" notice: remove it here.
+#
+# Each [[expected]] block: a REST v2 connection type, the reason (one line, no names of
+# our environments: this repository is public) and the validation names it covers.
+
+[[expected]]
+connection_type = "databricks-metastore-sql-warehouse"
+reason = "The test identity has no access to the Databricks system tables, by a Security decision: branch code runs as that identity."
+validations = [
+  "validate_query_log_table_access",
+  "validate_query_log_table_statement_text",
+  "validate_uc_direct_lineage_table_access",
+  "validate_uc_direct_lineage_column_access",
+  "validate_lakeflow_job_table_access",
+  "validate_lakeflow_job_task_table_access",
+  "validate_lakeflow_job_run_table_access",
+  "validate_lakeflow_job_task_run_table_access",
+]
+
+[[expected]]
+connection_type = "bigquery"
+reason = "The test dataset has no external table."
+validations = [
+  "validate_external_table_access",
+]

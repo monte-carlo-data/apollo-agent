@@ -4,7 +4,8 @@
     health    poll the agent's reachability check until it reports the expected version,
               build and (optionally) image digest
     validate  run the connection validations of the given connection types and write a
-              report
+              report; warnings listed in expected_warnings.toml are reported as EXPECTED,
+              apart from new ones
 
 Environment: MCD_API_ID, MCD_API_TOKEN, MCD_API_BASE (default the dev API).
 
@@ -16,9 +17,10 @@ driver's error text (host, port, user, database, account), so they go into the r
 with --include-messages, and that report must not be published. Raw responses, stack
 traces and additional_data are never kept.
 
-Exit codes: health 0 match, 6 timeout; validate 0 something validated and no FAIL, 1 any
-FAIL, 7 nothing validated (every connection BACKEND, NOT_COVERED or SKIP, or none
-selected); 2 usage or credentials. Stdlib only.
+Exit codes: health 0 match, 6 timeout; validate 0 something validated (PASS, EXPECTED or
+WARN) and no FAIL, 1 any FAIL, 7 nothing validated (every connection BACKEND, NOT_COVERED
+or SKIP, or none selected); 2 usage, credentials or an unreadable expected-warnings list.
+Stdlib only (Python 3.11+, for tomllib).
 """
 
 from __future__ import annotations
@@ -29,12 +31,13 @@ import os
 import re
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 DEFAULT_BASE = "https://api.dev.getmontecarlo.com"
 EXIT_OK = 0
@@ -55,11 +58,14 @@ BACKOFF_SECONDS = (5, 15, 30)
 MAX_RETRY_AFTER = 60
 DEFAULT_RUN_POLL = 3
 MESSAGE_LIMIT = 300
+DEFAULT_EXPECTED_WARNINGS = Path(__file__).with_name("expected_warnings.toml")
 
-PASS, FAIL, WARN, SKIP, BACKEND, NOT_COVERED = (
+# EXPECTED: the connection's only warnings are ones the expected-warnings list names.
+PASS, FAIL, WARN, EXPECTED, SKIP, BACKEND, NOT_COVERED = (
     "PASS",
     "FAIL",
     "WARN",
+    "EXPECTED",
     "SKIP",
     "BACKEND",
     "NOT_COVERED",
@@ -333,6 +339,10 @@ class Result:
     outcome: str
     # name, outcome and friendly_message of each failed (or warned) validation
     failed_validations: list[dict[str, str]] = field(default_factory=list)
+    # names of the validations that passed; not in the report
+    passed_validations: list[str] = field(default_factory=list)
+    # names on the expected-warnings list that passed in this run
+    stale_expected_warnings: list[str] = field(default_factory=list)
 
     def as_dict(self, include_messages: bool = False) -> dict[str, Any]:
         keys = ("name", "friendly_message") if include_messages else ("name",)
@@ -343,6 +353,10 @@ class Result:
             "failed_validations": [
                 {k: v[k] for k in keys} for v in self.failed_validations
             ],
+            "expected_warnings": [
+                v["name"] for v in self.failed_validations if v["outcome"] == EXPECTED
+            ],
+            "stale_expected_warnings": self.stale_expected_warnings,
         }
 
 
@@ -405,7 +419,61 @@ def classify_run(
     ]
     if outcome == FAIL and not validations:
         failed = [entry("(run)", FAIL, "the run reported no validations")]
-    return Result(connection_type, connection_id, outcome, failed)
+    passed = [str(v.get("name") or "?") for v in by_outcome.get(PASS, [])]
+    return Result(connection_type, connection_id, outcome, failed, passed)
+
+
+def load_expected_warnings(path: Path) -> dict[str, dict[str, str]]:
+    """The expected-warnings list as connection type → validation name → reason."""
+    try:
+        blocks = tomllib.loads(path.read_text()).get("expected", [])
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise UsageError(f"cannot read {path.name}: {type(error).__name__}") from None
+    expected: dict[str, dict[str, str]] = {}
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
+        raise UsageError(f"{path.name}: expected must be [[expected]] blocks")
+    for block in blocks:
+        connection_type = block.get("connection_type")
+        reason = block.get("reason")
+        names = block.get("validations")
+        if not (
+            is_text(connection_type)
+            and is_text(reason)
+            and isinstance(names, list)
+            and names
+            and all(is_text(name) for name in names)
+        ):
+            raise UsageError(
+                f"{path.name}: every [[expected]] block needs connection_type, reason "
+                "and validations (a list of names)"
+            )
+        expected.setdefault(connection_type, {}).update(dict.fromkeys(names, reason))
+    return expected
+
+
+def is_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def mark_expected(result: Result, expected: Iterable[str]) -> None:
+    """Apply a connection type's expected warnings to its result.
+
+    Only warnings are relabelled, so a listed validation that fails stays a FAIL. The
+    connection becomes EXPECTED when every warning is a listed one; any other warning
+    keeps it WARN and is put first. A listed validation that passed is recorded as stale:
+    the list is out of date. Nothing passed in a BACKEND or SKIP run, so those get none.
+    """
+    names = list(expected)
+    if result.outcome == WARN:
+        for failed in result.failed_validations:
+            if failed["name"] in names:
+                failed["outcome"] = EXPECTED
+        result.failed_validations.sort(key=lambda failed: failed["outcome"] == EXPECTED)
+        if all(f["outcome"] == EXPECTED for f in result.failed_validations):
+            result.outcome = EXPECTED
+    result.stale_expected_warnings = [
+        name for name in names if name in result.passed_validations
+    ]
 
 
 def run_validation(api: Api, connection_id: str, deadline: float) -> dict[str, Any]:
@@ -518,8 +586,10 @@ def validate(
     timeout: int,
     report: Path,
     include_messages: bool = False,
+    expected_warnings: Path = DEFAULT_EXPECTED_WARNINGS,
 ) -> int:
     connection_ids, platform = load_connection_ids(spec)
+    expected = load_expected_warnings(expected_warnings)
     covered = [t for t in types if t in connection_ids]
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         futures = {
@@ -531,9 +601,16 @@ def validate(
             for t in types
         ]
     for result in results:
+        mark_expected(result, expected.get(result.connection_type, {}))
         print(f"{result.connection_type}: {result.outcome}")
         for failed in result.failed_validations:
             print(f"  - {failed['name']}: {failed['outcome']}")
+    for result in results:
+        for name in result.stale_expected_warnings:
+            print(
+                f"stale expected warning: {result.connection_type} {name} passed; "
+                f"remove it from {expected_warnings.name}"
+            )
     report.write_text(
         json.dumps(
             {
@@ -546,14 +623,15 @@ def validate(
     )
     failures = sum(r.outcome == FAIL for r in results)
     counts = {
-        o: sum(r.outcome == o for r in results) for o in (PASS, WARN, SKIP, BACKEND)
+        o: sum(r.outcome == o for r in results)
+        for o in (PASS, EXPECTED, WARN, SKIP, BACKEND)
     }
     counts[NOT_COVERED] = len(types) - len(covered)
     summary = " ".join(f"{k}={v}" for k, v in {FAIL: failures, **counts}.items())
     print(f"summary: {summary}")
     if failures:
         return EXIT_FAIL
-    if not any(r.outcome in (PASS, WARN) for r in results):
+    if not any(r.outcome in (PASS, EXPECTED, WARN) for r in results):
         log(f"nothing validated: {summary}")
         return EXIT_NOTHING_VALIDATED
     return EXIT_OK
@@ -624,6 +702,13 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "hosts, ports, users, databases or account names: a report written with this "
         "must not be published (no public CI artifacts)",
     )
+    p.add_argument(
+        "--expected-warnings",
+        type=Path,
+        default=DEFAULT_EXPECTED_WARNINGS,
+        metavar="FILE",
+        help="TOML list of the warnings that are expected on every run",
+    )
     return parser.parse_args(argv)
 
 
@@ -650,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
             args.timeout,
             args.report,
             args.include_messages,
+            args.expected_warnings,
         )
     except UsageError as error:
         log(f"error: {error}")
