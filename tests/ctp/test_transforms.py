@@ -611,10 +611,8 @@ def _make_databricks_step(raw_keys, output_key="databricks_provider"):
 
 
 class TestResolveDatabricksOauthTransform(TestCase):
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.oauth_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_databricks_managed_oauth_produces_callable(
         self, mock_config, mock_provider
     ):
@@ -625,10 +623,8 @@ class TestResolveDatabricksOauthTransform(TestCase):
         provider = state.derived["databricks_provider"]
         self.assertTrue(callable(provider))
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.azure_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
+    @patch("databricks.sdk.core.azure_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_azure_managed_oauth_uses_azure_service_principal(
         self, mock_config, mock_azure_provider
     ):
@@ -640,10 +636,8 @@ class TestResolveDatabricksOauthTransform(TestCase):
         call_kwargs = mock_config.call_args.kwargs
         self.assertEqual("tid", call_kwargs["azure_tenant_id"])
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.oauth_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_databricks_managed_config_uses_client_id_client_secret(
         self, mock_config, mock_provider
     ):
