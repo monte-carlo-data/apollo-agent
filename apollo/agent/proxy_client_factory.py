@@ -11,10 +11,6 @@ from apollo.common.agent.models import AgentError
 from apollo.common.agent.serde import decode_dictionary
 from apollo.integrations.base_proxy_client import BaseProxyClient
 from apollo.integrations.ctp.registry import CtpRegistry
-from apollo.integrations.db.salesforce_data_cloud_proxy_client import (
-    SalesforceDataCloudProxyClient,
-    SalesforceDataCloudCredentials,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +308,12 @@ def _get_proxy_client_salesforce_data_cloud(
     raw_credentials: dict | None,
     platform: str = "",
 ) -> BaseProxyClient:
+    # import driver modules only when needed
+    from apollo.integrations.db.salesforce_data_cloud_proxy_client import (
+        SalesforceDataCloudCredentials,
+        SalesforceDataCloudProxyClient,
+    )
+
     _ATTR_CONNECT_ARGS = "connect_args"
     if not raw_credentials or _ATTR_CONNECT_ARGS not in raw_credentials:
         raise ValueError(
