@@ -54,3 +54,6 @@ not at module level, and add its connection types to a table of the manifest. A 
 `requirements/<name>.in` with its packages (empty if it runs on core packages), an
 `-r requirements/<name>.in` line in `requirements.in` and a recompiled `requirements.txt`;
 `tests/test_requirements.py` checks all three.
+
+CI then installs it alone (core plus its extra), imports its driver and clients and runs its unit
+tests, and checks that core still starts without it: see [slim-builds-ci.md](slim-builds-ci.md).

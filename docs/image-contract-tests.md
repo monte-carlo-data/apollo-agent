@@ -83,6 +83,9 @@ CircleCI dynamic config (project setting "Enable dynamic config using setup work
 A change to the checks themselves (`check_image.py`, `in_image.py`) builds and checks all
 four targets on the branch.
 
+Slim images (built with `MCD_INTEGRATIONS`) and slim installs have their own jobs, kept by the
+same setup step with `# slim:` markers: see [slim-builds-ci.md](slim-builds-ci.md).
+
 ## Running locally
 
 Needs Docker. Images are built for `linux/amd64` (emulated on Apple Silicon, so slower).

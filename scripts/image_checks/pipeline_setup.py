@@ -33,6 +33,15 @@ Only platforms with markers are wired; none is required. ``--parameters-out`` wr
 the continuation's pipeline parameters ``layer3_platforms`` and
 ``layer3_connection_types`` (csv; ``all`` = every type the agent has a test connection
 for).
+
+Slim builds (YET-4029, docs/slim-builds-ci.md): ``slim-core`` runs on every build and has no
+marker. The ``slim-extras`` matrix (core plus one extra at a time) and the slim image check are
+kept on a feature branch that changes a file slim installs depend on (SLIM_PATTERNS: packaging,
+setup.py, the integration manifest, the slim checks, the CI config; both when the diff fails),
+and ``slim-extras`` also on ``main``. Markers, per job:
+    # slim:begin <job>   ... lines ...   # slim:end <job>
+    <a single line>  # slim:<job>
+with <job> in SLIM_JOBS.
 """
 
 from __future__ import annotations
@@ -66,6 +75,17 @@ CHECK_FILES = (
     "scripts/image_checks/check_image.py",
     "scripts/image_checks/in_image.py",
 )
+# A change to any of these can break a slim install or a slim image in a way slim-core (which
+# always runs) does not see: what an extra or a selection installs, which modules each
+# integration owns, the slim checks themselves, or the jobs that run them.
+SLIM_PATTERNS = PACKAGING_PATTERNS + (
+    re.compile(r"^setup\.py$"),
+    re.compile(r"^apollo/integrations/integrations\.toml$"),
+    re.compile(r"^scripts/slim_checks/"),
+    re.compile(r"^scripts/image_checks/(check_image|in_image)\.py$"),
+    re.compile(r"^\.circleci/"),
+)
+SLIM_JOBS: tuple[str, ...] = ("extras", "image")
 IMPACT_MAP_TIMEOUT = 300
 PLATFORMS: tuple[str, ...] = ("aws", "gcp", "azure")
 ALL_CONNECTION_TYPES = "all"
@@ -82,10 +102,10 @@ UNTRUSTED_BRANCH_PREFIXES: tuple[str, ...] = (
 )
 _CONNECTION_TYPE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
-IMAGE_CHECK, LAYER3 = "image-check", "layer3"
-_BEGIN = re.compile(r"^\s*# (image-check|layer3):begin (\S+)\s*$")
-_END = re.compile(r"^\s*# (image-check|layer3):end (\S+)\s*$")
-_LINE = re.compile(r"#\s*(image-check|layer3):(\S+)\s*$")
+IMAGE_CHECK, LAYER3, SLIM = "image-check", "layer3", "slim"
+_BEGIN = re.compile(r"^\s*# (image-check|layer3|slim):begin (\S+)\s*$")
+_END = re.compile(r"^\s*# (image-check|layer3|slim):end (\S+)\s*$")
+_LINE = re.compile(r"#\s*(image-check|layer3|slim):(\S+)\s*$")
 
 
 def log(message: str) -> None:
@@ -98,10 +118,38 @@ class Selection:
     reason: str
     impact: dict[str, Any] | None = None
     packaging_files: list[str] = field(default_factory=list)
+    # Files changed since the merge base with main; None when unknown (not a branch build, or
+    # the diff failed).
+    changed_files: list[str] | None = None
 
 
 def is_packaging_file(path: str) -> bool:
     return any(p.search(path) for p in PACKAGING_PATTERNS)
+
+
+def is_slim_file(path: str) -> bool:
+    return any(p.search(path) for p in SLIM_PATTERNS)
+
+
+@dataclass
+class Slim:
+    jobs: list[str]
+    reason: str
+
+
+def select_slim(kind: str, branch: str | None, changed_files: list[str] | None) -> Slim:
+    """Which of SLIM_JOBS run (slim-core always runs and is not selected here)."""
+    if kind == "protected" and branch == MAIN_BRANCH:
+        return Slim(["extras"], "main: every merge runs the extras matrix")
+    if kind != "branch":
+        return Slim([], f"{kind} build")
+    if changed_files is None:
+        return Slim(list(SLIM_JOBS), "could not list the changed files (fail-open)")
+    slim_files = [f for f in changed_files if is_slim_file(f)]
+    if not slim_files:
+        return Slim([], "nothing slim installs depend on changed")
+    shown = ", ".join(slim_files[:5]) + (" ..." if len(slim_files) > 5 else "")
+    return Slim(list(SLIM_JOBS), f"changed: {shown}")
 
 
 def pipeline_kind(branch: str | None, tag: str | None) -> str:
@@ -187,11 +235,19 @@ def select_targets(
 
 
 def render(
-    template: str, targets: list[str], layer3_platforms: list[str] | None = None
+    template: str,
+    targets: list[str],
+    layer3_platforms: list[str] | None = None,
+    slim_jobs: list[str] | None = None,
 ) -> str:
-    """Drop the blocks and lines of image targets not in ``targets`` and of Layer 3
-    platforms not in ``layer3_platforms``; raises ValueError on bad markers."""
-    selected = {IMAGE_CHECK: set(targets), LAYER3: set(layer3_platforms or [])}
+    """Drop the blocks and lines of image targets not in ``targets``, of Layer 3
+    platforms not in ``layer3_platforms`` and of slim jobs not in ``slim_jobs``; raises
+    ValueError on bad markers."""
+    selected = {
+        IMAGE_CHECK: set(targets),
+        LAYER3: set(layer3_platforms or []),
+        SLIM: set(slim_jobs or []),
+    }
     seen: set[tuple[str, str]] = set()
     out: list[str] = []
     open_block: tuple[str, str] | None = None
@@ -246,6 +302,8 @@ def _known(family: str, name: str, number: int) -> None:
         raise ValueError(f"line {number}: unknown target {name!r}")
     if family == LAYER3 and name not in PLATFORMS:
         raise ValueError(f"line {number}: unknown Layer 3 platform {name!r}")
+    if family == SLIM and name not in SLIM_JOBS:
+        raise ValueError(f"line {number}: unknown slim job {name!r}")
 
 
 @dataclass
@@ -447,7 +505,13 @@ def main(argv: list[str] | None = None) -> int:
             else ""
         )
     )
-    args.out.write_text(render(template, selection.targets, layer3.platforms))
+    slim = select_slim(kind, os.environ.get("CIRCLE_BRANCH"), selection.changed_files)
+    log(
+        f"slim jobs: slim-core, {', '.join(slim.jobs) or 'nothing else'} ({slim.reason})"
+    )
+    args.out.write_text(
+        render(template, selection.targets, layer3.platforms, slim.jobs)
+    )
     if args.parameters_out:
         args.parameters_out.write_text(json.dumps(layer3.parameters()) + "\n")
     return 0
@@ -456,6 +520,7 @@ def main(argv: list[str] | None = None) -> int:
 def select_branch(args: argparse.Namespace) -> Selection:
     base, changed = changed_files_against_main()
     selection = select_targets(changed, impact_map_runner(args.impact_map, base))
+    selection.changed_files = changed
     if args.checklist and selection.impact is not None:
         write_checklist(args.impact_map, base, args.checklist)
     elif args.checklist and changed is not None and not selection.packaging_files:
