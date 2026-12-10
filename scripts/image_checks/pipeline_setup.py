@@ -54,6 +54,8 @@ UNCHECKED_BRANCHES = ("dev", "main")
 QUEUE_PREFIX = "gh-readonly-queue/"
 PACKAGING_PATTERNS = (
     re.compile(r"^requirements[^/]*$"),
+    # requirements/<integration>.in and select.sh: the per-integration package lists.
+    re.compile(r"^requirements/"),
     re.compile(r"^Dockerfile$"),
     re.compile(r"^\.dockerignore$"),
     re.compile(r"^resources/"),

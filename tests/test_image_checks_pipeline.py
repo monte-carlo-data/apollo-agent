@@ -63,6 +63,8 @@ def _never_called():
         "requirements.txt",
         "requirements-lambda.in",
         "requirements-dev.txt",
+        "requirements/snowflake.in",
+        "requirements/select.sh",
         "Dockerfile",
         ".dockerignore",
         "resources/lambda/openssl/openssl_tls1.cnf",

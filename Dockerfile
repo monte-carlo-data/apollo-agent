@@ -166,6 +166,14 @@ RUN groupadd --gid 1000 mcdagent \
 USER mcdagent
 
 COPY --chown=mcdagent:mcdagent requirements.txt ./
+COPY --chown=mcdagent:mcdagent requirements/ ./requirements/
+
+# MCD_INTEGRATIONS: which integrations' Python packages the image ships. `all` (the
+# default) installs requirements.txt, today's image. A comma-separated list of names
+# (e.g. `snowflake`) installs requirements/core.in plus requirements/<name>.in for each,
+# at the versions pinned in requirements.txt (see requirements/select.sh). System
+# packages (ODBC driver, Oracle Instant Client, kinit) are installed either way.
+ARG MCD_INTEGRATIONS=all
 
 # Everything below runs in one RUN so the deleted files never land in any layer:
 # Scout indexes each layer, not just the final filesystem.
@@ -183,7 +191,8 @@ COPY --chown=mcdagent:mcdagent requirements.txt ./
 #   credentials. None of these suites run here.
 RUN python -m venv $VENV_DIR \
     && . $VENV_DIR/bin/activate \
-    && pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir $(sh requirements/select.sh "$MCD_INTEGRATIONS") \
+    && rm -rf requirements \
     && pip install --no-cache-dir -U pip setuptools \
     && ls -d $VENV_DIR/lib/python*/site-packages/setuptools/_vendor/platformdirs-*.dist-info \
     && rm -rf $VENV_DIR/lib/python*/site-packages/pip/_vendor/bom.cdx.json \
@@ -197,10 +206,11 @@ RUN python -m venv $VENV_DIR \
     # teradatasql bundles its Go driver for every OS/CPU (Windows, macOS, AIX, POWER,
     # 32-bit, ARM) but loads only the one for the running platform: teradatasql.so,
     # or teradatasql.fips.so on FIPS hosts (see teradatasql/__init__.py). Scanners
-    # flag the vendored Go modules in every copy, so keep only the native ones.
+    # flag the vendored Go modules in every copy, so keep only the native ones. An image
+    # built without Teradata has no driver to trim; with `all` it must be there.
     && TD=$(echo $VENV_DIR/lib/python*/site-packages/teradatasql) \
     && rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
-    && if [ "$(uname -m)" = x86_64 ]; then \
+    && if [ "$(uname -m)" = x86_64 ] && { [ -d $TD ] || [ "$MCD_INTEGRATIONS" = all ]; }; then \
          rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi
 
 # copy sources in the last step so we don't install python libraries due to a change in source code
@@ -257,9 +267,14 @@ RUN dnf install -y libxcrypt-compat
 
 COPY requirements.txt ./
 COPY requirements-lambda.txt ./
+COPY requirements/ ./requirements/
+# Integrations to ship, see the base stage.
+ARG MCD_INTEGRATIONS=all
 RUN pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" \
-    -r requirements.txt \
+    $(sh requirements/select.sh "$MCD_INTEGRATIONS") \
     -r requirements-lambda.txt \
+    # requirements/ sits in the task root, which the lambda stage copies whole.
+    && rm -rf requirements \
     # Bundled test suites with fake keys and credentials, see the base stage.
     && rm -rf "${LAMBDA_TASK_ROOT}/Crypto/SelfTest" "${LAMBDA_TASK_ROOT}/pandas/tests" \
               "${LAMBDA_TASK_ROOT}/impala/tests"
@@ -519,6 +534,9 @@ RUN pkgs=""; \
 
 COPY requirements.txt /
 COPY requirements-azure.txt /
+COPY requirements/ /requirements/
+# Integrations to ship, see the base stage.
+ARG MCD_INTEGRATIONS=all
 # Azure Functions host puts BOTH wwwroot (app code) and .python_packages/lib/site-packages (deps) on
 # sys.path — these two roots must stay separate; consolidating them would silently break imports.
 # Install deps into the Functions app-package dir (not system site-packages) so the
@@ -526,9 +544,10 @@ COPY requirements-azure.txt /
 # protobuf and the worker's bundled protobuf co-load and SIGSEGV the worker on py3.13+.
 # No setuptools/pkg_resources needed here (opentelemetry moved off it; remaining users
 # guard the import) — except for distutils, installed separately below.
-RUN pip install --no-cache-dir \
+RUN cd / && pip install --no-cache-dir \
     --target=/home/site/wwwroot/.python_packages/lib/site-packages \
-    -r /requirements.txt -r /requirements-azure.txt \
+    $(sh /requirements/select.sh "$MCD_INTEGRATIONS") -r /requirements-azure.txt \
+    && rm -rf /requirements \
     && chown -R mcdagent:mcdagent /home/site/wwwroot/.python_packages \
     # Drop the SBOM the azure-functions-durable wheel bundles at the site-packages
     # root: it lists stale versions that aren't installed, tripping scout false positives.
@@ -540,7 +559,7 @@ RUN pip install --no-cache-dir \
     # The Teradata driver ships its Go library for every OS/CPU; see the base stage.
     && TD=/home/site/wwwroot/.python_packages/lib/site-packages/teradatasql \
     && rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
-    && if [ "$(uname -m)" = x86_64 ]; then \
+    && if [ "$(uname -m)" = x86_64 ] && { [ -d $TD ] || [ "$MCD_INTEGRATIONS" = all ]; }; then \
          rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi
 
 # distutils for lambda-git, whose `git` module (imported by GitCloneClient for Looker

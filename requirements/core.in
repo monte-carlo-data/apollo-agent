@@ -1,0 +1,21 @@
+# Packages every agent image needs, whatever integrations it ships: the agent runtime, HTTP,
+# templating, the MCP client, JWT and AWS (through agent-base). Versions come from
+# requirements.txt, passed as a constraint by requirements/select.sh.
+agent-base @ git+https://github.com/monte-carlo-data/agent-base.git@v0.0.7
+cachetools
+cerberus
+cryptography
+flask
+flask-compress
+gunicorn
+werkzeug
+httpcore
+httpx
+jinja2
+mcp
+pydantic
+pyjwt
+retry2
+requests
+urllib3
+typing-extensions

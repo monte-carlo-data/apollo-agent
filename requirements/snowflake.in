@@ -1,0 +1,2 @@
+# Snowflake connector (snowflake, snowflake key-pair and OAuth connections).
+snowflake-connector-python

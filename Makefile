@@ -37,9 +37,12 @@ publish-docs: generate-docs
 # linux/amd64 and runs the same checks CI runs: make image-check TARGET=lambda
 IMAGE_TARGETS=generic cloudrun lambda azure
 TARGET?=generic
+# Integrations the image ships (Dockerfile MCD_INTEGRATIONS): all, or e.g. snowflake
+MCD_INTEGRATIONS?=all
 image-check:
 	docker buildx build --platform linux/amd64 --target $(TARGET) \
 		--build-arg code_version=0.0.0-local --build-arg build_number=0 \
+		--build-arg MCD_INTEGRATIONS=$(MCD_INTEGRATIONS) \
 		--tag apollo-check:$(TARGET) --load .
 	python3 scripts/image_checks/check_image.py --target $(TARGET) --image apollo-check:$(TARGET) \
 		--expected-version 0.0.0-local,0
