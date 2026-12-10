@@ -61,7 +61,8 @@ marker is present:
   build a new custom image from the new agent version and redeploy it.
 - The health response adds `platform_info.custom_build: true` and
   `platform_info.custom_build_integrations` (the sorted integration names from the marker), and
-  reports `env.MCD_AGENT_IS_REMOTE_UPGRADABLE` as `"false"`.
+  reports `env.MCD_AGENT_IS_REMOTE_UPGRADABLE` as `"false"`. When the variable is set to
+  `true`, the health `warnings` say it is ignored.
 
 A marker that cannot be read, is empty, lists `all` or lists unknown names still makes the image
 custom (refusing an upgrade by mistake is visible and fixed by a rebuild; upgrading a custom image
