@@ -1,0 +1,29 @@
+{
+  "connections": [
+    {
+      "name": "warehouse",
+      "connection_type": "postgres",
+      "credentials": {
+        "connect_args": {
+          "host": "db.example.com",
+          "port": 5432,
+          "dbname": "analytics",
+          "user": "monte_carlo_readonly",
+          "password": {"$env": "WAREHOUSE_PASSWORD"}
+        }
+      }
+    },
+    {
+      "name": "orders-mysql",
+      "connection_type": "mysql",
+      "credentials": {
+        "connect_args": {
+          "host": "mysql.example.com",
+          "port": 3306,
+          "user": "monte_carlo_readonly",
+          "password": {"$env": "ORDERS_MYSQL_PASSWORD"}
+        }
+      }
+    }
+  ]
+}
