@@ -231,10 +231,15 @@ OPTIONAL_NOT_NEEDED: dict[tuple[str, str], str] = {
 }
 
 
+_EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
+
+
 def _optional_dependencies(distribution: str) -> set[str]:
+    """Requires-Dist names behind an `extra` marker. Only the driver's own optional
+    dependencies: those of the packages it pulls in are not checked."""
     names = set()
     for requirement in importlib.metadata.requires(distribution) or []:
-        if "extra ==" in requirement:
+        if _EXTRA_MARKER_RE.search(requirement):
             match = _SPEC_NAME_RE.match(requirement)
             assert match, requirement
             names.add(select_requirements.normalize(match.group(1)))
@@ -261,14 +266,19 @@ def test_selection_installs_what_the_full_image_gives_its_drivers(name: str):
 
 
 def test_optional_not_needed_entries_are_still_relevant():
+    checked, not_installed = 0, set()
     for driver, package in OPTIONAL_NOT_NEEDED:
         try:
             optional = _optional_dependencies(driver)
         except importlib.metadata.PackageNotFoundError:
-            pytest.skip(f"{driver} is not installed here")
+            not_installed.add(driver)
+            continue
         assert (
             package in optional
         ), f"{driver} no longer has {package} as an optional dependency"
+        checked += 1
+    if not checked:
+        pytest.skip(f"none of the drivers is installed here: {sorted(not_installed)}")
 
 
 def _run_setup() -> tuple[dict, dict]:
