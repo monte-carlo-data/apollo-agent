@@ -108,7 +108,7 @@ imports = ["simple_salesforce"]
 connection_types = ["salesforce-data-cloud"]
 imports = ["salesforcecdpconnector.connection"]
 
-[integrations.aws]
+[integrations.aws-services]
 # S3, Glue, Athena and MSK use boto3, which is core.
 connection_types = ["s3", "glue", "athena", "msk-connect", "msk-kafka"]
 imports = []
