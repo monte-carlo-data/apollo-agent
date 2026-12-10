@@ -22,6 +22,10 @@ parameters:
     description: Keep the Layer 3 jobs (feature branches with a packaging change only)
     type: boolean
     default: true
+  slim_nightly:
+    description: Run only the slim-nightly workflow (set by the nightly schedule; docs/slim-builds-ci.md)
+    type: boolean
+    default: false
 
 orbs:
   continuation: circleci/continuation@2.0.1
