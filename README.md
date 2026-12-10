@@ -69,6 +69,9 @@ You can also execute the agent building and running a Docker image:
 docker build -t local_agent --target generic --platform=linux/amd64 .
 docker run --rm --name local_agent -p8081:8081 -ePORT=8081 -it local_agent
 ```
+To build an image with only the integrations you use (for example `--build-arg MCD_INTEGRATIONS=snowflake`),
+see [docs/custom-images.md](docs/custom-images.md).
+
 Or running the latest dev image from DockerHub:
 ```shell
 docker run --rm --name dev_agent -p8081:8081 -ePORT=8081 -it montecarlodata/pre-release-agent:latest-generic

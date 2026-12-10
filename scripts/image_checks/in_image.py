@@ -11,6 +11,7 @@ else on stdout (log lines from imported modules) is ignored by the caller.
 import concurrent.futures
 import glob
 import importlib
+import importlib.util
 import json
 import os
 import shutil
@@ -24,6 +25,10 @@ import urllib.request
 from typing import Any, Callable
 
 RESULT_MARKER = "@@IMAGE-CHECK-RESULT@@"
+# Relative to the image's working directory, which check_image.py sets to the app root.
+MANIFEST_PATH = os.path.join("apollo", "integrations", "integrations.toml")
+MARKER_PATH = os.path.join("apollo", "agent", "custom_build")
+SELECTION_ENV = "MCD_INTEGRATIONS"
 
 
 def _error_text(exc: BaseException) -> str:
@@ -69,14 +74,47 @@ PROBES: dict[str, Callable[[], None]] = {
 }
 
 
+def _is_installed(module: str) -> bool:
+    """Whether ``module`` exists in the image, without importing it (its parents may be)."""
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:
+        return False
+
+
+def _import(module: str) -> dict[str, Any]:
+    try:
+        importlib.import_module(module)
+        return {"name": module, "ok": True}
+    except BaseException as exc:  # SystemExit from an entry module counts too
+        return {"name": module, "ok": False, "error": _error_text(exc)}
+
+
 def run_imports(request: dict[str, Any]) -> dict[str, Any]:
-    results = []
-    for module in request["modules"]:
+    """Import ``modules``; ``if_installed`` only when present; ``absent`` must not exist."""
+    results = [_import(module) for module in request["modules"]]
+    for module in request.get("if_installed", []):
+        if _is_installed(module):
+            results.append(_import(module))
+        else:
+            results.append({"name": module, "ok": True, "skipped": True})
+    absent = []
+    for module in request.get("absent", []):
         try:
-            importlib.import_module(module)
-            results.append({"name": module, "ok": True})
-        except BaseException as exc:  # SystemExit from an entry module counts too
-            results.append({"name": module, "ok": False, "error": _error_text(exc)})
+            spec = importlib.util.find_spec(module)
+        except ModuleNotFoundError:
+            spec = None
+        except (
+            BaseException
+        ) as exc:  # a parent package that fails to import is not absence
+            absent.append({"name": module, "ok": False, "error": _error_text(exc)})
+            continue
+        if spec is None:
+            absent.append({"name": module, "ok": True})
+        else:
+            absent.append(
+                {"name": module, "ok": False, "error": f"installed at {spec.origin}"}
+            )
     probes = []
     for name in request.get("probes", []):
         try:
@@ -84,7 +122,32 @@ def run_imports(request: dict[str, Any]) -> dict[str, Any]:
             probes.append({"name": name, "ok": True})
         except BaseException as exc:
             probes.append({"name": name, "ok": False, "error": _error_text(exc)})
-    return {"imports": results, "probes": probes}
+    return {"imports": results, "probes": probes, "absent": absent}
+
+
+def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
+    """The image's integration selection, its manifest and its custom build marker."""
+    info: dict[str, Any] = {"selection": os.environ.get(SELECTION_ENV)}
+    if os.path.exists(MANIFEST_PATH):
+        import tomllib  # the image's Python (3.13+), not the CI host's
+
+        with open(MANIFEST_PATH, "rb") as f:
+            raw = tomllib.load(f)
+        info["integrations"] = {
+            name: list(entry.get("imports", []))
+            for name, entry in raw.get("integrations", {}).items()
+        }
+    else:
+        info["integrations"] = None  # an image from before the manifest existed
+    marker: dict[str, Any] = {"exists": os.path.lexists(MARKER_PATH)}
+    if marker["exists"]:
+        try:
+            with open(MARKER_PATH, encoding="utf-8") as f:
+                marker["content"] = f.read()
+        except Exception as exc:  # the agent's user must be able to read it
+            marker["error"] = _error_text(exc)
+    info["marker"] = marker
+    return info
 
 
 def _is_shared_object(name: str) -> bool:
@@ -199,6 +262,7 @@ def run_lambda_health(request: dict[str, Any]) -> dict[str, Any]:
 
 MODES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "imports": run_imports,
+    "build-info": run_build_info,
     "ldd": run_ldd,
     "http-health": run_http_health,
     "lambda-health": run_lambda_health,

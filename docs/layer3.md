@@ -24,7 +24,8 @@ Layer 3 jobs of a platform only when all of these hold:
   A packaging change on those branches gets Layers 1 and 2 only (the image checks still
   run); for Layer 3, a person pushes the change to a branch of their own;
 - the branch changes packaging (`requirements*`, `Dockerfile`, `.dockerignore`,
-  `resources/`) against `main`;
+  `resources/`, `scripts/select_integrations.py`, `scripts/select_requirements.py`) against
+  `main`;
 - the impact map lists the platform in `platforms`. If the impact map is missing or fails,
   every wired platform runs and every connection type is validated (fail-open).
 

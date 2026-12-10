@@ -142,7 +142,7 @@ def test_import_failures_are_reported_per_module(capsys):
         in out
     )
     assert len(checker.report.failures) == 2
-    modules = checker.requests[0]["modules"]
+    modules = checker.requests[-1]["modules"]
     assert (
         "pyodbc" in modules and "apollo.interfaces.lambda_function.handler" in modules
     )
