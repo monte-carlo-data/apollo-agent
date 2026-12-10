@@ -522,7 +522,8 @@ class Agent:
                 extra=self._logging_utils.build_extra(
                     trace_id=trace_id,
                     operation_name="update",
-                    extra={"image": image, **kwargs},
+                    # Names only: parameter values (e.g. Azure env settings) are not logged.
+                    extra={"image": image, "arguments": sorted(kwargs)},
                 ),
             )
             raise RemoteUpgradeNotSupportedError()
