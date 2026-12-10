@@ -112,7 +112,7 @@ any other option in `HARNESS_ARGS` (for example `HARNESS_ARGS="--network my-net 
 
 Exit status: `0` when nothing failed (warnings allowed), `1` when a check failed, `2` for a usage
 or configuration error (for example an environment variable the connections file names is not
-set), reported before anything runs.
+set, or an image not built for `linux/amd64`), reported before anything runs.
 
 ## The connections file
 
@@ -148,6 +148,8 @@ Any value in `credentials` can be read from elsewhere instead of written in the 
   with `[REDACTED]` in everything the harness prints or writes, including the agent's errors, the
   JSON result and `--verbose` output (also in JSON-escaped and URL-encoded form). A secret
   shorter than 4 characters can't be redacted reliably, so the harness refuses to run with one.
+  Numbers under those keys (a numeric password) are redacted too when they have 4 digits or
+  more; shorter numbers, such as timeouts, are shown.
 - Prefer `$env` or `$file` over writing secrets in the connections file.
 
 ## What a connection check proves, and the permissions it needs
@@ -231,5 +233,7 @@ python3 scripts/harness/check_agent_image.py --image my-agent:lambda --target la
 
 The harness raises confidence that the image works; it can't guarantee it. It doesn't run Monte
 Carlo's collection or its full connection validations, which need the agent deployed and
-registered with Monte Carlo. Images must be built for `linux/amd64` (on other machines Docker
-runs them emulated, which is slower but works).
+registered with Monte Carlo. Images must be built for `linux/amd64` (`docker build --platform
+linux/amd64`); the harness refuses any other platform, since Docker would otherwise fetch the
+`linux/amd64` image of the same name from a registry. On other machines Docker runs them
+emulated, which is slower but works.
