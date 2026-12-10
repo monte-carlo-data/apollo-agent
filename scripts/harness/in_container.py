@@ -42,7 +42,13 @@ def serve() -> None:
     os.dup2(log.fileno(), 1)
     os.dup2(log.fileno(), 2)
     sys.stdout = sys.stderr = log
-    from wsgiref.simple_server import WSGIRequestHandler, make_server
+    from socketserver import ThreadingMixIn
+    from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
+
+    class ThreadingServer(ThreadingMixIn, WSGIServer):
+        # One thread per request: a connection check stuck in a driver's connect must not
+        # hold up the next ones.
+        daemon_threads = True
 
     class QuietHandler(WSGIRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -51,7 +57,9 @@ def serve() -> None:
     try:
         from apollo.interfaces.generic.main import app
 
-        server = make_server(HOST, PORT, app, handler_class=QuietHandler)
+        server = make_server(
+            HOST, PORT, app, server_class=ThreadingServer, handler_class=QuietHandler
+        )
     except BaseException:
         # Stay up, so the harness can still read the log; requests see the failure at once.
         traceback.print_exc()
@@ -81,6 +89,8 @@ def request() -> dict[str, Any]:
                 return _response(resp.status, resp.read())
         except urllib.error.HTTPError as exc:
             return _response(exc.code, exc.read())
+        except TimeoutError:
+            return {"error": f"no answer within {spec.get('timeout', 60)}s (--timeout)"}
         except (urllib.error.URLError, ConnectionError) as exc:
             if os.path.exists(FAILED_FILE):
                 return {"error": "the agent failed to start (see its log)"}
