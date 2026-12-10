@@ -167,7 +167,9 @@ RUN apt-get update \
 # verifying repository signatures with sqv. They carry unfixed distro CVEs, so
 # remove them. curl stays: the generic agent's docs tell operators to
 # `kubectl exec … curl` the health endpoints, and git still needs libcurl.
-# The checks at the end follow the image's system packages (see integration-selection).
+# The checks at the end follow the image's system packages (see integration-selection); the
+# first one makes sure the list was read (it always has core's git), so that a missing list
+# fails the build instead of skipping every install.
 RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
     pkgs=""; \
     for p in gnupg gnupg2 gnupg1 gnupg-l10n gnupg-utils gpg gpg-agent gpg-wks-client \
@@ -175,6 +177,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
         dpkg -s "$p" >/dev/null 2>&1 && pkgs="$pkgs $p"; \
     done; \
     if [ -n "$pkgs" ]; then apt-get purge -y --auto-remove $pkgs; fi \
+    && grep -Fqx git /tmp/build/system-packages \
     && command -v git && command -v curl && { command -v sqv || command -v gpgv; } \
     && { ! grep -qx openssh-client /tmp/build/system-packages || command -v ssh; } \
     && { ! grep -qx kerberos /tmp/build/system-packages || command -v kinit; } \
@@ -398,9 +401,13 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 # msodbcsql17 declare package deps on them; the driver links libcrypto, not the
 # CLI. The libraries stay: libcurl (rpm, dnf, git https) and openssl-libs.
 # The openssl package comes with the system packages of some integrations only, so it is
-# removed when it is there. Must run before the rpmdb removal below.
-RUN pkgs=curl-minimal; if rpm -q openssl >/dev/null; then pkgs="$pkgs openssl"; fi; \
-    rpm -e --nodeps $pkgs \
+# removed when it is there. Must run before the rpmdb removal below. The grep makes sure the
+# list of system packages was read (it always has core's git; see system-base).
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    grep -Fqx git /tmp/build/system-packages \
+    && pkgs=curl-minimal \
+    && if rpm -q openssl >/dev/null; then pkgs="$pkgs openssl"; fi \
+    && rpm -e --nodeps $pkgs \
     && ! command -v curl && ! command -v openssl
 
 # VULN-464
@@ -613,6 +620,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
     if [ -n "$pkgs" ]; then apt-get purge -y --auto-remove $pkgs; fi \
     && apt-get clean \
     && find /FuncExtensionBundles -type d -path '*/runtimes/win*' -prune -exec rm -rf {} + \
+    && grep -Fqx git /tmp/build/system-packages \
     && command -v git && command -v gpgv \
     && { ! grep -qx openssh-client /tmp/build/system-packages || command -v ssh; } \
     && { ! grep -qx kerberos /tmp/build/system-packages || command -v kinit; } \
