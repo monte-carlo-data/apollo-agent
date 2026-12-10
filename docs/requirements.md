@@ -25,6 +25,10 @@ Rules, checked by `tests/test_requirements.py`:
   coming from that file, and every locked package is needed by core or some integration.
 - Each integration's driver modules (the manifest's `imports`) are installed by core plus that
   integration's file, and none by core alone.
+- A driver's optional dependencies that the full lock installs are in its integration's file too,
+  since drivers import them when present (databricks-sql-connector fetches Arrow results with
+  pyarrow; clickhouse-connect uses orjson and tzlocal). The exceptions, optional packages the agent
+  never uses (DataFrame APIs, test extras), are listed with a reason in the test.
 
 To change a version, edit the file that lists the package and recompile `requirements.txt` as
 the [README](../README.md#1-updating-vulnerable-dependencies) describes.

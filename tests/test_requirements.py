@@ -193,6 +193,84 @@ def test_selection_installs_the_integrations_drivers(name: str):
         assert not dists & core, f"core installs {module}, the driver of {name}"
 
 
+# Optional dependencies of a driver (Requires-Dist with an `extra ==` marker) that the full lock
+# installs but an integration's selection leaves out, each with why that changes nothing the agent
+# does. Any other such dependency must be in the integration's requirements file: drivers import
+# optional packages when present (databricks-sql-connector fetches Arrow results with pyarrow,
+# clickhouse-connect parses JSON with orjson and finds the local zone with tzlocal), so leaving one
+# out makes a slim agent behave differently from the full one.
+OPTIONAL_NOT_NEEDED: dict[tuple[str, str], str] = {
+    ("databricks-sdk", "httpx"): "dev and openai extras only",
+    (
+        "clickhouse-connect",
+        "numpy",
+    ): "query_np/query_df only; the agent uses the DB-API",
+    ("clickhouse-connect", "pandas"): "query_df only; the agent uses the DB-API",
+    ("clickhouse-connect", "pyarrow"): "Arrow queries only; the agent uses the DB-API",
+    (
+        "clickhouse-connect",
+        "tzdata",
+    ): "zoneinfo uses the image's system time zone database",
+    ("snowflake-connector-python", "more-itertools"): "development extra",
+    ("snowflake-connector-python", "numpy"): "development extra",
+    (
+        "snowflake-connector-python",
+        "pandas",
+    ): "fetch_pandas_* only, which the agent never calls",
+    (
+        "snowflake-connector-python",
+        "pyarrow",
+    ): "fetch_pandas_*/fetch_arrow_* only, never called",
+    ("duckdb", "numpy"): "DataFrame/NumPy results only, which the agent never requests",
+    ("duckdb", "pandas"): "DataFrame results only, which the agent never requests",
+    ("duckdb", "pyarrow"): "Arrow results only, which the agent never requests",
+    ("oracledb", "numpy"): "test extra",
+    ("oracledb", "pandas"): "test extra",
+    ("oracledb", "pyarrow"): "test extra",
+    ("simple-salesforce", "pytz"): "test extra",
+}
+
+
+def _optional_dependencies(distribution: str) -> set[str]:
+    names = set()
+    for requirement in importlib.metadata.requires(distribution) or []:
+        if "extra ==" in requirement:
+            match = _SPEC_NAME_RE.match(requirement)
+            assert match, requirement
+            names.add(select_requirements.normalize(match.group(1)))
+    return names
+
+
+@pytest.mark.parametrize("name", [n for n in NAMES if INTEGRATIONS[n]["imports"]])
+def test_selection_installs_what_the_full_image_gives_its_drivers(name: str):
+    selected = {p.name for p in select_requirements.select(LOCK, [name])}
+    drivers = set().union(*_driver_distributions(name).values())
+    missing = sorted(
+        (driver, package)
+        for driver in drivers
+        for package in _optional_dependencies(driver)
+        if package in LOCKED
+        and package not in selected
+        and (driver, package) not in OPTIONAL_NOT_NEEDED
+    )
+    assert not missing, (
+        f"the full image gives {name}'s driver these optional packages, a {name} selection does "
+        f"not: {missing}. Add them to requirements/{name}.in, or to OPTIONAL_NOT_NEEDED with why "
+        "the agent does not need them"
+    )
+
+
+def test_optional_not_needed_entries_are_still_relevant():
+    for driver, package in OPTIONAL_NOT_NEEDED:
+        try:
+            optional = _optional_dependencies(driver)
+        except importlib.metadata.PackageNotFoundError:
+            pytest.skip(f"{driver} is not installed here")
+        assert (
+            package in optional
+        ), f"{driver} no longer has {package} as an optional dependency"
+
+
 def _run_setup() -> tuple[dict, dict]:
     """setup()'s keyword arguments and setup.py's globals."""
     captured: dict = {}
