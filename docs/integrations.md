@@ -28,7 +28,8 @@ A comma-separated list of integration names from the manifest, for example
 - Set: only the connection types of the listed integrations, plus `[core]`, are served. A
   request for another connection type of the manifest is refused before any client code runs.
   Connection types the manifest does not list (custom connectors) are not affected.
-- Unknown names select nothing and are reported in the health response's `warnings`.
+- Unknown names select nothing; they are logged as a warning when the agent starts and reported
+  in the health response's `warnings`.
 
 `/api/v1/agent/connectors/types` returns only the native connection types the selection
 allows. The health response includes `MCD_INTEGRATIONS` in `env`, like any `MCD_` variable.

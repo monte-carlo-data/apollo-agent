@@ -21,7 +21,7 @@ from apollo.agent.additional_env_vars import (
     sanitized_blob_for_health,
 )
 from apollo.agent.evaluation_utils import AgentEvaluationUtils
-from apollo.agent.integrations import selection_warnings
+from apollo.agent.integrations import log_selection_warnings, selection_warnings
 from apollo.agent.platform import AgentPlatformProvider
 from apollo.agent.log_context import AgentLogContext
 from apollo.agent.logging_utils import LoggingUtils
@@ -73,6 +73,9 @@ class Agent:
 
         # Setup AWS CA bundle if configured, ensuring all boto3/botocore operations use it
         self.setup_aws_ca_bundle()
+
+        # A typo in MCD_INTEGRATIONS selects nothing: say so in the logs, not only in health.
+        log_selection_warnings()
 
     @property
     def platform(self) -> str:

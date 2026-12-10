@@ -21,7 +21,7 @@
 -r requirements/dremio.in
 -r requirements/salesforce-crm.in
 -r requirements/salesforce-data-cloud.in
--r requirements/aws.in
+-r requirements/aws-services.in
 -r requirements/looker.in
 -r requirements/looker-git.in
 -r requirements/tableau.in
