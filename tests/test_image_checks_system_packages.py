@@ -232,13 +232,24 @@ def test_guarded_steps_mount_the_selection():
 
 
 def test_the_selection_file_never_ships():
-    assert "COPY --from=integration-selection /out/system-packages" not in DOCKERFILE
-    assert (
-        re.search(
-            r"COPY\s+--from=integration-selection[^\n]*system-packages", DOCKERFILE
-        )
-        is None
-    )
+    copies = [
+        text
+        for _, text in _instructions(DOCKERFILE)
+        if text.startswith("COPY") and "--from=integration-selection" in text
+    ]
+    assert copies
+    for text in copies:
+        source = text.split()[-2]
+        assert source in ("/out/requirements.txt", "/out/marker/"), text
+
+
+def test_a_missing_selection_list_fails_the_build():
+    # Guards fail open (no list = nothing installed), so every image asserts the list was read.
+    assert_read = "grep -Fqx git " + SELECTION_FILE
+    for image, stages in IMAGE_STAGES.items():
+        assert any(
+            assert_read in run.text and run.stage in stages for run in RUNS
+        ), image
 
 
 def test_pieces_with_paths_are_guarded_in_every_image():
