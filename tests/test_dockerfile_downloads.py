@@ -76,7 +76,8 @@ def _unchecked_downloads(run: str) -> list[str]:
     for command in _artifact_downloads(run):
         dest = re.search(r"\bcurl\s+(?:-\S+\s+)*?-[a-zA-Z]*o\s+(\S+)", command)
         name = dest.group(1).rsplit("/", 1)[-1] if dest else None
-        if not name or not any(name in check for check in checks):
+        named = rf"(?:^|[\s/]){re.escape(name)}(?:[\s\"']|$)" if name else None
+        if not named or not any(re.search(named, check) for check in checks):
             unchecked.append(command)
     return unchecked
 
@@ -98,6 +99,10 @@ def test_unchecked_download_is_caught():
         " && (cd /x && printf '%s  %s\\n' \"$A\" a.jar | sha256sum -c --quiet -)"
     )
     assert _unchecked_downloads(run) == ["curl -fsSLo /x/b.jar $M/b.jar"]
+    suffix = run.replace("/x/b.jar $M/b.jar", "/x/a.jar.zip $M/b.jar").replace(
+        " a.jar ", " xa.jar "
+    )
+    assert len(_unchecked_downloads(suffix)) == 2
     mixed = (
         f"RUN curl -fsSL {REPO_CONFIG_URLS[0]} | gpg && curl -fsSLo /x/c.zip $U/c.zip"
     )
