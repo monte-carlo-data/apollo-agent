@@ -66,10 +66,10 @@ harness:
 # Slim install checks (docs/slim-builds-ci.md), the commands of the slim-core and slim-extras CI
 # jobs: fresh venvs under /tmp/slim-venvs, no Docker. Python 3.13 on Linux matches CI.
 # make slim-core
-# make slim-extras INTEGRATIONS="snowflake postgres"   (empty: every integration in the manifest)
-INTEGRATIONS?=
+# make slim-extras SLIM_INTEGRATIONS="snowflake postgres"   (empty: every integration in the manifest)
+SLIM_INTEGRATIONS?=
 slim-core:
 	scripts/slim_checks/run.sh core
 
 slim-extras:
-	scripts/slim_checks/run.sh extras $(INTEGRATIONS)
+	scripts/slim_checks/run.sh extras $(SLIM_INTEGRATIONS)
