@@ -68,6 +68,8 @@ def test_bad_shard_spec(spec):
         ("slim_fake_ns", "beta"),
         ("slim_fake_ns.beta_driver", "beta"),
         ("unrelated", None),
+        ("google", None),
+        ("azure", None),
     ],
 )
 def test_owner_of_module(missing, owner):
@@ -82,10 +84,20 @@ def test_core_reports_an_installed_driver_as_a_leak(tmp_path, monkeypatch, capsy
     failures = slim_check.check_core(FAKES)
     assert failures == [
         "slim-check core: driver module slim_fake_alpha_driver (integration alpha) is "
-        "installed by core only; its package belongs in requirements/alpha.in, not "
-        "requirements/core.in"
+        "installed without its extra (by core or a platform add-on); its package belongs in "
+        "requirements/alpha.in only"
     ]
     assert capsys.readouterr().out.strip() == failures[0]
+
+
+def test_parent_package_failing_to_load_counts_as_installed(tmp_path, monkeypatch):
+    _write(
+        tmp_path / "slim_fake_ns" / "__init__.py",
+        "raise ImportError('libx.so: nope')\n",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    assert slim_check.is_installed("slim_fake_ns.beta_driver")
+    assert not slim_check.is_installed("slim_fake_absent.beta_driver")
 
 
 def test_core_passes_when_no_driver_is_installed(monkeypatch, capsys):

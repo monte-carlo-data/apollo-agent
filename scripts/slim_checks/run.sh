@@ -98,14 +98,15 @@ run_extra() {
     return
   fi
   check "$py" "$CHECK" extra "$name"
-  tests=$("$py" "$CHECK" tests "$name")
-  if [ -n "$tests" ]; then
+  if ! tests=$("$py" "$CHECK" tests "$name"); then
+    record "slim-check $name: could not list its unit tests (slim_check.py tests $name failed, see above)"
+  elif [ -n "$tests" ]; then
     # shellcheck disable=SC2086
     if ! "$py" -m pytest -p no:cacheprovider -q $tests; then
       record "slim-check $name: unit tests fail with only mcd-agent[$name] installed: $(echo $tests)"
     fi
   else
-    echo "slim-check $name: no unit test file imports only this integration's clients"
+    echo "slim-check $name: no unit test file references only this integration"
   fi
   rm -rf "${VENVS:?}/$name"
   echo "=== $name took $((SECONDS - started))s"
