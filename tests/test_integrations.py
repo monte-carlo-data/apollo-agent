@@ -246,6 +246,7 @@ class IntegrationNotAvailableTests(TestCase):
             with self.assertRaises(IntegrationNotAvailableError) as context:
                 ProxyClientFactory._create_proxy_client("snowflake", None, "test")
         self.assertEqual("snowflake", context.exception.integration)
+        self.assertEqual("snowflake", context.exception.error_attrs["missing_module"])
         self.assertIsInstance(context.exception.__cause__, ModuleNotFoundError)
 
     def test_missing_module_of_the_agent_is_not_rewritten(self):
