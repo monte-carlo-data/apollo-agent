@@ -95,9 +95,10 @@ installs. An image installs core's and those of the listed integrations, and not
 
 Notes:
 
-- The Kerberos (GSSAPI) libraries are linked only by the Microsoft ODBC driver; no Python driver
-  in the agent links them. Hive's `GSSAPI` authentication needs a Python Kerberos module the
-  agent doesn't ship, so it needs nothing here.
+- Of the integrations, only the Microsoft ODBC driver links the Kerberos (GSSAPI) libraries; no
+  Python driver in the agent does. Hive's `GSSAPI` authentication needs a Python Kerberos module
+  the agent doesn't ship, so it needs nothing here. The libraries themselves stay in every image:
+  `libcurl`, which `git` and `curl` use, depends on them. What `kerberos` adds is `kinit`.
 - Leaving a package out removes only what the build adds. Some base images already ship parts
   of them: the Lambda base image has the Kerberos libraries, and the Azure Functions base image
   has ODBC Driver 18, unixODBC and the Kerberos libraries.
