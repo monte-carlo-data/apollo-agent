@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,42 +33,52 @@ RESULT_MARKER = "@@IMAGE-CHECK-RESULT@@"
 PORT = 8080
 DETAIL_LINES = 30
 
-# Native drivers and compiled libraries the agent imports. Importing them with the
-# image's interpreter catches missing system libraries and ABI mismatches.
-NATIVE_MODULES: tuple[str, ...] = (
-    "oracledb",
-    "pyodbc",
-    "ibm_db",
-    "ibm_db_dbi",
-    "teradatasql",
-    "psycopg2",
-    "snowflake.connector",
-    "hdbcli.dbapi",
-    "duckdb",
-    "pymysql",
-    "clickhouse_connect.dbapi",
-    "databricks.sql",
-    "impala.dbapi",
-    "trino.dbapi",
-    "prestodb",
-    "salesforcecdpconnector.connection",
-    "pyarrow",
-    "pyarrow.flight",
-    "pandas",
-    "numpy",
-    "cryptography.hazmat.bindings._rust",
-    "lxml.etree",
-    "orjson",
-    "grpc",
-    "google_crc32c",
-    "lz4.frame",
-    "zstandard",
-    "Crypto.Cipher.AES",
-    "bitarray",
-    "pydantic_core",
-    "git",
+# Native drivers and compiled libraries the agent imports, and probes of the system libraries
+# drivers load, each owned by one integration in the manifest. Importing them with the image's
+# interpreter catches missing system libraries and ABI mismatches.
+MANIFEST_PATH = HERE.parents[1] / "apollo" / "integrations" / "integrations.toml"
+# The image's selection of integrations (Dockerfile ARG/ENV MCD_INTEGRATIONS).
+SELECTION_ENV = "MCD_INTEGRATIONS"
+ALL_INTEGRATIONS = "all"
+CORE = "core"
+
+
+@dataclass(frozen=True)
+class Integration:
+    name: str
+    imports: tuple[str, ...] = ()
+    probes: tuple[str, ...] = ()
+
+
+def load_manifest(path: Path = MANIFEST_PATH) -> dict[str, Integration]:
+    """The manifest's integrations; raises ValueError when it is malformed."""
+    with path.open("rb") as f:
+        raw = tomllib.load(f)
+    if CORE not in raw:
+        raise ValueError(f"{path.name}: no [{CORE}] integration")
+    integrations: dict[str, Integration] = {}
+    owners: dict[str, str] = {}
+    for name, entry in raw.items():
+        integration = Integration(
+            name, tuple(entry.get("imports", ())), tuple(entry.get("probes", ()))
+        )
+        for item in integration.imports + integration.probes:
+            if item in owners:
+                raise ValueError(
+                    f"{path.name}: {item!r} is listed under both {owners[item]} and {name}"
+                )
+            owners[item] = name
+        integrations[name] = integration
+    return integrations
+
+
+MANIFEST = load_manifest()
+NATIVE_MODULES: tuple[str, ...] = tuple(
+    module for integration in MANIFEST.values() for module in integration.imports
 )
-PROBES: tuple[str, ...] = ("oracledb thick mode", "SQL Server ODBC driver")
+PROBES: tuple[str, ...] = tuple(
+    probe for integration in MANIFEST.values() for probe in integration.probes
+)
 # System libraries outside site-packages that drivers load.
 NATIVE_LIB_DIRS: tuple[str, ...] = ("/opt/oracle/instantclient", "/opt/microsoft")
 
@@ -287,6 +298,60 @@ def parse_result(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+def parse_selection(value: str | None) -> list[str] | None:
+    """The integrations an image's MCD_INTEGRATIONS names; None for every integration.
+
+    Unset, empty and `all` mean every integration (the image checks' behaviour before
+    selections existed). Raises ValueError on a name the manifest doesn't know.
+    """
+    if value is None or value.strip() in ("", ALL_INTEGRATIONS):
+        return None
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    unknown = [name for name in names if name not in MANIFEST or name == CORE]
+    if unknown:
+        raise ValueError(
+            f"{SELECTION_ENV}={value!r} names integrations the manifest doesn't have: "
+            + ", ".join(unknown)
+        )
+    return names
+
+
+@dataclass
+class ImportPlan:
+    """What the imports check expects: `present` must import, `absent` must not exist."""
+
+    modules: list[str]
+    probes: list[str]
+    absent_modules: dict[str, str] = field(default_factory=dict)  # module -> owner
+    absent_probes: dict[str, str] = field(default_factory=dict)  # probe -> owner
+
+
+def import_plan(
+    selection: list[str] | None, entry_modules: tuple[str, ...]
+) -> ImportPlan:
+    if selection is None:
+        return ImportPlan(list(NATIVE_MODULES) + list(entry_modules), list(PROBES))
+    shipped = {CORE, *selection}
+    plan = ImportPlan([], [])
+    for integration in MANIFEST.values():
+        if integration.name in shipped:
+            plan.modules += integration.imports
+            plan.probes += integration.probes
+        else:
+            plan.absent_modules.update(
+                dict.fromkeys(integration.imports, integration.name)
+            )
+            plan.absent_probes.update(
+                dict.fromkeys(integration.probes, integration.name)
+            )
+    plan.modules += entry_modules
+    return plan
+
+
+def _is_missing_module(error: str) -> bool:
+    return error.startswith("ModuleNotFoundError")
+
+
 class Checker:
     def __init__(self, target: str, image: str, expected_version: str | None) -> None:
         self.name = target
@@ -347,10 +412,31 @@ class Checker:
         else:
             self.report.ok(f"version file is {found}")
 
+    def image_selection(self) -> str | None:
+        """The image's baked MCD_INTEGRATIONS, None when the image doesn't set it."""
+        proc = docker(
+            "image", "inspect", "--format", "{{json .Config.Env}}", self.image
+        )
+        for item in json.loads(proc.stdout or "null") or []:
+            key, _, value = item.partition("=")
+            if key == SELECTION_ENV:
+                return value
+        return None
+
     def check_imports(self) -> None:
-        modules = list(NATIVE_MODULES) + list(self.target.entry_modules)
+        raw_selection = self.image_selection()
+        try:
+            selection = parse_selection(raw_selection)
+        except ValueError as exc:
+            self.report.fail("integration selection is not valid", str(exc))
+            return
+        plan = import_plan(selection, self.target.entry_modules)
         result, output = self.probe(
-            {"mode": "imports", "modules": modules, "probes": list(PROBES)}
+            {
+                "mode": "imports",
+                "modules": plan.modules + list(plan.absent_modules),
+                "probes": plan.probes + list(plan.absent_probes),
+            }
         )
         if result is None or "fatal" in result:
             self.report.fail(
@@ -358,16 +444,36 @@ class Checker:
                 (result or {}).get("fatal") or tail(output),
             )
             return
-        for item in result["imports"]:
-            if not item["ok"]:
-                self.report.fail(f"{item['name']} import failed", item["error"])
-        for item in result["probes"]:
-            if not item["ok"]:
-                self.report.fail(f"{item['name']} failed to load", item["error"])
-        passed = sum(i["ok"] for i in result["imports"] + result["probes"])
-        self.report.ok(
-            f"{passed}/{len(result['imports']) + len(result['probes'])} imports and probes"
-        )
+        absent = {**plan.absent_modules, **plan.absent_probes}
+        passed = left_out = 0
+        for kind, items in (("import", result["imports"]), ("probe", result["probes"])):
+            for item in items:
+                name = item["name"]
+                if name in absent:
+                    if item["ok"] or not _is_missing_module(item.get("error", "")):
+                        self.report.fail(
+                            f"{name} ({absent[name]}) is not absent although "
+                            f"{SELECTION_ENV}={raw_selection} leaves it out",
+                            item.get("error", f"the {kind} succeeded"),
+                        )
+                    else:
+                        left_out += 1
+                elif item["ok"]:
+                    passed += 1
+                elif kind == "import":
+                    self.report.fail(f"{name} import failed", item["error"])
+                else:
+                    self.report.fail(f"{name} failed to load", item["error"])
+        if selection is None:
+            self.report.ok(
+                f"{passed}/{len(result['imports']) + len(result['probes'])} imports and probes"
+            )
+        else:
+            self.report.ok(
+                f"{SELECTION_ENV}={raw_selection}: {passed}/"
+                f"{len(plan.modules) + len(plan.probes)} imports and probes of core and the "
+                f"selection, {left_out}/{len(absent)} of the other integrations absent"
+            )
 
     def check_ldd(self) -> None:
         result, output = self.probe(

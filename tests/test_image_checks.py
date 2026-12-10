@@ -111,10 +111,14 @@ def test_branch_targets_have_profiles():
 
 
 class FakeChecker(check_image.Checker):
-    def __init__(self, target, result, expected_version="1.2.3,45"):
+    def __init__(self, target, result, expected_version="1.2.3,45", selection=None):
         super().__init__(target, f"apollo-check:{target}", expected_version)
         self.result = result
+        self.selection = selection
         self.requests = []
+
+    def image_selection(self):
+        return self.selection
 
     def probe(self, request, timeout=600):
         self.requests.append(request)
@@ -327,3 +331,171 @@ def test_azure_host_check_wires_storage_key_and_cleans_up(monkeypatch):
     assert request["headers"] == {"x-functions-key": check_image.AZURE_FUNCTION_KEY}
     assert calls[-1] == ("network", "rm", network)
     assert ("rm", "-f", calls[1][4]) in calls
+
+
+# -- integration manifest and selections -----------------------------------------------
+
+# The imports the checks made before the manifest existed: `all` must still make exactly these.
+PRE_MANIFEST_IMPORTS = {
+    "oracledb", "pyodbc", "ibm_db", "ibm_db_dbi", "teradatasql", "psycopg2",
+    "snowflake.connector", "hdbcli.dbapi", "duckdb", "pymysql", "clickhouse_connect.dbapi",
+    "databricks.sql", "impala.dbapi", "trino.dbapi", "prestodb",
+    "salesforcecdpconnector.connection", "pyarrow", "pyarrow.flight", "pandas", "numpy",
+    "cryptography.hazmat.bindings._rust", "lxml.etree", "orjson", "grpc", "google_crc32c",
+    "lz4.frame", "zstandard", "Crypto.Cipher.AES", "bitarray", "pydantic_core", "git",
+}  # fmt: skip
+
+
+def test_all_selection_checks_what_the_checks_checked_before_the_manifest():
+    plan = check_image.import_plan(None, ("entry.module",))
+    assert set(plan.modules) == PRE_MANIFEST_IMPORTS | {"entry.module"}
+    assert len(plan.modules) == len(PRE_MANIFEST_IMPORTS) + 1
+    assert set(plan.probes) == set(in_image.PROBES)
+    assert not plan.absent_modules and not plan.absent_probes
+
+
+def test_manifest_requirements_files_match_requirements_dir():
+    manifest = check_image.tomllib.loads(check_image.MANIFEST_PATH.read_text())
+    listed = {
+        name: entry["requirements"]
+        for name, entry in manifest.items()
+        if "requirements" in entry
+    }
+    on_disk = {
+        p.stem: f"requirements/{p.name}" for p in (ROOT / "requirements").glob("*.in")
+    }
+    assert listed == on_disk
+
+
+def test_manifest_rejects_an_import_with_two_owners(tmp_path):
+    path = tmp_path / "integrations.toml"
+    path.write_text('[core]\nimports = ["a"]\n[x]\nimports = ["a"]\n')
+    with pytest.raises(ValueError, match="'a' is listed under both core and x"):
+        check_image.load_manifest(path)
+
+
+def test_manifest_needs_core(tmp_path):
+    path = tmp_path / "integrations.toml"
+    path.write_text('[x]\nimports = ["a"]\n')
+    with pytest.raises(ValueError, match=r"no \[core\]"):
+        check_image.load_manifest(path)
+
+
+@pytest.mark.parametrize("value", [None, "", "all", " all "])
+def test_selection_all(value):
+    assert check_image.parse_selection(value) is None
+
+
+def test_selection_names():
+    assert check_image.parse_selection("snowflake, oracle") == ["snowflake", "oracle"]
+
+
+@pytest.mark.parametrize("value", ["snowflak", "core", "snowflake,nope"])
+def test_selection_rejects_unknown_names(value):
+    with pytest.raises(ValueError, match="manifest doesn't have"):
+        check_image.parse_selection(value)
+
+
+def test_selection_plan_splits_shipped_and_left_out():
+    plan = check_image.import_plan(["snowflake"], ("entry.module",))
+    assert plan.modules == [
+        "cryptography.hazmat.bindings._rust",
+        "pydantic_core",
+        "snowflake.connector",
+        "entry.module",
+    ]
+    assert plan.probes == []
+    assert plan.absent_modules["oracledb"] == "oracle"
+    assert plan.absent_probes == {
+        "oracledb thick mode": "oracle",
+        "SQL Server ODBC driver": "sql-server",
+    }
+    assert set(plan.modules[:-1]) | set(plan.absent_modules) == PRE_MANIFEST_IMPORTS
+
+
+def _imports_result(present_ok, absent_errors):
+    return {
+        "imports": [{"name": n, "ok": ok, **({} if ok else {"error": "ImportError: x"})}
+                    for n, ok in present_ok]
+        + [{"name": n, "ok": e is None, **({} if e is None else {"error": e})}
+           for n, e in absent_errors],
+        "probes": [],
+    }  # fmt: skip
+
+
+def test_selected_image_passes_when_left_out_modules_are_missing(capsys):
+    missing = "ModuleNotFoundError: No module named 'x'"
+    checker = FakeChecker(
+        "lambda",
+        _imports_result(
+            [("snowflake.connector", True)],
+            [("oracledb", missing), ("oracledb thick mode", missing)],
+        ),
+        selection="snowflake",
+    )
+    checker.check_imports()
+    assert checker.report.failures == []
+    request = checker.requests[0]
+    assert (
+        "oracledb" in request["modules"] and "snowflake.connector" in request["modules"]
+    )
+    assert request["probes"] == ["oracledb thick mode", "SQL Server ODBC driver"]
+    assert "MCD_INTEGRATIONS=snowflake" in capsys.readouterr().out
+
+
+def test_selected_image_fails_when_a_left_out_module_is_there():
+    checker = FakeChecker(
+        "lambda",
+        _imports_result([], [("pyodbc", None), ("duckdb", "ImportError: libfoo.so")]),
+        selection="snowflake",
+    )
+    checker.check_imports()
+    headlines = [f.headline for f in checker.report.failures]
+    assert headlines == [
+        "pyodbc (sql-server) is not absent although MCD_INTEGRATIONS=snowflake leaves it "
+        "out in the lambda image",
+        "duckdb (motherduck) is not absent although MCD_INTEGRATIONS=snowflake leaves it "
+        "out in the lambda image",
+    ]
+
+
+def test_selected_image_fails_when_a_selected_module_does_not_import():
+    checker = FakeChecker(
+        "lambda",
+        _imports_result([("snowflake.connector", False)], []),
+        selection="snowflake",
+    )
+    checker.check_imports()
+    assert [f.headline for f in checker.report.failures] == [
+        "snowflake.connector import failed in the lambda image"
+    ]
+
+
+def test_invalid_selection_fails_without_probing():
+    checker = FakeChecker("lambda", None, selection="snowflak")
+    checker.check_imports()
+    assert checker.report.failures[0].headline.startswith(
+        "integration selection is not valid"
+    )
+    assert checker.requests == []
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        ('["PATH=/usr/bin","MCD_INTEGRATIONS=snowflake"]', "snowflake"),
+        ('["PATH=/usr/bin"]', None),
+        ("null", None),
+    ],
+)
+def test_image_selection_reads_the_image_env(monkeypatch, env, expected):
+    calls = []
+
+    def fake_docker(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args, 0, stdout=env + "\n", stderr="")
+
+    monkeypatch.setattr(check_image, "docker", fake_docker)
+    checker = check_image.Checker("lambda", "apollo-check:lambda", None)
+    assert checker.image_selection() == expected
+    assert calls[0][:2] == ("image", "inspect")

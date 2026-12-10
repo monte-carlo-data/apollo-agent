@@ -1,0 +1,86 @@
+# Integration manifest (YET-3952): what each integration adds to an agent image.
+#
+# An image ships `core` plus the integrations named in its MCD_INTEGRATIONS build arg (see the
+# Dockerfile and requirements/select.sh); `all` ships every package in requirements.txt.
+#
+# Per integration:
+#   requirements  the pip requirements file that installs it (versions come from requirements.txt).
+#                 Integrations without one can't be selected on their own yet; they ship only with `all`.
+#   imports       native modules the image checks import (scripts/image_checks/check_image.py).
+#                 Each module has exactly one owner. In an image built for a selection, the
+#                 selected and core modules must import and every other module must be absent.
+#   probes        image-check probes of the integration's system libraries, by name (in_image.py).
+#
+# Only what the image checks need so far; system packages are not listed yet.
+
+[core]
+requirements = "requirements/core.in"
+imports = ["cryptography.hazmat.bindings._rust", "pydantic_core"]
+
+[snowflake]
+requirements = "requirements/snowflake.in"
+imports = ["snowflake.connector"]
+
+[oracle]
+imports = ["oracledb"]
+probes = ["oracledb thick mode"]
+
+[sql-server]
+imports = ["pyodbc"]
+probes = ["SQL Server ODBC driver"]
+
+[db2]
+imports = ["ibm_db", "ibm_db_dbi"]
+
+[teradata]
+# pycryptodome comes with teradatasql.
+imports = ["teradatasql", "Crypto.Cipher.AES"]
+
+[postgres]
+imports = ["psycopg2"]
+
+[sap-hana]
+imports = ["hdbcli.dbapi"]
+
+[motherduck]
+imports = ["duckdb"]
+
+[mysql]
+imports = ["pymysql"]
+
+[clickhouse]
+# lz4 also comes with databricks-sql-connector and trino.
+imports = ["clickhouse_connect.dbapi", "lz4.frame"]
+
+[databricks]
+# pandas (and numpy under it) also comes with salesforce-cdp-connector.
+imports = ["databricks.sql", "pandas", "numpy"]
+
+[hive]
+# bitarray comes with impyla.
+imports = ["impala.dbapi", "bitarray"]
+
+[trino]
+# orjson and zstandard come with trino.
+imports = ["trino.dbapi", "orjson", "zstandard"]
+
+[presto]
+imports = ["prestodb"]
+
+[salesforce-data-cloud]
+imports = ["salesforcecdpconnector.connection"]
+
+[salesforce-crm]
+# lxml comes with zeep, which simple-salesforce uses.
+imports = ["lxml.etree"]
+
+[dremio]
+imports = ["pyarrow", "pyarrow.flight"]
+
+[gcp]
+# Google Cloud client libraries (BigQuery, GCS, Secret Manager, Dataform).
+imports = ["grpc", "google_crc32c"]
+
+[looker-git]
+# lambda-git / GitPython, for Looker view collection (GitCloneClient).
+imports = ["git"]

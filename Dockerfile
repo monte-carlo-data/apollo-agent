@@ -172,8 +172,10 @@ COPY --chown=mcdagent:mcdagent requirements/ ./requirements/
 # default) installs requirements.txt, today's image. A comma-separated list of names
 # (e.g. `snowflake`) installs requirements/core.in plus requirements/<name>.in for each,
 # at the versions pinned in requirements.txt (see requirements/select.sh). System
-# packages (ODBC driver, Oracle Instant Client, kinit) are installed either way.
+# packages (ODBC driver, Oracle Instant Client, kinit) are installed either way. The value
+# is kept in the image's environment, where the image checks read which imports to expect.
 ARG MCD_INTEGRATIONS=all
+ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 
 # Everything below runs in one RUN so the deleted files never land in any layer:
 # Scout indexes each layer, not just the final filesystem.
@@ -367,6 +369,9 @@ RUN dnf clean all && rm -rf /var/cache/yum
 
 COPY --chown=mcdagent:mcdagent apollo "${LAMBDA_TASK_ROOT}/apollo"
 COPY --chown=mcdagent:mcdagent resources/lambda/openssl ${LAMBDA_TASK_ROOT}
+# The selection lambda-builder installed, for the image checks (see the base stage).
+ARG MCD_INTEGRATIONS=all
+ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 ARG code_version="local"
 ARG build_number="0"
 RUN echo $code_version,$build_number > ./apollo/agent/version
@@ -537,6 +542,7 @@ COPY requirements-azure.txt /
 COPY requirements/ /requirements/
 # Integrations to ship, see the base stage.
 ARG MCD_INTEGRATIONS=all
+ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 # Azure Functions host puts BOTH wwwroot (app code) and .python_packages/lib/site-packages (deps) on
 # sys.path — these two roots must stay separate; consolidating them would silently break imports.
 # Install deps into the Functions app-package dir (not system site-packages) so the
