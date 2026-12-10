@@ -18,7 +18,7 @@ or leaking, and the job repeats all of them at the end. For example:
 
 ```text
 slim-check core: entry point apollo.interfaces.generic.main imports psycopg2 (integration postgres) at start-up; import it inside the client that uses it
-slim-check core: driver module psycopg2 (integration postgres) is installed by core only; its package belongs in requirements/postgres.in, not requirements/core.in
+slim-check core: driver module psycopg2 (integration postgres) is installed without its extra (by core or a platform add-on); its package belongs in requirements/postgres.in only
 slim-check snowflake: snowflake.connector needs module snowflake, which mcd-agent[snowflake] does not install (add its package to requirements/snowflake.in)
 ```
 
@@ -107,14 +107,20 @@ slim jobs: slim-core, extras, image (changed: requirements/snowflake.in)
 
 ## Cost
 
-Measured on CircleCI (docker `medium`, Linux, Python 3.13); see the pull request that added
-these jobs for the runs.
+Measured on CircleCI in the pipeline of the pull request that added these jobs (docker
+`medium` for the venv jobs, the `image-check` machine for the image):
 
-- `slim-core`: about 2 minutes, on every pipeline.
-- `slim-extras`: 4 nodes of 3 to 5 minutes each, only on the changes listed above, on merges to
-  `main` and nightly.
-- A slim image check: one `image-check` job (machine executor), only on the changes listed
-  above; four more nightly.
+| Job | Time | When |
+|---|---|---|
+| `slim-core` | about 1 minute | every pipeline |
+| `slim-extras` | 4 nodes of 3.5 to 5 minutes (about 16 node-minutes, 21 to 53 seconds per integration) | slim-relevant branches, `main` merges, nightly |
+| `slim-image-check-generic` (`oracle,sql-server`) | about 1.5 minutes | slim-relevant branches |
+| four nightly slim images | not measured yet; at most the full image check of the same target (2.5 to 3.5 minutes) | nightly |
+
+Added CI minutes: about 1 per pipeline everywhere; about 18 more on a branch that changes what
+slim installs depend on; about 17 per merge to `main`; at most about 31 per night. The jobs run in
+parallel with the Docker test jobs and take less time than they do, so the time to `build-ok`
+does not grow.
 
 ## Running locally
 

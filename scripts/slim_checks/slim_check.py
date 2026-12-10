@@ -67,6 +67,8 @@ except BaseException as exc:
                       "message": str(exc)}))
     sys.exit(1)
 """
+# Top-level namespace packages that core libraries and drivers share.
+SHARED_NAMESPACES = frozenset({"google", "azure"})
 _CLIENT_IMPORT = re.compile(r"from (apollo\.integrations\.[\w.]+) import")
 _SHARED_LIBRARY = re.compile(r"([\w.+-]+\.so[\w.]*): cannot open shared object file")
 _SHARD = re.compile(r"^(\d+)/(\d+)$")
@@ -113,7 +115,12 @@ def shard(names: list[str], spec: str | None) -> list[str]:
 def owner_of_module(
     missing: str, integrations: list[Integration]
 ) -> Integration | None:
-    """The integration whose driver ``missing`` (a module name from an import error) is."""
+    """The integration whose driver ``missing`` (a module name from an import error) is.
+
+    A missing namespace root that several libraries share (``google``, ``azure``) is nobody's.
+    """
+    if missing in SHARED_NAMESPACES:
+        return None
     for integration in integrations:
         for module in integration.imports:
             if (
@@ -131,6 +138,9 @@ def is_installed(module: str) -> bool:
         return importlib.util.find_spec(module) is not None
     except ModuleNotFoundError:
         return False
+    except ImportError:
+        # The parent package is there but fails to load: the module ships all the same.
+        return True
 
 
 # --- core -----------------------------------------------------------------------------------
@@ -147,8 +157,8 @@ def check_core(
                     fail(
                         "core",
                         f"driver module {module} (integration {integration.name}) is "
-                        f"installed by core only; its package belongs in "
-                        f"requirements/{integration.name}.in, not requirements/core.in",
+                        "installed without its extra (by core or a platform add-on); its "
+                        f"package belongs in requirements/{integration.name}.in only",
                     )
                 )
     for entry_point in ENTRY_POINTS:
