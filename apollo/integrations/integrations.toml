@@ -1,0 +1,148 @@
+# Integration manifest: the catalog of integrations this agent knows about.
+#
+# Read at run time by apollo/agent/integrations.py. It is the same file in every image; which
+# integrations an image serves is decided by the MCD_INTEGRATIONS environment variable, a
+# comma-separated list of the integration names below (unset, empty or "all": every integration).
+#
+# [core]
+#   connection_types  client types that are part of the agent itself, not integrations. Always
+#                     served, whatever the selection.
+#
+# [integrations.<name>]  one table per integration. <name> is what MCD_INTEGRATIONS lists.
+#   connection_types  connection types it serves, as keys of _CLIENT_FACTORY_MAPPING in
+#                     apollo/agent/proxy_client_factory.py. Connection types that share a driver
+#                     share an integration (for example sql-server and the Azure SQL types).
+#   imports           modules of its third-party driver. Each module has one owner. Empty when the
+#                     integration runs on core libraries only (requests, boto3).
+#
+# Every key of _CLIENT_FACTORY_MAPPING is in exactly one connection_types list; a test enforces it.
+
+[core]
+connection_types = ["http", "storage"]
+
+[integrations.snowflake]
+connection_types = ["snowflake"]
+imports = ["snowflake.connector"]
+
+[integrations.bigquery]
+connection_types = ["bigquery"]
+imports = ["googleapiclient", "google_auth_httplib2"]
+
+[integrations.gcp-dataform]
+connection_types = ["gcp-dataform"]
+imports = ["google.cloud.dataform_v1"]
+
+[integrations.databricks]
+connection_types = ["databricks", "databricks-rest"]
+imports = ["databricks.sql", "databricks.sdk"]
+
+[integrations.postgres]
+# Redshift connects with the Postgres driver.
+connection_types = ["postgres", "redshift"]
+imports = ["psycopg2"]
+
+[integrations.sql-server]
+connection_types = [
+    "sql-server",
+    "azure-sql-database",
+    "azure-dedicated-sql-pool",
+    "microsoft-fabric",
+]
+imports = ["pyodbc"]
+
+[integrations.oracle]
+connection_types = ["oracle"]
+imports = ["oracledb"]
+
+[integrations.db2]
+connection_types = ["db2"]
+imports = ["ibm_db", "ibm_db_dbi"]
+
+[integrations.teradata]
+connection_types = ["teradata"]
+imports = ["teradatasql"]
+
+[integrations.sap-hana]
+connection_types = ["sap-hana"]
+imports = ["hdbcli.dbapi"]
+
+[integrations.motherduck]
+connection_types = ["motherduck"]
+imports = ["duckdb"]
+
+[integrations.mysql]
+connection_types = ["mysql"]
+imports = ["pymysql"]
+
+[integrations.clickhouse]
+connection_types = ["clickhouse"]
+imports = ["clickhouse_connect.dbapi"]
+
+[integrations.hive]
+connection_types = ["hive"]
+imports = ["impala.dbapi"]
+
+[integrations.trino]
+# Both Starburst products connect with the Trino driver.
+connection_types = ["starburst-galaxy", "starburst-enterprise"]
+imports = ["trino.dbapi"]
+
+[integrations.presto]
+connection_types = ["presto"]
+imports = ["prestodb"]
+
+[integrations.dremio]
+connection_types = ["dremio"]
+imports = ["pyarrow.flight"]
+
+[integrations.salesforce-crm]
+connection_types = ["salesforce-crm"]
+imports = ["simple_salesforce"]
+
+[integrations.salesforce-data-cloud]
+connection_types = ["salesforce-data-cloud"]
+imports = ["salesforcecdpconnector.connection"]
+
+[integrations.aws]
+# S3, Glue, Athena and MSK use boto3, which is core.
+connection_types = ["s3", "glue", "athena", "msk-connect", "msk-kafka"]
+imports = []
+
+[integrations.looker]
+connection_types = ["looker"]
+imports = ["looker_sdk"]
+
+[integrations.looker-git]
+# Git clones of Looker projects (GitPython).
+connection_types = ["git"]
+imports = ["git"]
+
+[integrations.tableau]
+connection_types = ["tableau"]
+imports = ["tableauserverclient"]
+
+[integrations.power-bi]
+# Authenticates with msal, which also comes with the Azure SDK the agent itself uses.
+connection_types = ["power-bi"]
+imports = []
+
+[integrations.azure-data-factory]
+# Authenticates with msal, like power-bi.
+connection_types = ["azure-data-factory"]
+imports = []
+
+[integrations.informatica]
+connection_types = ["informatica", "informatica-v2"]
+imports = []
+
+[integrations.mulesoft]
+connection_types = ["mulesoft"]
+imports = []
+
+[integrations.fivetran]
+connection_types = ["fivetran"]
+imports = []
+
+[integrations.mcp]
+connection_types = ["mcp"]
+imports = []
