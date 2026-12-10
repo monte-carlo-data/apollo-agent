@@ -96,10 +96,12 @@ def system_packages(manifest: dict, names: list[str] | None) -> list[str]:
 
 
 def write_outputs(
-    names: list[str] | None, lock: Path, out: Path, manifest: dict | None = None
+    names: list[str] | None, lock: Path, out: Path, manifest: dict
 ) -> str:
     """Write the requirements, the marker, the system packages and the selection file;
-    returns the selection."""
+    returns the selection. Writes nothing when the manifest's system packages are broken.
+    """
+    pieces = system_packages(manifest, names)
     out.mkdir(parents=True, exist_ok=True)
     marker_dir = out / MARKER_DIR
     marker_dir.mkdir(exist_ok=True)
@@ -114,9 +116,7 @@ def write_outputs(
         )
         requirements.write_text(select_requirements.render(packages, selection))
         (marker_dir / MARKER_NAME).write_text(selection + "\n")
-    if manifest is not None:
-        pieces = system_packages(manifest, names)
-        (out / SYSTEM_PACKAGES_NAME).write_text("".join(f"{p}\n" for p in pieces))
+    (out / SYSTEM_PACKAGES_NAME).write_text("".join(f"{p}\n" for p in pieces))
     (out / "selection").write_text(selection + "\n")
     return selection
 

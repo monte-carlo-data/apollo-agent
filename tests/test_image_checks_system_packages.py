@@ -326,6 +326,18 @@ def test_selection_rejects_an_undefined_piece():
     assert select.system_packages(broken, []) == ["git"]
 
 
+def test_a_broken_manifest_writes_nothing(tmp_path):
+    select = _select_module()
+    broken = {
+        "core": {"system_packages": ["git"]},
+        "integrations": {"x": {"system_packages": ["nope"]}},
+        "system_packages": {"git": {}},
+    }
+    with pytest.raises(select.SelectionError):
+        select.write_outputs(None, ROOT / "requirements.txt", tmp_path / "out", broken)
+    assert not (tmp_path / "out").exists()
+
+
 # -- check_image.py: the `system` check --------------------------------------------------------
 
 
