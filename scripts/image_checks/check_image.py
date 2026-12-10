@@ -100,11 +100,9 @@ SELECTION_ENV = "MCD_INTEGRATIONS"
 ALL_INTEGRATIONS = "all"
 MARKER_PATH = "apollo/agent/custom_build"
 # System libraries outside site-packages that drivers load.
-NATIVE_LIB_DIRS: tuple[str, ...] = (
-    "/opt/oracle/instantclient",
-    "/opt/microsoft",
-    "/opt/oracle-pki",
-)
+# Not /opt/oracle-pki: the JRE's libraries reach libjvm.so through the java launcher, not their
+# RUNPATH, so ldd can't resolve them; the "Oracle orapki wallet" probe runs the JRE instead.
+NATIVE_LIB_DIRS: tuple[str, ...] = ("/opt/oracle/instantclient", "/opt/microsoft")
 
 # Unresolved dependencies that are expected: (path substring, library). Each needs a reason.
 LDD_IGNORED: tuple[tuple[str, str], ...] = (
