@@ -110,6 +110,9 @@ def main() -> int:
         )
         return 99
     command = args[0]
+    if args[:2] == ["image", "inspect"]:
+        print(os.environ.get("FAKE_DOCKER_PLATFORM", "linux/amd64"))
+        return 0
     if command in ("image", "rm", "network", "logs"):
         return 0
     if command == "run" and "-d" in args:
