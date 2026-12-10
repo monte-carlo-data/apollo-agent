@@ -49,6 +49,8 @@ LOCK = select_requirements.parse_lock((ROOT / "requirements.txt").read_text())
 LOCKED = {p.name: p for p in LOCK}
 
 _SPEC_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
+# Same rule as setup.py: a comment starts at a `#` at line start or after whitespace.
+_COMMENT_RE = re.compile(r"(^|\s)#.*$")
 
 
 def _specs(file: Path) -> dict[str, tuple[str, ...]]:
@@ -56,7 +58,7 @@ def _specs(file: Path) -> dict[str, tuple[str, ...]]:
     have several lines with different environment markers."""
     specs: dict[str, list[str]] = {}
     for line in file.read_text().splitlines():
-        spec = line.split("#", 1)[0].strip()
+        spec = _COMMENT_RE.sub("", line).strip()
         if not spec:
             continue
         assert not spec.startswith(
@@ -88,7 +90,7 @@ def test_integration_names_are_valid_extras():
 
 def test_requirements_in_includes_every_file_and_nothing_else():
     lines = [
-        line.split("#", 1)[0].strip()
+        _COMMENT_RE.sub("", line).strip()
         for line in (ROOT / "requirements.in").read_text().splitlines()
     ]
     assert [line for line in lines if line] == [
