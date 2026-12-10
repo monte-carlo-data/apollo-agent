@@ -63,9 +63,8 @@ def parse_custom_build(content: str) -> CustomBuild:
         return CustomBuild(integrations=(), problems=("Custom build marker is empty",))
     try:
         selection = parse_selection(value, get_manifest())
-    except (
-        Exception
-    ) as exc:  # noqa: a broken manifest must not turn the image into a full one
+    # A broken manifest must not turn the image into a full one.
+    except Exception as exc:  # noqa
         logger.exception("Failed to read the integration manifest")
         return CustomBuild(
             integrations=(),

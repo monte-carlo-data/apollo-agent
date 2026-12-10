@@ -1,7 +1,6 @@
 import os
 import tempfile
 from pathlib import Path
-from typing import Optional
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -47,7 +46,7 @@ class _UpdaterPlatformProvider(TestPlatformProvider):
         self._updater = updater
 
     @property
-    def updater(self) -> Optional[AgentUpdater]:
+    def updater(self) -> AgentUpdater | None:
         return self._updater
 
 
@@ -232,13 +231,25 @@ class TestCustomBuildHealth(_MarkerTestCase):
             health["platform_info"],
         )
         self.assertEqual("false", health["env"][IS_REMOTE_UPGRADABLE_ENV_VAR])
-        self.assertNotIn("warnings", health)
+        self.assertEqual(
+            [
+                f"{IS_REMOTE_UPGRADABLE_ENV_VAR} is true but ignored: "
+                "remote upgrades are not supported for custom agent images"
+            ],
+            health["warnings"],
+        )
+
+    @patch.dict(os.environ, {IS_REMOTE_UPGRADABLE_ENV_VAR: "false"})
+    def test_custom_build_with_upgrades_disabled_has_no_warning(self):
+        self._write_marker("snowflake")
+        self.assertNotIn("warnings", self._health())
 
     @patch.dict(os.environ, {}, clear=True)
     def test_custom_build_reports_not_upgradable_when_the_env_is_unset(self):
         self._write_marker("snowflake")
         self.assertEqual("false", self._health()["env"][IS_REMOTE_UPGRADABLE_ENV_VAR])
 
+    @patch.dict(os.environ, {IS_REMOTE_UPGRADABLE_ENV_VAR: "false"})
     def test_malformed_marker_warns(self):
         self._write_marker("nope")
         health = self._health()

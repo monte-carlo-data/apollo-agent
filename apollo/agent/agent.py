@@ -165,6 +165,11 @@ class Agent:
                     custom_build.integrations
                 )
                 warnings.extend(custom_build.problems)
+                if os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "").lower() == "true":
+                    warnings.append(
+                        f"{IS_REMOTE_UPGRADABLE_ENV_VAR} is true but ignored: "
+                        "remote upgrades are not supported for custom agent images"
+                    )
                 # A custom image refuses remote upgrades whatever the environment says; report
                 # it the way the existing flag is read, so callers that only know the flag see it.
                 env[IS_REMOTE_UPGRADABLE_ENV_VAR] = "false"
@@ -512,6 +517,14 @@ class Agent:
     ) -> Dict:
         # Before every other check: a custom image refuses image, parameter and restart requests.
         if get_custom_build():
+            logger.warning(
+                "Update refused: custom agent image",
+                extra=self._logging_utils.build_extra(
+                    trace_id=trace_id,
+                    operation_name="update",
+                    extra={"image": image, **kwargs},
+                ),
+            )
             raise RemoteUpgradeNotSupportedError()
         updater = self._check_updater()
         upgradable = os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "false").lower() == "true"
