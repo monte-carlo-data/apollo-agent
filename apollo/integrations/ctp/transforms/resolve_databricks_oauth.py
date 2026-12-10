@@ -1,12 +1,13 @@
-from typing import Callable
-
-from databricks.sdk.core import Config, azure_service_principal, oauth_service_principal
+from typing import TYPE_CHECKING, Callable
 
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
 from apollo.integrations.ctp.transforms.base import Transform
 from apollo.integrations.ctp.transforms.registry import TransformRegistry
+
+if TYPE_CHECKING:
+    from databricks.sdk.core import Config
 
 
 class ResolveDatabricksOauthTransform(Transform):
@@ -71,6 +72,14 @@ class ResolveDatabricksOauthTransform(Transform):
 
         is_azure = bool(azure_tenant_id and azure_workspace_resource_id)
 
+        # databricks-sdk is a Databricks-only dependency: import it when the step runs, not when
+        # the transform registry imports this module, so other connectors work without it.
+        from databricks.sdk.core import (
+            Config,
+            azure_service_principal,
+            oauth_service_principal,
+        )
+
         if is_azure:
             config = Config(
                 host=host,
@@ -91,7 +100,7 @@ class ResolveDatabricksOauthTransform(Transform):
         state.derived[output_key] = _make_provider(provider, config)
 
 
-def _make_provider(provider: Callable, config: Config) -> Callable:
+def _make_provider(provider: Callable, config: "Config") -> Callable:
     """Return a zero-argument callable that invokes ``provider(config)``."""
     return lambda: provider(config)
 

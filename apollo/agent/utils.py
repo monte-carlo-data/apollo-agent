@@ -3,6 +3,10 @@ import traceback
 from typing import Optional, Dict, Tuple
 from urllib.parse import SplitResult, urlunsplit, urlparse
 
+from apollo.agent.integrations import (
+    INTEGRATION_NOT_AVAILABLE_ERROR_TYPE,
+    IntegrationNotAvailableError,
+)
 from apollo.common.agent.utils import AgentUtils as BaseAgentUtils
 from apollo.integrations.base_proxy_client import BaseProxyClient
 from apollo.common.interfaces.agent_response import AgentResponse
@@ -80,6 +84,8 @@ class AgentUtils(BaseAgentUtils):
     def _get_error_details(
         error: Exception, client: Optional[BaseProxyClient] = None
     ) -> Tuple[Optional[str], Optional[Dict]]:
+        if isinstance(error, IntegrationNotAvailableError):
+            return INTEGRATION_NOT_AVAILABLE_ERROR_TYPE, error.error_attrs
         if client:
             return client.get_error_type(error), client.get_error_extra_attributes(
                 error

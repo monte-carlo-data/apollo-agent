@@ -1,5 +1,3 @@
-import prestodb
-
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
@@ -51,6 +49,10 @@ class ResolvePrestoAuthTransform(Transform):
                     step_name=step.type,
                     message=f"Missing required key in auth config: '{required_key}'",
                 )
+
+        # presto-python-client is a Presto-only dependency: import it when the step runs, not when
+        # the transform registry imports this module, so other connectors work without it.
+        import prestodb
 
         output_key = step.output["auth"]
         state.derived[output_key] = prestodb.auth.BasicAuthentication(

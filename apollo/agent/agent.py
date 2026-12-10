@@ -21,6 +21,7 @@ from apollo.agent.additional_env_vars import (
     sanitized_blob_for_health,
 )
 from apollo.agent.evaluation_utils import AgentEvaluationUtils
+from apollo.agent.integrations import selection_warnings
 from apollo.agent.platform import AgentPlatformProvider
 from apollo.agent.log_context import AgentLogContext
 from apollo.agent.logging_utils import LoggingUtils
@@ -148,6 +149,8 @@ class Agent:
                     logger.warning(f"Failed to retrieve current image: {exc}")
                     platform_info[PLATFORM_INFO_KEY_IMAGE] = None
                     warnings.append(f"Failed to retrieve current image: {exc}")
+            # The selection itself is in env (MCD_INTEGRATIONS); report names it cannot use.
+            warnings.extend(selection_warnings())
         return AgentHealthInformation(
             version=VERSION,
             build=BUILD_NUMBER,
