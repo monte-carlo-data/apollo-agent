@@ -58,6 +58,8 @@ def parse_lock(text: str) -> list[LockedPackage]:
     for raw in text.splitlines():
         if not raw.strip():
             continue
+        if raw.startswith("-"):
+            continue  # pip options (--index-url, ...): not packages
         if not raw.startswith((" ", "#")):
             match = _NAME_RE.match(raw)
             if not match:
