@@ -74,12 +74,19 @@ PROBES: dict[str, Callable[[], None]] = {
 }
 
 
-def _is_installed(module: str) -> bool:
-    """Whether ``module`` exists in the image, without importing it (its parents may be)."""
+def _locate(module: str) -> tuple[Any, str | None]:
+    """(spec, None) when ``module`` exists; (None, None) when it or one of its parent
+    packages doesn't; (None, error) when a parent exists but fails to import, e.g. because a
+    dependency of it is missing. find_spec imports the parents of a dotted name."""
     try:
-        return importlib.util.find_spec(module) is not None
-    except ModuleNotFoundError:
-        return False
+        return importlib.util.find_spec(module), None
+    except ModuleNotFoundError as exc:
+        parts = module.split(".")
+        if exc.name in {".".join(parts[:i]) for i in range(1, len(parts) + 1)}:
+            return None, None
+        return None, _error_text(exc)
+    except BaseException as exc:
+        return None, _error_text(exc)
 
 
 def _import(module: str) -> dict[str, Any]:
@@ -94,22 +101,19 @@ def run_imports(request: dict[str, Any]) -> dict[str, Any]:
     """Import ``modules``; ``if_installed`` only when present; ``absent`` must not exist."""
     results = [_import(module) for module in request["modules"]]
     for module in request.get("if_installed", []):
-        if _is_installed(module):
+        spec, error = _locate(module)
+        if spec is not None:
             results.append(_import(module))
+        elif error:
+            results.append({"name": module, "ok": False, "error": error})
         else:
             results.append({"name": module, "ok": True, "skipped": True})
     absent = []
     for module in request.get("absent", []):
-        try:
-            spec = importlib.util.find_spec(module)
-        except ModuleNotFoundError:
-            spec = None
-        except (
-            BaseException
-        ) as exc:  # a parent package that fails to import is not absence
-            absent.append({"name": module, "ok": False, "error": _error_text(exc)})
-            continue
-        if spec is None:
+        spec, error = _locate(module)
+        if error:
+            absent.append({"name": module, "ok": False, "error": error})
+        elif spec is None:
             absent.append({"name": module, "ok": True})
         else:
             absent.append(
