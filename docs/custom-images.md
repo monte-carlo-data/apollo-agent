@@ -71,7 +71,6 @@ installs. An image installs core's and those of the listed integrations, and not
 | `oracle-instant-client` | Oracle Instant Client Basic and libaio | `oracle` (thick mode) |
 | `oracle-pki` | Oracle's `orapki` wallet tool and a minimal Java runtime for it | `oracle` (thick-mode TLS) |
 | `libcrypt` | `libcrypt.so.1` | `db2` |
-| `pam` | `libpam` (Lambda only; the other base images have it) | `db2` |
 | `openssh-client` | `ssh` | `looker-git` (SSH clones) |
 
 Notes:

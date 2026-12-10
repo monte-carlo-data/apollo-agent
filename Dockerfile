@@ -371,12 +371,6 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
     if grep -qx kerberos /tmp/build/system-packages; then \
     dnf -y install krb5-workstation; fi
 
-# libpam, which the IBM Db2 driver links. The Lambda base lacks it; krb5-workstation above
-# depends on it, so only an image with Db2 and without Kerberos installs it here.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
-    if grep -qx pam /tmp/build/system-packages; then \
-    rpm -q pam >/dev/null || dnf -y install pam; fi
-
 # Oracle Instant Client for thick mode.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL

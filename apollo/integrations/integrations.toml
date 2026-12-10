@@ -67,7 +67,7 @@ system_packages = ["oracle-instant-client", "oracle-pki"]
 [integrations.db2]
 connection_types = ["db2"]
 imports = ["ibm_db", "ibm_db_dbi"]
-system_packages = ["libcrypt", "pam"]
+system_packages = ["libcrypt"]
 
 [integrations.teradata]
 connection_types = ["teradata"]
@@ -228,11 +228,6 @@ paths = ["/opt/oracle-pki/jre/bin/java", "/opt/oracle-pki/lib/oraclepki.jar"]
 # on Amazon Linux it is installed where the Lambda image's Python packages are built.
 apt = ["libcrypt1"]
 dnf = ["libxcrypt-compat"]
-
-[system_packages.pam]
-# libpam, which the IBM Db2 driver (ibm_db) links. The Debian and Ubuntu bases have it; the
-# Lambda base doesn't, and krb5-workstation (kerberos) brings it there too.
-dnf = ["pam"]
 
 [system_packages.openssh-client]
 # ssh, which git runs for SSH clones of Looker projects.
