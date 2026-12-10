@@ -213,3 +213,9 @@ def selection_warnings() -> list[str]:
         f"{MCD_INTEGRATIONS_ENV_VAR} lists unknown integrations, ignored: "
         + ", ".join(selection.unknown_names)
     ]
+
+
+def log_selection_warnings() -> None:
+    """Log the selection's problems once, at start-up, so a typo is visible in the agent's logs."""
+    for warning in selection_warnings():
+        logger.warning(warning)
