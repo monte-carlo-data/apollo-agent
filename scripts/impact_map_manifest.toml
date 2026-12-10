@@ -1,8 +1,8 @@
 # Impact-map manifest, read by scripts/impact_map.py. How to maintain it: docs/impact-map.md.
 #
-# tests/test_impact_map_manifest.py checks that every package in a requirements*.in file has
-# an entry under [packages], that every requirements*.txt is mapped to the image targets the
-# Dockerfile installs it into, and that every connection type used here is in
+# tests/test_impact_map_manifest.py checks that every package in a requirements*.in or
+# requirements/*.in file has an entry under [packages], that every requirements*.txt is mapped to
+# the image targets the Dockerfile installs it into, and that every connection type used here is in
 # [connection_types].
 
 # Files whose change counts as a packaging change. Any other change (e.g. apollo/ code)
@@ -175,7 +175,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 #                    connection type for each of these areas the type supports
 #   manual           extra manual checks, [{ area = "...", reason = "..." }]
 [packages]
-# --- requirements.in
+# --- requirements/core.in and requirements/<integration>.in (all compiled into requirements.txt)
 agent-base = { scope = "runtime", imports = [] }  # provides apollo.common, imported everywhere
 azure-identity = { scope = "direct", imports = ["azure.identity"] }
 azure-core = { scope = "transitive", imports = ["azure.core"] }

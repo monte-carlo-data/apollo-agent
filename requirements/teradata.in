@@ -1,0 +1,4 @@
+# Integration `teradata` (connection types: teradata). Extra: mcd-agent[teradata].
+
+teradatasql>=20.0.0.74  # first release built with Go 1.27.3 (stdlib CVE-2026-111943; earlier Go 1.26.9/1.27.2 fixes: CVE-2026-56857, CVE-2026-78663 and 8 more) and golang.org/x/crypto >= 0.56.0 (CVE-2026-56855, CVE-2026-78662)
+pycryptodome>=3.21.0

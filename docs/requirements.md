@@ -1,0 +1,76 @@
+# Python requirements: core, integrations and the lock
+
+The agent's Python packages are split by integration, so an agent can install only the
+integrations it uses. There is still one lock, `requirements.txt`, and every install takes its
+versions from it.
+
+## Layout
+
+| file | what it holds |
+|---|---|
+| `requirements/core.in` | what every agent installs: the agent runtime (Flask, gunicorn, agent-base with boto3), credentials, storage and the cloud SDKs the agent itself uses, HTTP and templating |
+| `requirements/<name>.in` | one per integration in [`apollo/integrations/integrations.toml`](../apollo/integrations/integrations.toml), named after it: its driver and the version floors of what the driver pulls in. Empty (a comment only) when the integration runs on core packages, for example `aws` (boto3) |
+| `requirements.in` | `-r` includes of all the files above, nothing else |
+| `requirements.txt` | the lock, compiled from `requirements.in`: every integration. The full images install it |
+| `requirements-{lambda,cloudrun,azure,dev}.in/.txt` | per-image additions, constrained by `requirements.txt` (unchanged by the split) |
+
+Rules, checked by `tests/test_requirements.py`:
+
+- `requirements/` holds `core.in` and one `<name>.in` per integration in the manifest, and no
+  other file; `requirements.in` includes exactly those.
+- A package has one owner: `core.in`, or one or more integration files that all give it the
+  same specifier (for example `lz4`, needed by ClickHouse, Databricks and Trino). An integration
+  file never repeats a core package.
+- `requirements.txt` was compiled from these files: each file's packages are in the lock as
+  coming from that file, and every locked package is needed by core or some integration.
+- Each integration's driver modules (the manifest's `imports`) are installed by core plus that
+  integration's file, and none by core alone.
+
+To change a version, edit the file that lists the package and recompile `requirements.txt` as
+the [README](../README.md#1-updating-vulnerable-dependencies) describes.
+
+## Package extras
+
+`setup.py` reads the same files:
+
+- `pip install mcd-agent` installs core only (`install_requires` is `requirements/core.in`): it
+  starts and serves `http` and `storage` connections, and no integration.
+- `pip install "mcd-agent[snowflake,postgres]"`: core plus those integrations. Each integration
+  in the manifest is an extra of the same name.
+- `pip install "mcd-agent[all]"`: every integration, the same packages as `requirements.txt`.
+
+Extras carry the `.in` specifiers, not the lock's pins. Add `-c requirements.txt` to get the
+locked versions, for example `pip install ".[snowflake]" -c requirements.txt`.
+
+A project that installs `mcd-agent` as a dependency and wants every integration must ask for
+`mcd-agent[all]` and recompile its own lock when it moves to a version with this layout; the
+bare `mcd-agent` gives it core only.
+
+## Installing a selection
+
+There is one lock, compiled by us. A selection never resolves versions of its own: it installs a
+subset of `requirements.txt`, so what a slim agent installs is always part of what the full
+agent installs, at the same versions. Nothing is downloaded when the agent runs.
+
+To see exactly what a selection installs, and to install it:
+
+```shell
+python scripts/select_requirements.py snowflake,postgres > selected.txt
+pip install -r selected.txt
+```
+
+`scripts/select_requirements.py` (standard library only, no network) prints the lines of
+`requirements.txt` that core plus the selected integrations need, following the lock's
+`# via` annotations: a package is in when a selected file asks for it or a package already in
+depends on it. The pins, direct URLs and environment markers are the lock's own lines.
+`all` prints the whole lock. An unknown name exits with status 2.
+
+The same set, letting pip walk the dependencies instead:
+
+```shell
+pip install -r requirements/core.in -r requirements/snowflake.in -r requirements/postgres.in -c requirements.txt
+```
+
+The integration names are those of the manifest, the same names `MCD_INTEGRATIONS` takes
+([integrations.md](integrations.md)). Selecting an integration installs its Python packages;
+system libraries (ODBC drivers, Oracle Instant Client, Kerberos) are not selectable yet.

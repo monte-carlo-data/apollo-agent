@@ -15,6 +15,9 @@ lists the client types that are part of the agent itself (`http`, `storage`), al
 `tests/test_integrations.py` fails if a factory connection type is in no table, or in more than
 one.
 
+Each integration's Python packages are in `requirements/<name>.in`, and `<name>` is also its pip
+extra; see [requirements.md](requirements.md).
+
 ## The selection: `MCD_INTEGRATIONS`
 
 A comma-separated list of integration names from the manifest, for example
@@ -73,4 +76,7 @@ Without the marker nothing changes: upgrades and health behave as before.
 ## Adding an integration
 
 Add its factory method to `_CLIENT_FACTORY_MAPPING` with the client imported inside the method,
-not at module level, and add its connection types to a table of the manifest.
+not at module level, and add its connection types to a table of the manifest. A new table needs
+`requirements/<name>.in` with its packages (empty if it runs on core packages), an
+`-r requirements/<name>.in` line in `requirements.in` and a recompiled `requirements.txt`;
+`tests/test_requirements.py` checks all three.
