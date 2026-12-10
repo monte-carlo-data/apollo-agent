@@ -10,7 +10,7 @@ this build needs:
   every image they build inside their build jobs.
 * other branches that change the checks (check_image.py, in_image.py): all four.
 * other branches with no packaging change (requirements*, Dockerfile, .dockerignore,
-  resources/): none, so code-only PRs build no images.
+  resources/, the build's scripts/select_*.py): none, so code-only PRs build no images.
 * other branches with a packaging change: the ``image_targets`` reported by
   ``scripts/impact_map.py`` (contract C1 of YET-3659). Fail-open: when the script is
   missing, exits non-zero or prints something unexpected, all four targets.
@@ -55,6 +55,8 @@ QUEUE_PREFIX = "gh-readonly-queue/"
 PACKAGING_PATTERNS = (
     re.compile(r"^requirements[^/]*$"),
     re.compile(r"^requirements/"),
+    # The build runs these to pick each image's requirements (Dockerfile MCD_INTEGRATIONS).
+    re.compile(r"^scripts/select_(integrations|requirements)\.py$"),
     re.compile(r"^Dockerfile$"),
     re.compile(r"^\.dockerignore$"),
     re.compile(r"^resources/"),

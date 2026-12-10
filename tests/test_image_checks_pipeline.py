@@ -68,6 +68,8 @@ def _never_called():
         "Dockerfile",
         ".dockerignore",
         "resources/lambda/openssl/openssl_tls1.cnf",
+        "scripts/select_integrations.py",
+        "scripts/select_requirements.py",
     ],
 )
 def test_packaging_files(path):
@@ -81,6 +83,7 @@ def test_packaging_files(path):
         "tests/requirements.txt",
         "docs/Dockerfile.md",
         "scripts/image_checks/check_image.py",
+        "scripts/select_other.py",
         ".circleci/config.yml",
     ],
 )

@@ -74,3 +74,4 @@ pip install -r requirements/core.in -r requirements/snowflake.in -r requirements
 The integration names are those of the manifest, the same names `MCD_INTEGRATIONS` takes
 ([integrations.md](integrations.md)). Selecting an integration installs its Python packages;
 system libraries (ODBC drivers, Oracle Instant Client, Kerberos) are not selectable yet.
+To build an agent image with a selection, see [custom-images.md](custom-images.md).

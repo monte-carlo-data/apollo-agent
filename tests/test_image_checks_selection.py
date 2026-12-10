@@ -1,0 +1,455 @@
+"""MCD_INTEGRATIONS in the image build and the image checks (no Docker needed).
+
+- scripts/select_integrations.py: validates the build argument and writes the requirements and
+  the custom build marker the Dockerfile copies;
+- the Dockerfile wires both into every shipped stage;
+- check_image.py / in_image.py check an image against its own selection.
+"""
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+if not (SCRIPTS / "image_checks").is_dir():
+    # The `tests` Docker stages copy tests/ but not scripts/; run-linter runs these.
+    pytest.skip("scripts/ is not in this checkout", allow_module_level=True)
+
+SELECT_SCRIPT = SCRIPTS / "select_integrations.py"
+LOCK = ROOT / "requirements.txt"
+MANIFEST = tomllib.loads(
+    (ROOT / "apollo" / "integrations" / "integrations.toml").read_text()
+)
+INTEGRATIONS = {
+    name: entry["imports"] for name, entry in MANIFEST["integrations"].items()
+}
+DOCKERFILE = (ROOT / "Dockerfile").read_text()
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+sys.path.insert(0, str(SCRIPTS))  # select_integrations imports select_requirements
+select_integrations = _load("select_integrations", SELECT_SCRIPT)
+check_image = _load(
+    "image_checks_sel_check_image", SCRIPTS / "image_checks" / "check_image.py"
+)
+in_image = _load("image_checks_sel_in_image", SCRIPTS / "image_checks" / "in_image.py")
+KNOWN = list(INTEGRATIONS)
+
+
+def _run_select(tmp_path, selection):
+    return subprocess.run(
+        [sys.executable, str(SELECT_SCRIPT), selection, "--out", str(tmp_path / "out")],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+# -- select_integrations.py --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("all", None),
+        (" ALL ", None),
+        ("all,all", None),
+        ("snowflake", ["snowflake"]),
+        (" Snowflake , postgres,snowflake", ["postgres", "snowflake"]),
+        ("sql-server,bigquery", ["bigquery", "sql-server"]),
+    ],
+)
+def test_canonical_selection(value, expected):
+    assert select_integrations.canonical_selection(value, KNOWN) == expected
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ("", "is empty"),
+        (" , ", "is empty"),
+        ("snowflak", "unknown integration(s): snowflak"),
+        ("core", "unknown integration(s): core"),
+        ("snowflake,all", "cannot be combined"),
+    ],
+)
+def test_canonical_selection_rejects(value, message):
+    with pytest.raises(select_integrations.SelectionError, match=re.escape(message)):
+        select_integrations.canonical_selection(value, KNOWN)
+
+
+def test_all_copies_the_lock_byte_for_byte_and_writes_no_marker(tmp_path):
+    proc = _run_select(tmp_path, "all")
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out"
+    assert (out / "requirements.txt").read_bytes() == LOCK.read_bytes()
+    assert (out / "marker").is_dir() and not any((out / "marker").iterdir())
+    assert (out / "selection").read_text() == "all\n"
+
+
+def test_selection_writes_the_locked_subset_and_the_marker(tmp_path):
+    proc = _run_select(tmp_path, "Snowflake, postgres")
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "MCD_INTEGRATIONS=postgres,snowflake"
+    out = tmp_path / "out"
+    assert (out / "marker" / "custom_build").read_text() == "postgres,snowflake\n"
+    assert [p.name for p in (out / "marker").iterdir()] == ["custom_build"]
+    lines = [
+        line
+        for line in (out / "requirements.txt").read_text().splitlines()
+        if line and not line.startswith("#")
+    ]
+    lock_lines = set(LOCK.read_text().splitlines())
+    assert lines and all(
+        line in lock_lines for line in lines
+    )  # pinned, never re-resolved
+    names = {
+        select_integrations.select_requirements.normalize(re.split(r"[=<>\[ ;]", l)[0])
+        for l in lines
+    }
+    assert {"snowflake-connector-python", "psycopg2-binary"} <= names
+    assert "oracledb" not in names and "pyodbc" not in names
+
+
+@pytest.mark.parametrize("value", ["", "nope", "snowflake,all"])
+def test_invalid_selection_fails_with_one_readable_line(tmp_path, value):
+    proc = _run_select(tmp_path, value)
+    assert proc.returncode == 2
+    assert proc.stderr.startswith("select_integrations: MCD_INTEGRATIONS")
+    assert len(proc.stderr.strip().splitlines()) == 1
+    assert not (tmp_path / "out").exists()
+
+
+# -- Dockerfile ------------------------------------------------------------------------------
+
+
+def _stages():
+    """{stage name: body} of the Dockerfile."""
+    parts = re.split(r"^FROM .* AS (\S+)\s*$", DOCKERFILE, flags=re.M)
+    return dict(zip(parts[1::2], parts[2::2]))
+
+
+def test_default_is_all_and_the_selection_stage_validates_it():
+    preamble = DOCKERFILE.split("\nFROM ", 1)[0]
+    assert re.search(r"^ARG MCD_INTEGRATIONS=all$", preamble, flags=re.M)
+    stage = _stages()["integration-selection"]
+    assert re.search(r"^ARG MCD_INTEGRATIONS$", stage, flags=re.M)
+    assert 'select_integrations.py "$MCD_INTEGRATIONS" --out /out' in stage
+
+
+@pytest.mark.parametrize(
+    "stage, agent_dir",
+    [
+        ("base", "./apollo/agent/"),
+        ("lambda", '"${LAMBDA_TASK_ROOT}/apollo/agent/"'),
+        ("azure", "/home/site/wwwroot/apollo/agent/"),
+    ],
+)
+def test_every_shipped_stage_gets_the_marker_and_the_env(stage, agent_dir):
+    body = _stages()[stage]
+    marker = (
+        "COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ "
+        + agent_dir
+    )
+    assert marker in body
+    # after the sources, so the marker lands next to apollo/agent/version
+    assert body.index(marker) > body.index("COPY --chown=mcdagent:mcdagent apollo")
+    assert re.search(
+        r"^ARG MCD_INTEGRATIONS\nENV MCD_INTEGRATIONS=\$MCD_INTEGRATIONS$",
+        body,
+        flags=re.M,
+    )
+
+
+def test_images_install_the_selection_stage_requirements_only():
+    stages = _stages()
+    for name in ("base", "lambda-builder", "azure"):
+        assert "COPY --from=integration-selection" in stages[name]
+        assert "/out/requirements.txt" in stages[name]
+    for name, body in stages.items():
+        if name != "integration-selection":
+            assert not re.search(
+                r"^COPY (--chown=\S+ )?requirements\.txt", body, flags=re.M
+            ), name
+
+
+def test_dockerignore_keeps_a_local_marker_out_of_images():
+    lines = (ROOT / ".dockerignore").read_text().splitlines()
+    assert "apollo/agent/custom_build" in lines
+
+
+# -- check_image.py ----------------------------------------------------------------------
+
+
+def test_probe_owners_cover_every_probe_and_name_manifest_integrations():
+    assert set(check_image.PROBE_OWNERS) == set(check_image.PROBES)
+    assert set(check_image.PROBE_OWNERS.values()) <= set(INTEGRATIONS)
+
+
+def test_marker_path_is_the_agents():
+    assert check_image.MARKER_PATH == "apollo/agent/custom_build"
+    assert in_image.MARKER_PATH == os.path.join("apollo", "agent", "custom_build")
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (None, None),
+        ("all", None),
+        (" All ", None),
+        ("snowflake", ["snowflake"]),
+        ("snowflake, Postgres", ["postgres", "snowflake"]),
+    ],
+)
+def test_parse_selection(value, expected):
+    assert check_image.parse_selection(value, KNOWN) == expected
+
+
+@pytest.mark.parametrize(
+    "value, known, message",
+    [
+        ("", KNOWN, "empty"),
+        ("nope", KNOWN, "nope"),
+        ("all,snowflake", KNOWN, "combines"),
+        ("snowflake", None, "no integration manifest"),
+    ],
+)
+def test_parse_selection_rejects(value, known, message):
+    with pytest.raises(ValueError, match=message):
+        check_image.parse_selection(value, known)
+
+
+def test_full_plan_is_the_pre_selection_check():
+    entry = check_image.TARGETS["lambda"].entry_modules
+    for selection, integrations in ((None, INTEGRATIONS), (None, None), (["x"], None)):
+        plan = check_image.import_plan(selection, integrations, entry)
+        assert plan.modules == list(check_image.NATIVE_MODULES) + list(entry)
+        assert plan.probes == list(check_image.PROBES)
+        assert not plan.if_installed and not plan.absent
+
+
+def test_selection_plan():
+    entry = check_image.TARGETS["lambda"].entry_modules
+    plan = check_image.import_plan(["oracle", "snowflake"], INTEGRATIONS, entry)
+    assert plan.modules[: len(check_image.CORE_NATIVE_MODULES)] == list(
+        check_image.CORE_NATIVE_MODULES
+    )
+    assert {"snowflake.connector", "oracledb", *entry} <= set(plan.modules)
+    assert plan.probes == ["oracledb thick mode"]
+    assert plan.absent["pyodbc"] == "sql-server"
+    assert plan.absent["psycopg2"] == "postgres"
+    assert not set(plan.absent) & set(plan.modules)
+    assert not set(plan.if_installed) & (set(plan.absent) | set(plan.modules))
+    # every native module is checked one way or another
+    assert set(check_image.NATIVE_MODULES) <= (
+        set(plan.modules) | set(plan.if_installed) | set(plan.absent)
+    )
+
+
+class FakeChecker(check_image.Checker):
+    """Answers build-info with ``info`` and imports with ``imports``."""
+
+    def __init__(self, info, imports=None, target="lambda"):
+        super().__init__(target, f"apollo-check:{target}", "1.2.3,45")
+        self.info = info
+        self.imports = imports
+        self.requests = []
+
+    def probe(self, request, timeout=600):
+        self.requests.append(request)
+        if request["mode"] == "build-info":
+            return self.info, "raw output"
+        return self.imports, "raw output"
+
+
+def _info(selection, marker=None):
+    return {
+        "selection": selection,
+        "integrations": INTEGRATIONS,
+        "marker": marker or {"exists": False},
+    }
+
+
+@pytest.mark.parametrize(
+    "info, failure",
+    [
+        (_info(None), None),
+        (_info("all"), None),
+        (_info("snowflake", {"exists": True, "content": "snowflake\n"}), None),
+        (
+            _info(
+                "postgres,snowflake",
+                {"exists": True, "content": "postgres,snowflake\n"},
+            ),
+            None,
+        ),
+        (
+            _info("all", {"exists": True, "content": "snowflake\n"}),
+            "found in a full image",
+        ),
+        (_info(None, {"exists": True, "content": ""}), "found in a full image"),
+        (_info("snowflake"), "missing"),
+        (
+            _info("snowflake", {"exists": True, "error": "PermissionError"}),
+            "not readable",
+        ),
+        (
+            _info("snowflake", {"exists": True, "content": "postgres\n"}),
+            "does not match",
+        ),
+        (_info("snowflak"), "selection is not valid"),
+    ],
+)
+def test_check_selection(info, failure, capsys):
+    checker = FakeChecker(info)
+    checker.check_selection()
+    headlines = [f.headline for f in checker.report.failures]
+    if failure is None:
+        assert not headlines
+        assert "ok:" in capsys.readouterr().out
+    else:
+        assert len(headlines) == 1 and failure in headlines[0], headlines
+
+
+def test_build_info_is_read_once():
+    checker = FakeChecker(_info("all"), {"imports": [], "probes": []})
+    checker.check_selection()
+    checker.check_imports()
+    assert [r["mode"] for r in checker.requests] == ["build-info", "imports"]
+
+
+def test_build_info_that_cannot_be_read_fails_the_check():
+    checker = FakeChecker(None)
+    report = checker.run(["selection"])
+    assert report.failures[0].headline.startswith("selection check could not run")
+    assert "integration selection" in report.failures[0].detail
+    assert "raw output" in report.failures[0].detail
+
+
+def test_full_image_import_request_is_unchanged():
+    checker = FakeChecker(_info("all"), {"imports": [], "probes": []})
+    checker.check_imports()
+    request = checker.requests[-1]
+    assert set(request) == {"mode", "modules", "probes"}
+    assert request["modules"][: len(check_image.NATIVE_MODULES)] == list(
+        check_image.NATIVE_MODULES
+    )
+
+
+def test_selection_import_failures(capsys):
+    imports = {
+        "imports": [
+            {"name": "snowflake.connector", "ok": True},
+            {"name": "pyarrow", "ok": True, "skipped": True},
+            {"name": "lz4.frame", "ok": False, "error": "ImportError: liblz4"},
+        ],
+        "probes": [],
+        "absent": [
+            {"name": "psycopg2", "ok": True},
+            {
+                "name": "pyodbc",
+                "ok": False,
+                "error": "installed at /var/task/pyodbc.so",
+            },
+        ],
+    }
+    checker = FakeChecker(
+        _info("snowflake", {"exists": True, "content": "snowflake"}), imports
+    )
+    checker.check_imports()
+    headlines = [f.headline for f in checker.report.failures]
+    assert headlines == [
+        "lz4.frame import failed in the lambda image",
+        "pyodbc (sql-server) is not absent although MCD_INTEGRATIONS=snowflake leaves"
+        " sql-server out in the lambda image",
+    ]
+    request = checker.requests[-1]
+    assert "pyodbc" in request["absent"] and "snowflake.connector" in request["modules"]
+    assert request["probes"] == []
+    out = capsys.readouterr().out
+    assert "1/2 imports and probes (1 not shipped)" in out
+
+
+# -- in_image.py -------------------------------------------------------------------------
+
+
+def _probe(request, cwd=None, env=None):
+    proc = subprocess.run(
+        [sys.executable, "-c", check_image.PROBE_SOURCE, json.dumps(request)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=cwd,
+        env=env,
+    )
+    return check_image.parse_result(proc.stdout)
+
+
+def test_probe_imports_if_installed_and_absent():
+    result = _probe(
+        {
+            "mode": "imports",
+            "modules": ["json"],
+            "probes": [],
+            "if_installed": ["no_such_module_xyz", "csv"],
+            "absent": ["no_such_module_xyz.sub", "email.mime", "json"],
+        }
+    )
+    assert result["imports"] == [
+        {"name": "json", "ok": True},
+        {"name": "no_such_module_xyz", "ok": True, "skipped": True},
+        {"name": "csv", "ok": True},
+    ]
+    absent = {item["name"]: item for item in result["absent"]}
+    assert absent["no_such_module_xyz.sub"]["ok"]
+    assert (
+        not absent["email.mime"]["ok"]
+        and "installed at" in absent["email.mime"]["error"]
+    )
+    assert not absent["json"]["ok"]
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib")
+def test_probe_build_info(tmp_path):
+    (tmp_path / "apollo" / "integrations").mkdir(parents=True)
+    (tmp_path / "apollo" / "agent").mkdir(parents=True)
+    (tmp_path / "apollo" / "integrations" / "integrations.toml").write_text(
+        '[core]\nconnection_types = ["http"]\n'
+        '[integrations.snowflake]\nconnection_types = ["snowflake"]\n'
+        'imports = ["snowflake.connector"]\n'
+    )
+    env = {k: v for k, v in os.environ.items() if k != "MCD_INTEGRATIONS"}
+    full = _probe({"mode": "build-info"}, cwd=tmp_path, env=env)
+    assert full == {
+        "selection": None,
+        "integrations": {"snowflake": ["snowflake.connector"]},
+        "marker": {"exists": False},
+    }
+    (tmp_path / "apollo" / "agent" / "custom_build").write_text("snowflake\n")
+    custom = _probe(
+        {"mode": "build-info"},
+        cwd=tmp_path,
+        env={**env, "MCD_INTEGRATIONS": "snowflake"},
+    )
+    assert custom["selection"] == "snowflake"
+    assert custom["marker"] == {"exists": True, "content": "snowflake\n"}
+
+
+def test_probe_build_info_without_manifest(tmp_path):
+    result = _probe({"mode": "build-info"}, cwd=tmp_path)
+    assert result["integrations"] is None and result["marker"] == {"exists": False}

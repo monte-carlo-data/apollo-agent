@@ -3,7 +3,7 @@
 
 Usage:
     python3 scripts/image_checks/check_image.py --target lambda --image apollo-check:lambda \\
-        [--expected-version 1.2.3,456] [--checks version,imports,ldd,health]
+        [--expected-version 1.2.3,456] [--checks version,selection,imports,ldd,health]
 
 Runs on the CI host (stdlib only, Python >= 3.9) and drives ``docker``. Each check
 runs in a fresh container with no network, using the image's own interpreter.
@@ -11,6 +11,12 @@ Every failure is printed as one line,
 ``IMAGE CHECK FAILED: <what> in the <target> image``, followed by the underlying
 error indented below it, so a person or a bot reading the CI log sees the cause
 first. See docs/image-contract-tests.md.
+
+Images built with only some integrations (Dockerfile ``MCD_INTEGRATIONS``, see
+docs/custom-images.md) are checked against their own selection, read from the image: core and
+the selected integrations' modules must import, the other integrations' driver modules must be
+absent, and the custom build marker must list the selection. An image built with ``all``, or
+before selections existed, is checked exactly as before.
 """
 
 from __future__ import annotations
@@ -68,6 +74,22 @@ NATIVE_MODULES: tuple[str, ...] = (
     "git",
 )
 PROBES: tuple[str, ...] = ("oracledb thick mode", "SQL Server ODBC driver")
+# The integration (apollo/integrations/integrations.toml) whose driver each probe loads.
+PROBE_OWNERS: dict[str, str] = {
+    "oracledb thick mode": "oracle",
+    "SQL Server ODBC driver": "sql-server",
+}
+# Native modules of core (requirements/core.in): required whatever the selection. The other
+# NATIVE_MODULES are transitive libraries of some integrations; an image built with a
+# selection must import each of them that it ships.
+CORE_NATIVE_MODULES: tuple[str, ...] = ("cryptography.hazmat.bindings._rust",)
+
+# The image's integration selection: the Dockerfile bakes the MCD_INTEGRATIONS build argument
+# into the image's environment, and writes the canonical selection to the marker, relative to
+# the app root (each target's workdir), for a selection only.
+SELECTION_ENV = "MCD_INTEGRATIONS"
+ALL_INTEGRATIONS = "all"
+MARKER_PATH = "apollo/agent/custom_build"
 # System libraries outside site-packages that drivers load.
 NATIVE_LIB_DIRS: tuple[str, ...] = ("/opt/oracle/instantclient", "/opt/microsoft")
 
@@ -220,7 +242,7 @@ TARGETS: dict[str, Target] = {
         azure_host=True,
     ),
 }
-ALL_CHECKS = ("version", "imports", "ldd", "health")
+ALL_CHECKS = ("version", "selection", "imports", "ldd", "health")
 
 
 @dataclass
@@ -287,6 +309,75 @@ def parse_result(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+def parse_selection(value: str | None, known: list[str] | None) -> list[str] | None:
+    """The sorted integration names of an image's MCD_INTEGRATIONS; None for every integration.
+
+    Unset (an image from before selections) and ``all`` mean every integration. Raises
+    ValueError on an empty value, ``all`` with names, or a name ``known`` doesn't list.
+    """
+    if value is None:
+        return None
+    names = sorted({name.strip().lower() for name in value.split(",") if name.strip()})
+    if names == [ALL_INTEGRATIONS]:
+        return None
+    if not names:
+        raise ValueError(f"{SELECTION_ENV} is set but empty")
+    if ALL_INTEGRATIONS in names:
+        raise ValueError(
+            f"{SELECTION_ENV}={value!r} combines {ALL_INTEGRATIONS!r} with names"
+        )
+    if known is None:
+        raise ValueError(
+            f"{SELECTION_ENV}={value!r} but the image has no integration manifest"
+        )
+    unknown = [name for name in names if name not in known]
+    if unknown:
+        raise ValueError(
+            f"{SELECTION_ENV}={value!r} names integrations the image's manifest doesn't"
+            f" list: {', '.join(unknown)}"
+        )
+    return names
+
+
+@dataclass
+class ImportPlan:
+    """What the imports check expects of an image."""
+
+    modules: list[str]  # must import
+    probes: list[str]  # must load
+    if_installed: list[str] = field(default_factory=list)  # must import when present
+    absent: dict[str, str] = field(
+        default_factory=dict
+    )  # module -> integration left out
+
+
+def import_plan(
+    selection: list[str] | None,
+    integrations: dict[str, list[str]] | None,
+    entry_modules: tuple[str, ...],
+) -> ImportPlan:
+    """Every native module and probe for a full image; for a selection, core and the selected
+    integrations' modules, and the other integrations' driver modules as absent."""
+    if selection is None or integrations is None:
+        return ImportPlan(list(NATIVE_MODULES) + list(entry_modules), list(PROBES))
+    selected = [m for name in selection for m in integrations.get(name, [])]
+    absent = {
+        module: name
+        for name, modules in integrations.items()
+        if name not in selection
+        for module in modules
+    }
+    modules = list(dict.fromkeys([*CORE_NATIVE_MODULES, *selected, *entry_modules]))
+    return ImportPlan(
+        modules=modules,
+        probes=[p for p in PROBES if PROBE_OWNERS[p] in selection],
+        if_installed=[
+            m for m in NATIVE_MODULES if m not in modules and m not in absent
+        ],
+        absent=absent,
+    )
+
+
 class Checker:
     def __init__(self, target: str, image: str, expected_version: str | None) -> None:
         self.name = target
@@ -296,6 +387,7 @@ class Checker:
         self.report = Report(target)
         self._tmp = tempfile.TemporaryDirectory(prefix="image-check-")
         self._mounts: list[str] = []
+        self._build_info: dict[str, Any] | None = None
         if self.target.env.get("GOOGLE_APPLICATION_CREDENTIALS"):
             creds = Path(self._tmp.name) / "gcp.json"
             creds.write_text(json.dumps(GCP_DUMMY_CREDENTIALS))
@@ -347,11 +439,93 @@ class Checker:
         else:
             self.report.ok(f"version file is {found}")
 
-    def check_imports(self) -> None:
-        modules = list(NATIVE_MODULES) + list(self.target.entry_modules)
-        result, output = self.probe(
-            {"mode": "imports", "modules": modules, "probes": list(PROBES)}
+    def build_info(self) -> dict[str, Any]:
+        """The image's selection, manifest and marker (in_image.py build-info), once.
+
+        Raises DockerError when the probe can't run, which fails the calling check.
+        """
+        if self._build_info is None:
+            result, output = self.probe({"mode": "build-info"})
+            if result is None or "fatal" in result:
+                raise DockerError(
+                    "could not read the image's integration selection: "
+                    + ((result or {}).get("fatal") or tail(output))
+                )
+            self._build_info = result
+        return self._build_info
+
+    def selection(self) -> tuple[str | None, list[str] | None]:
+        """(raw MCD_INTEGRATIONS, sorted names or None for every integration); ValueError
+        when the image's value is not valid."""
+        info = self.build_info()
+        raw = info.get("selection")
+        return raw, parse_selection(raw, _names(info.get("integrations")))
+
+    def _checked_selection(
+        self, what: str
+    ) -> tuple[str | None, list[str] | None] | None:
+        """``selection()``, or None after reporting why ``what`` could not run."""
+        try:
+            return self.selection()
+        except DockerError as exc:
+            self.report.fail(f"{what} could not run ({self.target.python})", str(exc))
+        except ValueError as exc:
+            self.report.fail("integration selection is not valid", str(exc))
+        return None
+
+    def check_selection(self) -> None:
+        """The custom build marker agrees with the image's selection."""
+        checked = self._checked_selection("selection check")
+        if checked is None:
+            return
+        raw, selection = checked
+        marker = self.build_info().get("marker") or {}
+        label = (
+            f"{SELECTION_ENV}={raw}" if raw is not None else f"{SELECTION_ENV} unset"
         )
+        if selection is None:
+            if marker.get("exists"):
+                self.report.fail(
+                    f"custom build marker {MARKER_PATH} found in a full image ({label})",
+                    repr(marker.get("content", marker.get("error", ""))),
+                )
+            else:
+                self.report.ok(f"{label}: full image, no custom build marker")
+            return
+        expected = ",".join(selection)
+        if not marker.get("exists"):
+            self.report.fail(
+                f"custom build marker {MARKER_PATH} missing ({label})",
+                "an image built with a selection must carry the marker",
+            )
+        elif "error" in marker:
+            self.report.fail(
+                f"custom build marker {MARKER_PATH} is not readable", marker["error"]
+            )
+        elif marker.get("content", "").strip() != expected:
+            self.report.fail(
+                f"custom build marker {MARKER_PATH} does not match {label}",
+                f"expected {expected!r}, found {marker.get('content')!r}",
+            )
+        else:
+            self.report.ok(f"{label}: custom build marker lists {expected}")
+
+    def check_imports(self) -> None:
+        checked = self._checked_selection("import check")
+        if checked is None:
+            return
+        raw, selection = checked
+        integrations = self.build_info().get("integrations")
+        plan = import_plan(selection, integrations, self.target.entry_modules)
+        request: dict[str, Any] = {
+            "mode": "imports",
+            "modules": plan.modules,
+            "probes": plan.probes,
+        }
+        if selection is not None:
+            request["if_installed"] = plan.if_installed
+            request["absent"] = list(plan.absent)
+        result, output = self.probe(request)
         if result is None or "fatal" in result:
             self.report.fail(
                 f"import check could not run ({self.target.python})",
@@ -364,10 +538,25 @@ class Checker:
         for item in result["probes"]:
             if not item["ok"]:
                 self.report.fail(f"{item['name']} failed to load", item["error"])
-        passed = sum(i["ok"] for i in result["imports"] + result["probes"])
-        self.report.ok(
-            f"{passed}/{len(result['imports']) + len(result['probes'])} imports and probes"
-        )
+        for item in result.get("absent", []):
+            if not item["ok"]:
+                owner = plan.absent.get(item["name"], "?")
+                self.report.fail(
+                    f"{item['name']} ({owner}) is not absent although"
+                    f" {SELECTION_ENV}={raw} leaves {owner} out",
+                    item["error"],
+                )
+        checked = [i for i in result["imports"] if not i.get("skipped")]
+        passed = sum(i["ok"] for i in checked + result["probes"])
+        message = f"{passed}/{len(checked) + len(result['probes'])} imports and probes"
+        if selection is not None:
+            skipped = len(result["imports"]) - len(checked)
+            gone = sum(i["ok"] for i in result.get("absent", []))
+            message = (
+                f"{SELECTION_ENV}={raw}: {message} ({skipped} not shipped),"
+                f" {gone}/{len(plan.absent)} driver modules of the other integrations absent"
+            )
+        self.report.ok(message)
 
     def check_ldd(self) -> None:
         result, output = self.probe(
@@ -538,6 +727,10 @@ class Checker:
             print(f"    ({time.monotonic() - started:.0f}s)", flush=True)
         self._tmp.cleanup()
         return self.report
+
+
+def _names(integrations: dict[str, list[str]] | None) -> list[str] | None:
+    return None if integrations is None else list(integrations)
 
 
 def summarize(report: Report) -> int:

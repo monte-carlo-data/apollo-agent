@@ -35,11 +35,15 @@ publish-docs: generate-docs
 
 # Image contract checks (docs/image-contract-tests.md). Builds one shipped image for
 # linux/amd64 and runs the same checks CI runs: make image-check TARGET=lambda
+# MCD_INTEGRATIONS selects the integrations the image ships (docs/custom-images.md):
+# make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 IMAGE_TARGETS=generic cloudrun lambda azure
 TARGET?=generic
+MCD_INTEGRATIONS?=all
 image-check:
 	docker buildx build --platform linux/amd64 --target $(TARGET) \
 		--build-arg code_version=0.0.0-local --build-arg build_number=0 \
+		--build-arg MCD_INTEGRATIONS="$(MCD_INTEGRATIONS)" \
 		--tag apollo-check:$(TARGET) --load .
 	python3 scripts/image_checks/check_image.py --target $(TARGET) --image apollo-check:$(TARGET) \
 		--expected-version 0.0.0-local,0
@@ -48,4 +52,5 @@ image-checks:
 	@for t in $(IMAGE_TARGETS); do $(MAKE) image-check TARGET=$$t || exit 1; done
 
 test-image-checks:
-	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py
+	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py \
+		tests/test_image_checks_selection.py
