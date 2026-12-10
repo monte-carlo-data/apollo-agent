@@ -169,11 +169,18 @@ def test_every_shipped_stage_gets_the_marker_and_the_env(stage, agent_dir):
     assert marker in body
     # after the sources, so the marker lands next to apollo/agent/version
     assert body.index(marker) > body.index("COPY --chown=mcdagent:mcdagent apollo")
-    assert re.search(
-        r"^ARG MCD_INTEGRATIONS\nENV MCD_INTEGRATIONS=\$MCD_INTEGRATIONS$",
-        body,
-        flags=re.M,
-    )
+    env = re.search(r"^ENV MCD_INTEGRATIONS=\$MCD_INTEGRATIONS$", body, flags=re.M)
+    arg = re.search(r"^ARG MCD_INTEGRATIONS$", body, flags=re.M)
+    assert env and arg and arg.start() < env.start()
+
+
+@pytest.mark.parametrize("stage", ["base", "azure"])
+def test_teradata_trim_still_asserts_the_driver_in_full_images(stage):
+    body = _stages()[stage]
+    assert 'if [ -d "$TD" ] || [ "$MCD_INTEGRATIONS" = all ]; then' in body
+    assert "test -f $TD/teradatasql.so" in body
+    # the ARG must be in scope for the install RUN
+    assert body.index("ARG MCD_INTEGRATIONS") < body.index("TD=")
 
 
 def test_images_install_the_selection_stage_requirements_only():
@@ -422,6 +429,37 @@ def test_probe_imports_if_installed_and_absent():
         and "installed at" in absent["email.mime"]["error"]
     )
     assert not absent["json"]["ok"]
+
+
+def test_probe_tells_a_broken_parent_from_a_missing_module(tmp_path):
+    # installed, but its own dependency is missing: find_spec of a submodule raises
+    # ModuleNotFoundError for the dependency, which is neither absence nor "not shipped"
+    (tmp_path / "brokenpkg").mkdir()
+    (tmp_path / "brokenpkg" / "__init__.py").write_text("import no_such_dep_xyz\n")
+    (tmp_path / "brokenpkg" / "sub.py").write_text("")
+    env = {**os.environ, "PYTHONPATH": str(tmp_path)}
+    result = _probe(
+        {
+            "mode": "imports",
+            "modules": [],
+            "probes": [],
+            "if_installed": ["brokenpkg.sub", "missingpkg_xyz.sub"],
+            "absent": ["brokenpkg.sub", "missingpkg_xyz.sub"],
+        },
+        env=env,
+    )
+    imports = {item["name"]: item for item in result["imports"]}
+    assert not imports["brokenpkg.sub"]["ok"]
+    assert "no_such_dep_xyz" in imports["brokenpkg.sub"]["error"]
+    assert imports["missingpkg_xyz.sub"] == {
+        "name": "missingpkg_xyz.sub",
+        "ok": True,
+        "skipped": True,
+    }
+    absent = {item["name"]: item for item in result["absent"]}
+    assert not absent["brokenpkg.sub"]["ok"]
+    assert "no_such_dep_xyz" in absent["brokenpkg.sub"]["error"]
+    assert absent["missingpkg_xyz.sub"]["ok"]
 
 
 @pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib")

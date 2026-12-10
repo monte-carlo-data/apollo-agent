@@ -190,6 +190,7 @@ USER mcdagent
 
 # requirements.txt as is for MCD_INTEGRATIONS=all, the selection's subset otherwise.
 COPY --from=integration-selection --chown=mcdagent:mcdagent /out/requirements.txt ./
+ARG MCD_INTEGRATIONS
 
 # Everything below runs in one RUN so the deleted files never land in any layer:
 # Scout indexes each layer, not just the final filesystem.
@@ -222,9 +223,9 @@ RUN python -m venv $VENV_DIR \
     # 32-bit, ARM) but loads only the one for the running platform: teradatasql.so,
     # or teradatasql.fips.so on FIPS hosts (see teradatasql/__init__.py). Scanners
     # flag the vendored Go modules in every copy, so keep only the native ones. An image
-    # built without Teradata (MCD_INTEGRATIONS) has no driver to trim.
+    # built without Teradata (MCD_INTEGRATIONS) has no driver to trim; a full one must have it.
     && TD=$(echo $VENV_DIR/lib/python*/site-packages/teradatasql) \
-    && if [ -d "$TD" ]; then \
+    && if [ -d "$TD" ] || [ "$MCD_INTEGRATIONS" = all ]; then \
          rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
          && if [ "$(uname -m)" = x86_64 ]; then \
               rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi; fi
@@ -234,7 +235,6 @@ COPY --chown=mcdagent:mcdagent apollo/ ./apollo
 # The custom build marker, for a selection only (see integration-selection), and the
 # selection itself, which the agent reads at run time to refuse the other integrations.
 COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ ./apollo/agent/
-ARG MCD_INTEGRATIONS
 ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 
 ARG code_version="local"
@@ -556,6 +556,7 @@ RUN pkgs=""; \
 # requirements.txt or the selection's subset, see the base stage.
 COPY --from=integration-selection /out/requirements.txt /
 COPY requirements-azure.txt /
+ARG MCD_INTEGRATIONS
 # Azure Functions host puts BOTH wwwroot (app code) and .python_packages/lib/site-packages (deps) on
 # sys.path — these two roots must stay separate; consolidating them would silently break imports.
 # Install deps into the Functions app-package dir (not system site-packages) so the
@@ -576,7 +577,7 @@ RUN pip install --no-cache-dir \
               /home/site/wwwroot/.python_packages/lib/site-packages/impala/tests \
     # The Teradata driver ships its Go library for every OS/CPU; see the base stage.
     && TD=/home/site/wwwroot/.python_packages/lib/site-packages/teradatasql \
-    && if [ -d "$TD" ]; then \
+    && if [ -d "$TD" ] || [ "$MCD_INTEGRATIONS" = all ]; then \
          rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
          && if [ "$(uname -m)" = x86_64 ]; then \
               rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi; fi
@@ -625,7 +626,6 @@ COPY --chown=mcdagent:mcdagent apollo /home/site/wwwroot/apollo
 COPY --chown=mcdagent:mcdagent apollo/interfaces/azure /home/site/wwwroot
 # Custom build marker and selection, see the base stage.
 COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ /home/site/wwwroot/apollo/agent/
-ARG MCD_INTEGRATIONS
 ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 
 ARG code_version="local"
