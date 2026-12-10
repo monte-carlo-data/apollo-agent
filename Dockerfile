@@ -3,6 +3,11 @@
 # the legacy password verifier that thin mode can't authenticate with).
 ARG ORACLE_IC_ZIP=instantclient-basic-linux.x64-23.8.0.25.04.zip
 ARG ORACLE_IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2380000
+# SHA-256 of ORACLE_IC_ZIP; the build checks it before unzipping and fails on a
+# mismatch. Change it together with ORACLE_IC_ZIP/ORACLE_IC_URL: download the new
+# zip, run `sha256sum` on it, and compare its size and checksum with Oracle's
+# download page.
+ARG ORACLE_IC_SHA256=b0f9b427e6571e85323234c17be9e5cff34cf31ae98b8f769f3d46a7bcfe2c0f
 
 # Oracle wallet tooling (orapki) for thick-mode TLS. Thick mode validates the
 # server certificate against an Oracle wallet (cwallet.sso), and only Oracle's
@@ -15,6 +20,12 @@ ARG ORACLE_IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2
 # are not published at the Instant Client version, so they are pinned separately.
 ARG ORACLE_PKI_VERSION=23.8.0.25.04
 ARG ORACLE_OSDT_VERSION=21.11.0.0
+# SHA-256 of each jar; the build checks them after download and fails on a mismatch.
+# Change each together with its version above: download the new jar, run
+# `sha256sum` on it, and cross-check with Maven Central's .sha1 and .asc files.
+ARG ORACLE_PKI_SHA256=8e6f30ab21706feff5a0468ac6327d21bcd3d13d5b192fd8b78c8ce38a2126d6
+ARG ORACLE_OSDT_CORE_SHA256=df4576f0c243b754725b781cce329fae48b83887c1c422ca3fce494228f11371
+ARG ORACLE_OSDT_CERT_SHA256=06ce7a9456e6d8e206779f4fab5c089e0bc2221ae6090b227b82474d1d3d0787
 
 # MCD_INTEGRATIONS: the integrations whose Python packages an image ships. `all` (the
 # default) builds the full image. A comma-separated list of integration names from
@@ -27,6 +38,9 @@ ARG MCD_INTEGRATIONS=all
 FROM amazoncorretto:21-al2023 AS oracle-pki-builder
 ARG ORACLE_PKI_VERSION
 ARG ORACLE_OSDT_VERSION
+ARG ORACLE_PKI_SHA256
+ARG ORACLE_OSDT_CORE_SHA256
+ARG ORACLE_OSDT_CERT_SHA256
 RUN dnf install -y binutils \
     && jlink --add-modules java.base,java.naming,jdk.crypto.ec \
          --strip-debug --no-header-files --no-man-pages --output /opt/oracle-pki/jre \
@@ -34,7 +48,12 @@ RUN dnf install -y binutils \
     && M=https://repo1.maven.org/maven2/com/oracle/database/security \
     && curl -fsSLo /opt/oracle-pki/lib/oraclepki.jar $M/oraclepki/${ORACLE_PKI_VERSION}/oraclepki-${ORACLE_PKI_VERSION}.jar \
     && curl -fsSLo /opt/oracle-pki/lib/osdt_core.jar $M/osdt_core/${ORACLE_OSDT_VERSION}/osdt_core-${ORACLE_OSDT_VERSION}.jar \
-    && curl -fsSLo /opt/oracle-pki/lib/osdt_cert.jar $M/osdt_cert/${ORACLE_OSDT_VERSION}/osdt_cert-${ORACLE_OSDT_VERSION}.jar
+    && curl -fsSLo /opt/oracle-pki/lib/osdt_cert.jar $M/osdt_cert/${ORACLE_OSDT_VERSION}/osdt_cert-${ORACLE_OSDT_VERSION}.jar \
+    && (cd /opt/oracle-pki/lib && printf '%s  %s\n' \
+          "${ORACLE_PKI_SHA256}" oraclepki.jar \
+          "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar \
+          "${ORACLE_OSDT_CERT_SHA256}" osdt_cert.jar | sha256sum -c --quiet - \
+        || { echo "ERROR: downloaded Oracle jar does not match its pinned SHA-256 (ORACLE_*_SHA256)" >&2; exit 1; })
 
 # oracle-pki — just /opt/oracle-pki, published multi-arch as `<version>-oracle-pki`
 # for images that copy it in (e.g. data-collector's arm64 CaaS image), since
@@ -110,6 +129,7 @@ RUN apt-get install -y --no-install-recommends krb5-user
 # libaio.so.1t64), so add the libaio.so.1 symlink the Oracle libs link against.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
+ARG ORACLE_IC_SHA256
 RUN apt-get install -y --no-install-recommends unzip \
     && (apt-get install -y --no-install-recommends libaio1t64 \
         || apt-get install -y --no-install-recommends libaio1) \
@@ -117,6 +137,8 @@ RUN apt-get install -y --no-install-recommends unzip \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --quiet - \
+        || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
     && ln -s /opt/oracle/instantclient_* /opt/oracle/instantclient \
@@ -335,9 +357,12 @@ RUN dnf -y install krb5-workstation
 # Oracle Instant Client for thick mode.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
+ARG ORACLE_IC_SHA256
 RUN dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --quiet - \
+        || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
     && ln -s /opt/oracle/instantclient_* /opt/oracle/instantclient \
@@ -461,6 +486,7 @@ RUN apt-get install -y openssh-client
 # libaio.so.1 symlink the Oracle libs link against.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
+ARG ORACLE_IC_SHA256
 RUN apt-get install -y --no-install-recommends unzip curl \
     && (apt-get install -y --no-install-recommends libaio1t64 \
         || apt-get install -y --no-install-recommends libaio1) \
@@ -468,6 +494,8 @@ RUN apt-get install -y --no-install-recommends unzip curl \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --quiet - \
+        || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
     && ln -s /opt/oracle/instantclient_* /opt/oracle/instantclient \
