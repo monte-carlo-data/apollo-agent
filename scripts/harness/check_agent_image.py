@@ -1,0 +1,972 @@
+#!/usr/bin/env python3
+"""Check an agent image you built before you deploy it (test harness, stage 1).
+
+Usage:
+    python3 scripts/harness/check_agent_image.py --image my-agent:generic --target generic \\
+        [--integrations snowflake,postgres] [--connections connections.json] \\
+        [--network NAME] [--json result.json] [--verbose]
+
+Runs on your machine or CI with Docker and Python 3.9+ (stdlib only). Needs no Monte Carlo
+account and sends nothing to Monte Carlo. See docs/image-harness.md.
+
+Static checks (no credentials): the image contract checks of scripts/image_checks/check_image.py
+(the selected integrations' drivers import and their native libraries load, the others are
+absent, the custom build marker matches, the image's own entry point answers health); then the
+agent's HTTP entry point is started inside the image and must answer health, report the
+selection it was built with (``--integrations``, when given, must match it) and refuse a
+connection type it was built without.
+
+Connection checks (optional, ``--connections``): for each connection in the file, the agent
+running in the image opens a connection to your data source with your credentials, the same
+first step Monte Carlo's connection validation runs, and the result is reported with the
+agent's error. Credentials are read from the environment or files the connections file points
+to, sent only to the local container over its loopback interface, never written to disk, and
+redacted from every output.
+
+Exit status: 0 when nothing failed (warnings allowed), 1 when a check failed, 2 for a usage or
+configuration error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+import urllib.parse
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, TextIO
+
+HERE = Path(__file__).resolve().parent
+IMAGE_CHECKS_DIR = HERE.parent / "image_checks"
+IN_CONTAINER_SOURCE = (HERE / "in_container.py").read_text()
+RESULT_MARKER = "@@HARNESS-RESULT@@"
+SCHEMA_VERSION = 1
+TARGETS = ("generic", "aws_proxied", "cloudrun", "lambda", "azure")
+IMAGE_CHECKS = ("selection", "imports", "ldd", "health")
+SELECTION_ENV = "MCD_INTEGRATIONS"
+ALL_INTEGRATIONS = "all"
+LOG_DIR = "/tmp/mcd-harness"
+INTEGRATION_NOT_AVAILABLE = "IntegrationNotAvailableError"
+CONNECTION_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+# The agent's own no-op: Monte Carlo's connection validation sends it to force the agent to
+# create the client, which opens the connection (and authenticates) for database drivers.
+VALIDATE_COMMANDS = [
+    {"target": "__utils", "method": "build_dict", "kwargs": {"ok": True}}
+]
+VALIDATE_RESULT = {"ok": True}
+# Credential values under these keys are shown in output; every other value is a secret.
+# Values read with {"$env": ...} or {"$file": ...} are secrets whatever their key.
+NON_SECRET_KEYS = frozenset(
+    {
+        "host",
+        "hostname",
+        "port",
+        "user",
+        "username",
+        "db",
+        "dbname",
+        "database",
+        "db_name",
+        "schema",
+        "warehouse",
+        "account",
+        "role",
+        "region",
+        "ssl_mode",
+        "sslmode",
+        "connect_timeout",
+        "login_timeout",
+        "http_path",
+        "project_id",
+    }
+)
+MIN_SECRET_LENGTH = 4
+REDACTED = "[REDACTED]"
+
+PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
+
+
+class ConfigError(Exception):
+    """A usage or configuration problem: exit status 2. Messages never carry secret values."""
+
+
+# -- redaction ---------------------------------------------------------------------------------
+
+
+class Redactor:
+    """Replaces every known secret value, and its JSON-escaped, repr and URL-encoded forms."""
+
+    def __init__(self) -> None:
+        self._forms: list[str] = []
+
+    def add(self, secret: str) -> None:
+        if not secret:
+            return
+        forms = {
+            secret,
+            json.dumps(secret)[1:-1],
+            repr(secret)[1:-1],
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+        }
+        self._forms = sorted(set(self._forms) | forms, key=len, reverse=True)
+
+    def __call__(self, text: str) -> str:
+        for form in self._forms:
+            text = text.replace(form, REDACTED)
+        return text
+
+
+class Output:
+    """The only way the harness writes text: every line goes through the redactor."""
+
+    def __init__(
+        self, redact: Redactor, stdout: TextIO, stderr: TextIO, verbose: bool
+    ) -> None:
+        self.redact = redact
+        self._stdout = stdout
+        self._stderr = stderr
+        self.verbose = verbose
+
+    def print(self, text: str = "") -> None:
+        self._stdout.write(self.redact(text) + "\n")
+        self._stdout.flush()
+
+    def error(self, text: str) -> None:
+        self._stderr.write(self.redact(text) + "\n")
+        self._stderr.flush()
+
+    def debug(self, text: str) -> None:
+        if self.verbose:
+            for line in text.splitlines():
+                self.error(f"debug: {line}")
+
+
+# -- connections file --------------------------------------------------------------------------
+
+
+@dataclass
+class Connection:
+    name: str
+    connection_type: str
+    credentials: dict[str, Any]
+
+
+def load_connections(
+    path: str, redact: Redactor, environ: dict[str, str]
+) -> list[Connection]:
+    """Read the connections file; resolve ``{"$env": NAME}`` and ``{"$file": PATH}`` values
+    and register every secret with ``redact``. Raises ConfigError (without values)."""
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigError(
+            f"cannot read the connections file {path}: {exc.strerror}"
+        ) from None
+    except ValueError as exc:
+        # The decoder's message names a position, never the text around it.
+        raise ConfigError(
+            f"the connections file {path} is not valid JSON: {exc}"
+        ) from None
+    entries = raw.get("connections") if isinstance(raw, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ConfigError(
+            f'{path}: expected {{"connections": [...]}} with at least one entry'
+        )
+    base = Path(path).resolve().parent
+    connections: list[Connection] = []
+    names: set[str] = set()
+    for index, entry in enumerate(entries):
+        where = f"{path}: connections[{index}]"
+        if not isinstance(entry, dict):
+            raise ConfigError(f"{where} is not an object")
+        connection_type = entry.get("connection_type")
+        if not isinstance(connection_type, str) or not CONNECTION_TYPE_RE.match(
+            connection_type
+        ):
+            raise ConfigError(
+                f"{where}: connection_type must be a connection type name"
+            )
+        name = entry.get("name", f"{connection_type}-{index + 1}")
+        if not isinstance(name, str) or not name.strip():
+            raise ConfigError(f"{where}: name must be a non-empty string")
+        if name in names:
+            raise ConfigError(f"{where}: duplicate name {name!r}")
+        names.add(name)
+        credentials = entry.get("credentials")
+        if not isinstance(credentials, dict):
+            raise ConfigError(f"{where} ({name}): credentials must be an object")
+        resolved = _resolve(
+            credentials, f"{where} ({name}).credentials", base, environ, redact
+        )
+        unknown = set(entry) - {"name", "connection_type", "credentials"}
+        if unknown:
+            raise ConfigError(f"{where} ({name}): unknown keys {sorted(unknown)}")
+        connections.append(Connection(name, connection_type, resolved))
+    return connections
+
+
+def _resolve(
+    value: Any,
+    where: str,
+    base: Path,
+    environ: dict[str, str],
+    redact: Redactor,
+    key: str | None = None,
+) -> Any:
+    if isinstance(value, dict):
+        if set(value) == {"$env"}:
+            name = value["$env"]
+            if not isinstance(name, str) or name not in environ:
+                raise ConfigError(f"{where}: environment variable {name!r} is not set")
+            return _secret(environ[name], where, redact)
+        if set(value) == {"$file"}:
+            file = value["$file"]
+            if not isinstance(file, str):
+                raise ConfigError(f"{where}: $file must be a path")
+            file_path = Path(file).expanduser()
+            file_path = file_path if file_path.is_absolute() else base / file_path
+            try:
+                content = file_path.read_text(encoding="utf-8")
+            except OSError as exc:
+                raise ConfigError(
+                    f"{where}: cannot read {file}: {exc.strerror}"
+                ) from None
+            return _secret(content, where, redact)
+        return {
+            k: _resolve(v, f"{where}.{k}", base, environ, redact, k)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _resolve(v, f"{where}[{i}]", base, environ, redact, key)
+            for i, v in enumerate(value)
+        ]
+    if isinstance(value, str) and (key or "").lower() not in NON_SECRET_KEYS:
+        return _secret(value, where, redact)
+    return value
+
+
+def _secret(value: str, where: str, redact: Redactor) -> str:
+    if 0 < len(value) < MIN_SECRET_LENGTH:
+        raise ConfigError(
+            f"{where}: a value shorter than {MIN_SECRET_LENGTH} characters can't be redacted"
+            " reliably from the output; the harness won't send it"
+        )
+    redact.add(value)
+    stripped = value.strip()
+    if stripped != value:  # e.g. a file with a trailing newline, echoed back trimmed
+        redact.add(stripped)
+    return value
+
+
+# -- results -----------------------------------------------------------------------------------
+
+
+@dataclass
+class Check:
+    id: str
+    kind: str  # "static" or "connection"
+    status: str
+    summary: str
+    details: str = ""
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_json(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "id": self.id,
+            "kind": self.kind,
+            "status": self.status,
+            "summary": self.summary,
+        }
+        if self.details:
+            data["details"] = self.details
+        data.update(self.extra)
+        return data
+
+
+@dataclass
+class Results:
+    image: str
+    target: str
+    checks: list[Check] = field(default_factory=list)
+    agent: dict[str, Any] = field(default_factory=dict)
+
+    def add(self, check: Check, out: Output) -> None:
+        self.checks.append(check)
+        out.print(f"{check.status.upper():4}  {check.id}: {check.summary}")
+        if check.details and (check.status in (FAIL, WARN) or out.verbose):
+            for line in check.details.splitlines()[:40]:
+                out.print(f"        {line}")
+
+    @property
+    def failed(self) -> bool:
+        return any(c.status == FAIL for c in self.checks)
+
+    def to_json(self) -> dict[str, Any]:
+        counts = {
+            s: sum(c.status == s for c in self.checks) for s in (PASS, WARN, FAIL, SKIP)
+        }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "image": self.image,
+            "target": self.target,
+            "result": FAIL if self.failed else PASS,
+            "counts": counts,
+            "agent": self.agent,
+            "checks": [c.to_json() for c in self.checks],
+        }
+
+
+# -- docker ------------------------------------------------------------------------------------
+
+
+class DockerError(Exception):
+    pass
+
+
+def tail(text: str, lines: int = 30) -> str:
+    return "\n".join(text.strip().splitlines()[-lines:])
+
+
+class Docker:
+    def __init__(self, out: Output) -> None:
+        self.out = out
+
+    def run(
+        self,
+        *args: str,
+        stdin: str | None = None,
+        timeout: float = 600,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess:
+        # Arguments never carry credentials: those only travel on stdin.
+        self.out.debug(
+            "docker " + " ".join(a if len(a) < 200 else "<script>" for a in args)
+        )
+        try:
+            proc = subprocess.run(
+                ["docker", *args],
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise DockerError(
+                f"docker {args[0]} timed out after {timeout:.0f}s"
+            ) from None
+        if check and proc.returncode != 0:
+            raise DockerError(
+                f"docker {args[0]} exited {proc.returncode}: {tail(proc.stderr)}"
+            )
+        return proc
+
+
+def parse_result(stdout: str) -> dict[str, Any] | None:
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(RESULT_MARKER):
+            return json.loads(line[len(RESULT_MARKER) :])
+    return None
+
+
+# -- image contract checks (scripts/image_checks/check_image.py) ------------------------------
+
+
+def load_check_image() -> Any:
+    sys.path.insert(0, str(IMAGE_CHECKS_DIR))
+    try:
+        import check_image  # type: ignore[import-not-found]
+    finally:
+        sys.path.remove(str(IMAGE_CHECKS_DIR))
+    return check_image
+
+
+def run_image_checks(
+    image: str, target: str, checks: list[str], results: Results, out: Output
+) -> None:
+    """Run check_image.py's checks and report each as one harness check."""
+    check_image = load_check_image()
+    report_class = check_image.Report
+
+    class RecordingReport(report_class):  # type: ignore[misc, valid-type]
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.current = ""
+            self.oks: dict[str, list[str]] = {}
+            self.fails: dict[str, list[str]] = {}
+
+        def fail(self, what: str, detail: str = "") -> None:
+            super().fail(what, detail)
+            failure = self.failures[-1]
+            text = failure.headline + (f"\n{failure.detail}" if failure.detail else "")
+            self.fails.setdefault(self.current, []).append(text)
+
+        def ok(self, message: str) -> None:
+            super().ok(message)
+            self.oks.setdefault(self.current, []).append(message)
+
+    checker = check_image.Checker(target, image, None)
+    report = RecordingReport(target)
+    checker.report = report
+    for name in checks:
+        method = getattr(checker, f"check_{name}")
+
+        def wrapped(name: str = name, method: Callable[[], None] = method) -> None:
+            report.current = name
+            method()
+
+        setattr(checker, f"check_{name}", wrapped)
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured):
+        checker.run(checks)
+    out.debug(captured.getvalue())
+    for name in checks:
+        fails = report.fails.get(name, [])
+        oks = report.oks.get(name, [])
+        if fails:
+            summary = fails[0].splitlines()[0]
+            if len(fails) > 1:
+                summary += f" (+{len(fails) - 1} more)"
+            check = Check(f"image.{name}", "static", FAIL, summary, "\n".join(fails))
+        elif oks:
+            check = Check(f"image.{name}", "static", PASS, "; ".join(oks))
+        else:
+            check = Check(
+                f"image.{name}", "static", SKIP, "nothing to check for this target"
+            )
+        results.add(check, out)
+
+
+# -- the agent running in the image ------------------------------------------------------------
+
+
+class AgentContainer:
+    """The image running the agent's HTTP entry point, reachable only from inside itself."""
+
+    def __init__(self, docker: Docker, image: str, target: str, network: str) -> None:
+        check_image = load_check_image()
+        spec = check_image.TARGETS[target]
+        self.docker = docker
+        self.image = image
+        self.python: str = spec.python
+        self.workdir: str = spec.workdir
+        self.network = network
+        self.container: str | None = None
+
+    def start(self) -> None:
+        name = f"mcd-harness-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        args = [
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            name,
+            "--platform",
+            "linux/amd64",
+            "--network",
+            self.network,
+            # The agent's output stays in memory (tmpfs), and docker keeps no log file of it.
+            "--log-driver",
+            "none",
+            "--tmpfs",
+            f"{LOG_DIR}:rw,mode=1777",
+            "-w",
+            self.workdir,
+            "--entrypoint",
+            self.python,
+            self.image,
+            "-c",
+            IN_CONTAINER_SOURCE,
+            "serve",
+        ]
+        self.container = self.docker.run(*args, timeout=120).stdout.strip()
+
+    def call(
+        self, mode: str, stdin: dict[str, Any] | None = None, timeout: float = 120
+    ) -> dict:
+        assert self.container
+        proc = self.docker.run(
+            "exec",
+            "-i",
+            "-w",
+            self.workdir,
+            self.container,
+            self.python,
+            "-c",
+            IN_CONTAINER_SOURCE,
+            mode,
+            stdin=json.dumps(stdin or {}),
+            timeout=timeout + 30,
+            check=False,
+        )
+        result = parse_result(proc.stdout)
+        if result is None:
+            return {
+                "error": tail(proc.stdout + proc.stderr, 10) or "the container exited"
+            }
+        return result
+
+    def http(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        timeout: float = 120,
+        wait: float = 0,
+    ) -> dict:
+        request = {"method": method, "path": path, "body": body, "timeout": timeout}
+        request["wait"] = wait
+        return self.call("request", request, timeout=timeout + wait)
+
+    def logs(self) -> str:
+        return self.call("logs", timeout=30).get("log", "")
+
+    def stop(self) -> None:
+        if self.container:
+            self.docker.run("rm", "-f", self.container, check=False, timeout=60)
+            self.container = None
+
+
+def execute_body(credentials: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "credentials": credentials,
+        "operation": {
+            "trace_id": str(uuid.uuid4()),
+            "skip_cache": True,
+            "commands": VALIDATE_COMMANDS,
+        },
+    }
+
+
+def agent_error(response: dict[str, Any]) -> tuple[str | None, str]:
+    """(error type, message) from an agent response; (None, "") when it succeeded."""
+    if "error" in response:
+        return "HarnessError", str(response["error"])
+    body = response.get("json")
+    if response.get("status") != 200 or not isinstance(body, dict):
+        text = response.get("text") or json.dumps(body)
+        return "HTTPError", f"HTTP {response.get('status')}: {tail(str(text), 10)}"
+    if "__mcd_error__" in body:
+        return str(body.get("__mcd_error_type__") or "Error"), str(
+            body["__mcd_error__"]
+        )
+    if body.get("__mcd_result__") != VALIDATE_RESULT:
+        return "UnexpectedResult", f"unexpected response: {json.dumps(body)[:500]}"
+    return None, ""
+
+
+def parse_names(value: str) -> list[str] | None:
+    """Sorted canonical names of an MCD_INTEGRATIONS value; None means every integration."""
+    names = sorted({n.strip().lower() for n in value.split(",") if n.strip()})
+    if not names or ALL_INTEGRATIONS in names:
+        return None
+    return names
+
+
+class AgentChecks:
+    def __init__(
+        self,
+        agent: AgentContainer,
+        results: Results,
+        out: Output,
+        expected: list[str] | None,
+        expected_given: bool,
+        timeout: float,
+    ) -> None:
+        self.agent = agent
+        self.results = results
+        self.out = out
+        self.expected = expected
+        self.expected_given = expected_given
+        self.timeout = timeout
+        self.selection: list[str] | None = None
+        self.integrations: dict[str, list[str]] = {}
+        self.core: list[str] = []
+
+    def server(self, startup_timeout: float) -> bool:
+        started = time.monotonic()
+        response = self.agent.http(
+            "GET", "/api/v1/test/health", timeout=10, wait=startup_timeout
+        )
+        health = response.get("json") if response.get("status") == 200 else None
+        if not isinstance(health, dict):
+            reason = response.get("error") or f"HTTP {response.get('status')}"
+            self.results.add(
+                Check(
+                    "agent.health",
+                    "static",
+                    FAIL,
+                    f"the agent's HTTP entry point did not answer health: {reason}",
+                    "--- agent log ---\n" + tail(self.agent.logs(), 40),
+                ),
+                self.out,
+            )
+            return False
+        platform_info = health.get("platform_info") or {}
+        env = health.get("env") or {}
+        self.results.agent.update(
+            {
+                "version": health.get("version"),
+                "build": health.get("build"),
+                "mcd_integrations": env.get(SELECTION_ENV),
+                "custom_build": platform_info.get("custom_build"),
+                "custom_build_integrations": platform_info.get(
+                    "custom_build_integrations"
+                ),
+                "warnings": health.get("warnings") or [],
+            }
+        )
+        self.results.add(
+            Check(
+                "agent.health",
+                "static",
+                PASS,
+                f"agent {health.get('version')} (build {health.get('build')}) answered health"
+                f" in {time.monotonic() - started:.0f}s",
+            ),
+            self.out,
+        )
+        self._load_info()
+        self._check_selection(env.get(SELECTION_ENV), platform_info, health)
+        return True
+
+    def _load_info(self) -> None:
+        info = self.agent.call("info", timeout=60)
+        if "error" in info:
+            raise DockerError(
+                f"could not read the image's integration manifest: {info['error']}"
+            )
+        self.integrations = info.get("integrations") or {}
+        self.core = info.get("core") or []
+
+    def _check_selection(
+        self, raw: str | None, platform_info: dict[str, Any], health: dict[str, Any]
+    ) -> None:
+        self.selection = None if raw is None else parse_names(raw)
+        label = (
+            "every integration" if self.selection is None else ", ".join(self.selection)
+        )
+        problems: list[str] = []
+        warnings: list[str] = []
+        if self.expected_given and self.expected != self.selection:
+            wanted = "all" if self.expected is None else ",".join(self.expected)
+            problems.append(
+                f"expected {SELECTION_ENV}={wanted}, the image serves {label}"
+            )
+        unknown = [n for n in self.selection or [] if n not in self.integrations]
+        if unknown:
+            problems.append(
+                f"{SELECTION_ENV} names unknown integrations: {', '.join(unknown)}"
+            )
+        if "custom_build" in platform_info:
+            reported = sorted(platform_info.get("custom_build_integrations") or [])
+            if self.selection is None:
+                problems.append("a full image reports custom_build")
+            elif reported != self.selection:
+                problems.append(
+                    f"custom_build_integrations {reported} does not match {self.selection}"
+                )
+        elif self.selection is not None:
+            warnings.append(
+                "this agent version does not report custom_build in health; the selection"
+                f" comes from {SELECTION_ENV} only"
+            )
+        warnings += [str(w) for w in health.get("warnings") or []]
+        summary = f"the image serves {label}"
+        if problems:
+            details = "\n".join(problems) if len(problems) > 1 else ""
+            check = Check("agent.selection", "static", FAIL, problems[0], details)
+        elif warnings:
+            check = Check(
+                "agent.selection", "static", WARN, summary, "\n".join(warnings)
+            )
+        else:
+            check = Check("agent.selection", "static", PASS, summary)
+        check.extra["integrations"] = (
+            ALL_INTEGRATIONS if self.selection is None else self.selection
+        )
+        self.results.add(check, self.out)
+
+    def owner(self, connection_type: str) -> str | None:
+        for name, types in self.integrations.items():
+            if connection_type in types:
+                return name
+        return None
+
+    def refusal(self) -> None:
+        if self.selection is None:
+            self.results.add(
+                Check(
+                    "agent.refusal",
+                    "static",
+                    SKIP,
+                    "full image: every integration is served",
+                ),
+                self.out,
+            )
+            return
+        left_out = [
+            (name, types[0])
+            for name, types in sorted(self.integrations.items())
+            if name not in self.selection and types
+        ]
+        if not left_out:
+            self.results.add(
+                Check("agent.refusal", "static", SKIP, "no integration was left out"),
+                self.out,
+            )
+            return
+        name, connection_type = left_out[0]
+        response = self.agent.http(
+            "POST",
+            f"/api/v1/agent/execute/{connection_type}/harness_refusal_check",
+            execute_body({}),
+            timeout=60,
+        )
+        error_type, message = agent_error(response)
+        if error_type == INTEGRATION_NOT_AVAILABLE:
+            check = Check(
+                "agent.refusal",
+                "static",
+                PASS,
+                f"{connection_type} ({name}, left out) is refused with {error_type}",
+                message,
+            )
+        else:
+            got = error_type or "success"
+            check = Check(
+                "agent.refusal",
+                "static",
+                FAIL,
+                f"{connection_type} ({name}, left out) was not refused with"
+                f" {INTEGRATION_NOT_AVAILABLE} (got {got})",
+                message,
+            )
+        self.results.add(check, self.out)
+
+    def connection(self, connection: Connection) -> None:
+        owner = self.owner(connection.connection_type)
+        extra: dict[str, Any] = {
+            "connection": connection.name,
+            "connection_type": connection.connection_type,
+            "integration": owner,
+        }
+        started = time.monotonic()
+        response = self.agent.http(
+            "POST",
+            f"/api/v1/agent/execute/{connection.connection_type}/harness_validate_connection",
+            execute_body(connection.credentials),
+            timeout=self.timeout,
+        )
+        elapsed = time.monotonic() - started
+        error_type, message = agent_error(response)
+        check_id = f"connection.{connection.name}"
+        if error_type is None:
+            check = Check(
+                check_id,
+                "connection",
+                PASS,
+                f"{connection.connection_type}: connected in {elapsed:.1f}s",
+            )
+        else:
+            hint = ""
+            if error_type == INTEGRATION_NOT_AVAILABLE:
+                hint = (
+                    f" (the image was built without {owner})"
+                    if owner
+                    else " (not a connection type of this agent)"
+                )
+            first_line = (message.strip().splitlines() or [""])[0]
+            check = Check(
+                check_id,
+                "connection",
+                FAIL,
+                f"{connection.connection_type}: {error_type}{hint}: {first_line[:300]}",
+                message if message.strip() != first_line[:300] else "",
+            )
+            extra["error_type"] = error_type
+        check.extra.update(extra)
+        self.results.add(check, self.out)
+
+
+# -- main --------------------------------------------------------------------------------------
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument(
+        "--image", required=True, help="the image to check (local tag or id)"
+    )
+    parser.add_argument(
+        "--target",
+        required=True,
+        choices=TARGETS,
+        help="the Dockerfile target it was built from",
+    )
+    parser.add_argument(
+        "--integrations",
+        help="the integrations you built it with (MCD_INTEGRATIONS); fails when the image"
+        " serves anything else. Omit to accept the image's own selection",
+    )
+    parser.add_argument(
+        "--connections",
+        help="JSON file describing connections to test with your credentials",
+    )
+    parser.add_argument(
+        "--network",
+        help="docker network for the agent container when testing connections"
+        " (default: docker's default bridge)",
+    )
+    parser.add_argument(
+        "--json", dest="json_path", help="write the result as JSON to this file"
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=120,
+        help="seconds to wait for each connection check (default 120)",
+    )
+    parser.add_argument(
+        "--skip-image-checks",
+        action="store_true",
+        help="skip the image contract checks (driver imports, native libraries, entry point)",
+    )
+    parser.add_argument(
+        "--azure-functions-host",
+        action="store_true",
+        help="azure only: also start the Azure Functions host (pulls the Azurite storage"
+        " emulator image and needs outbound network access)",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="show docker commands and check output (redacted)",
+    )
+    return parser.parse_args(argv)
+
+
+def image_checks_for(target: str, azure_functions_host: bool) -> list[str]:
+    if target == "azure" and not azure_functions_host:
+        return [c for c in IMAGE_CHECKS if c != "health"]
+    return list(IMAGE_CHECKS)
+
+
+def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Results:
+    connections: list[Connection] = []
+    if args.connections:
+        connections = load_connections(args.connections, out.redact, environ)
+    expected = parse_names(args.integrations) if args.integrations is not None else None
+    if args.integrations is not None and not args.integrations.strip():
+        raise ConfigError("--integrations is empty")
+    if shutil.which("docker") is None:
+        raise ConfigError("docker is not on PATH")
+    docker = Docker(out)
+    if (
+        docker.run("image", "inspect", args.image, check=False, timeout=60).returncode
+        != 0
+    ):
+        raise ConfigError(
+            f"image {args.image} not found locally (build or pull it first)"
+        )
+
+    results = Results(args.image, args.target)
+    out.print(f"==> checking {args.image} ({args.target} target)")
+    if args.skip_image_checks:
+        results.add(Check("image", "static", SKIP, "--skip-image-checks"), out)
+    else:
+        run_image_checks(
+            args.image,
+            args.target,
+            image_checks_for(args.target, args.azure_functions_host),
+            results,
+            out,
+        )
+        if args.target == "azure" and not args.azure_functions_host:
+            results.add(
+                Check(
+                    "image.health",
+                    "static",
+                    SKIP,
+                    "Azure Functions host not started (use --azure-functions-host)",
+                ),
+                out,
+            )
+
+    network = (args.network or "bridge") if connections else "none"
+    agent = AgentContainer(docker, args.image, args.target, network)
+    checks = AgentChecks(
+        agent,
+        results,
+        out,
+        expected,
+        args.integrations is not None,
+        args.timeout,
+    )
+    try:
+        agent.start()
+        if checks.server(startup_timeout=180):
+            checks.refusal()
+            for connection in connections:
+                checks.connection(connection)
+        if out.verbose and agent.container:
+            out.debug("--- agent log ---\n" + tail(agent.logs(), 200))
+    finally:
+        agent.stop()
+    return results
+
+
+def summarize(results: Results, out: Output) -> None:
+    data = results.to_json()
+    counts = data["counts"]
+    out.print(
+        f"==> {data['result'].upper()}: {counts[PASS]} passed, {counts[WARN]} warnings,"
+        f" {counts[FAIL]} failed, {counts[SKIP]} skipped"
+    )
+
+
+def write_json(path: str, results: Results, out: Output) -> None:
+    text = out.redact(json.dumps(results.to_json(), indent=2)) + "\n"
+    Path(path).write_text(text, encoding="utf-8")
+
+
+def main(
+    argv: list[str] | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    environ: dict[str, str] | None = None,
+) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    out = Output(Redactor(), stdout or sys.stdout, stderr or sys.stderr, args.verbose)
+    try:
+        results = run(args, out, dict(os.environ) if environ is None else environ)
+    except ConfigError as exc:
+        out.error(f"error: {exc}")
+        return 2
+    except KeyboardInterrupt:
+        out.error("interrupted")
+        return 130
+    except Exception as exc:  # report it, redacted, rather than a raw traceback
+        out.error(f"error: the harness failed: {type(exc).__name__}: {exc}")
+        out.debug(traceback.format_exc())
+        return 1
+    summarize(results, out)
+    if args.json_path:
+        write_json(args.json_path, results, out)
+    return 1 if results.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

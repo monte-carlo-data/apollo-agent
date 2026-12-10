@@ -54,3 +54,11 @@ image-checks:
 test-image-checks:
 	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py \
 		tests/test_image_checks_selection.py
+
+# Customer test harness, stage 1 (docs/image-harness.md): checks an image you built, locally.
+# make harness IMAGE=my-agent:generic TARGET=generic INTEGRATIONS=snowflake CONNECTIONS=connections.json
+.PHONY: harness
+harness:
+	python3 scripts/harness/check_agent_image.py --image "$(IMAGE)" --target "$(TARGET)" \
+		$(if $(INTEGRATIONS),--integrations "$(INTEGRATIONS)") \
+		$(if $(CONNECTIONS),--connections "$(CONNECTIONS)") $(HARNESS_ARGS)
