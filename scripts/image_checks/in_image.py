@@ -17,6 +17,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -62,15 +63,83 @@ def _probe_odbc_driver() -> None:
 
     drivers = pyodbc.drivers()
     # tsql_base_db_proxy_client uses whichever of these is installed.
-    if not any(d in drivers for d in SQL_SERVER_ODBC_DRIVERS):
+    found = [d for d in SQL_SERVER_ODBC_DRIVERS if d in drivers]
+    if not found:
         raise RuntimeError(
             f"no SQL Server ODBC driver (17 or 18) registered; found {drivers}"
         )
+    # Connecting loads the driver library and everything it links (unixODBC, the Kerberos
+    # libraries). Nothing listens on port 1 and the container has no network, so the driver
+    # itself must answer; a library that can't load answers "Can't open lib" instead.
+    try:
+        pyodbc.connect(
+            f"DRIVER={{{found[0]}}};SERVER=127.0.0.1,1;UID=image-check;PWD=image-check",
+            timeout=2,
+        )
+    except pyodbc.Error as exc:
+        if "[Microsoft][ODBC Driver" not in str(exc):
+            raise RuntimeError(f"{found[0]} did not load: {exc}") from exc
+    else:
+        raise RuntimeError(f"{found[0]} connected to a port nothing listens on")
+
+
+def _run_tool(command: list[str]) -> subprocess.CompletedProcess:
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    output = proc.stdout + proc.stderr
+    if proc.returncode == 127 or "error while loading shared libraries" in output:
+        raise RuntimeError(
+            f"{command[0]} cannot run (exit {proc.returncode}): {output.strip()}"
+        )
+    return proc
+
+
+def _probe_kinit() -> None:
+    # SQL Server Windows authentication runs kinit for the password form
+    # (apollo/integrations/db/sql_server_kerberos_env.py). Its usage text shows it loads.
+    kinit = shutil.which("kinit")
+    if not kinit:
+        raise RuntimeError("kinit is not on PATH")
+    proc = _run_tool([kinit, "-?"])
+    if "Usage" not in proc.stdout + proc.stderr:
+        raise RuntimeError(
+            f"unexpected kinit output: {(proc.stdout + proc.stderr).strip()}"
+        )
+
+
+ORACLE_PKI_HOME = "/opt/oracle-pki"
+
+
+def _probe_orapki() -> None:
+    # Thick-mode TLS builds its wallet with orapki on the bundled Java runtime
+    # (apollo/integrations/db/oracle_client_config.py): create one.
+    with tempfile.TemporaryDirectory() as wallet:
+        proc = _run_tool(
+            [
+                os.path.join(ORACLE_PKI_HOME, "jre", "bin", "java"),
+                "-cp",
+                os.path.join(ORACLE_PKI_HOME, "lib", "*"),
+                "oracle.security.pki.textui.OraclePKITextUI",
+                "wallet",
+                "create",
+                "-wallet",
+                wallet,
+                "-auto_login_only",
+            ]
+        )
+        if proc.returncode != 0 or not os.path.exists(
+            os.path.join(wallet, "cwallet.sso")
+        ):
+            raise RuntimeError(
+                f"orapki wallet create failed (exit {proc.returncode}):"
+                f" {(proc.stdout + proc.stderr).strip()}"
+            )
 
 
 PROBES: dict[str, Callable[[], None]] = {
     "oracledb thick mode": _probe_oracle_thick,
     "SQL Server ODBC driver": _probe_odbc_driver,
+    "Kerberos kinit": _probe_kinit,
+    "Oracle orapki wallet": _probe_orapki,
 }
 
 
@@ -141,6 +210,21 @@ def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
             name: list(entry.get("imports", []))
             for name, entry in raw.get("integrations", {}).items()
         }
+        pieces = raw.get("system_packages")
+        if pieces is not None:  # None: an image from before system packages followed it
+            info["system"] = {
+                "core": list(raw.get("core", {}).get("system_packages", [])),
+                "owners": {
+                    name: list(entry.get("system_packages", []))
+                    for name, entry in raw.get("integrations", {}).items()
+                },
+                "paths": {
+                    piece: {
+                        path: os.path.lexists(path) for path in entry.get("paths", [])
+                    }
+                    for piece, entry in pieces.items()
+                },
+            }
     else:
         info["integrations"] = None  # an image from before the manifest existed
     marker: dict[str, Any] = {"exists": os.path.lexists(MARKER_PATH)}

@@ -20,9 +20,10 @@ ARG ORACLE_OSDT_VERSION=21.11.0.0
 # default) builds the full image. A comma-separated list of integration names from
 # apollo/integrations/integrations.toml (e.g. `snowflake,postgres`) builds a custom image
 # with core plus those integrations only, at the versions pinned in requirements.txt. Such an
-# image refuses the other integrations' connections and remote upgrades. System packages
-# (ODBC driver, Oracle Instant Client, kinit) are installed either way. See
-# docs/custom-images.md.
+# image refuses the other integrations' connections and remote upgrades, and has only the
+# system packages core and those integrations need (the `system_packages` of the manifest):
+# no ODBC driver, Oracle Instant Client or Kerberos tools unless an integration it lists uses
+# them. See docs/custom-images.md.
 ARG MCD_INTEGRATIONS=all
 FROM amazoncorretto:21-al2023 AS oracle-pki-builder
 ARG ORACLE_PKI_VERSION
@@ -48,7 +49,11 @@ COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
 #                     for core plus those integrations (scripts/select_requirements.py)
 #   marker/           empty for `all`; for a selection, `custom_build` with the canonical
 #                     names, copied into apollo/agent/ (the agent's custom build marker)
-# Nothing from this stage ships except those files.
+#   system-packages   the manifest's system pieces to install, one name per line: core's and the
+#                     selected integrations' (every one for `all`)
+# Nothing from this stage ships except requirements.txt and the marker. The system install
+# steps below bind-mount /out at /tmp/build (RUN --mount, so the file never lands in a layer)
+# and run only when `grep -qx <piece> /tmp/build/system-packages` finds their piece.
 FROM python:3.13.18-slim AS integration-selection
 ARG MCD_INTEGRATIONS
 COPY requirements.txt /src/requirements.txt
@@ -59,7 +64,8 @@ RUN python /src/scripts/select_integrations.py "$MCD_INTEGRATIONS" --out /out
 # system-base — system-level dependencies only (apt packages, no venv).
 # Published as `<version>-system-base` so downstream consumers (e.g. hermes-agent)
 # can build their own venv against the same native libs without inheriting
-# apollo's pip-installed dependencies.
+# apollo's pip-installed dependencies. Built with MCD_INTEGRATIONS=all (the default) it has
+# every integration's system packages; with a selection, only those of core and the selection.
 # 3.13.18 is the first 3.13 release that fixes all of the interpreter CVEs
 # scanners report against 3.13.14, including CVE-2026-115557 (ssl
 # compromised-certificate denylist) and CVE-2026-114583 (tarfile filter bypass),
@@ -83,34 +89,49 @@ RUN pip install --no-cache-dir -U pip \
 # see: https://community.snowflake.com/s/article/Python-Connector-fails-to-connect-with-LibraryNotFoundError-Error-detecting-the-version-of-libcrypto
 RUN apt-get install -y --no-install-recommends git
 # install libcrypt1 for IBM DB2 ibm-db package compatibility (provides libcrypt.so.1)
-RUN apt-get install -y --no-install-recommends libcrypt1
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx libcrypt /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends libcrypt1; fi
 # openssh-client required by git client. --no-install-recommends keeps out xauth,
 # which is only for X11 forwarding and drags in libX11 and its unfixed CVEs.
-RUN apt-get install -y --no-install-recommends openssh-client
-
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx openssh-client /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends openssh-client; fi
 # Azure database clients uses pyodbc which requires unixODBC and 'ODBC Driver 17 for SQL Server'
 # ODBC Driver 17's latest release was April, 2024. To patch vulnerabilities raised since then,
-# we have to apt-get those specific versions:
-RUN apt-get install -y --no-install-recommends gnupg gnupg2 gnupg1 curl apt-transport-https
-RUN install -m 0755 -d /etc/apt/keyrings
-RUN curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg
-RUN chmod a+r /etc/apt/keyrings/microsoft.gpg
-RUN echo "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" > /etc/apt/sources.list.d/mssql-release.list
-RUN apt-get update
-RUN ACCEPT_EULA=Y apt-get install -y msodbcsql17 unixodbc unixodbc-dev
+# we have to apt-get those specific versions. ACCEPT_EULA=Y accepts Microsoft's licence terms
+# for the driver, so it is set here only: an image without the driver accepts nothing.
+# curl (core) downloads the Microsoft key and the Oracle client and stays in the image (see the
+# build-tooling purge); it is installed in the same transaction as the repository tools.
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx msodbcsql17 /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends gnupg gnupg2 gnupg1 curl apt-transport-https; \
+    else apt-get install -y --no-install-recommends curl; fi
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx msodbcsql17 /tmp/build/system-packages; then \
+    install -m 0755 -d /etc/apt/keyrings \
+    && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg \
+    && chmod a+r /etc/apt/keyrings/microsoft.gpg \
+    && echo "deb [arch=amd64,arm64 signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/debian/12/prod bookworm main" > /etc/apt/sources.list.d/mssql-release.list \
+    && apt-get update \
+    && ACCEPT_EULA=Y apt-get install -y msodbcsql17 unixodbc unixodbc-dev; fi
 
 # krb5-user provides kinit, which SQL Server Windows Authentication needs on the password
 # credential form -- there is no library auto-acquire for a stored password. The keytab
 # form does not need it (GSSAPI acquires in-process via KRB5_CLIENT_KTNAME), and the
 # GSSAPI libraries themselves already arrive as an msodbcsql17 dependency.
-RUN apt-get install -y --no-install-recommends krb5-user
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx kerberos /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends krb5-user; fi
 
 # Oracle Instant Client for thick mode. libaio is a runtime dependency; on Debian
 # trixie the time_t transition renamed libaio1 -> libaio1t64 (shipping
 # libaio.so.1t64), so add the libaio.so.1 symlink the Oracle libs link against.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
-RUN apt-get install -y --no-install-recommends unzip \
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx oracle-instant-client /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends unzip \
     && (apt-get install -y --no-install-recommends libaio1t64 \
         || apt-get install -y --no-install-recommends libaio1) \
     && if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then \
@@ -121,10 +142,14 @@ RUN apt-get install -y --no-install-recommends unzip \
     && rm /tmp/${ORACLE_IC_ZIP} \
     && ln -s /opt/oracle/instantclient_* /opt/oracle/instantclient \
     && echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf \
-    && ldconfig
+    && ldconfig; fi
 
-# orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder).
-COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
+# orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder). Copied
+# with cp -a rather than COPY so that it can be left out; same files, modes and owners.
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    --mount=type=bind,from=oracle-pki-builder,source=/opt/oracle-pki,target=/tmp/oracle-pki \
+    if grep -qx oracle-pki /tmp/build/system-packages; then \
+    mkdir -p /opt && cp -a /tmp/oracle-pki /opt/oracle-pki; fi
 
 # VULN-1654: jq <= 1.7.1 has a heap-buffer-overflow; Debian bookworm only ships
 # 1.6.x with no patched backport, so apt-get upgrade cannot reach 1.8.0. Remove
@@ -142,14 +167,18 @@ RUN apt-get update \
 # verifying repository signatures with sqv. They carry unfixed distro CVEs, so
 # remove them. curl stays: the generic agent's docs tell operators to
 # `kubectl exec … curl` the health endpoints, and git still needs libcurl.
-RUN pkgs=""; \
+# The checks at the end follow the image's system packages (see integration-selection).
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    pkgs=""; \
     for p in gnupg gnupg2 gnupg1 gnupg-l10n gnupg-utils gpg gpg-agent gpg-wks-client \
              gpgsm gpgconf dirmngr keyboxd pinentry-curses unzip apt-transport-https; do \
         dpkg -s "$p" >/dev/null 2>&1 && pkgs="$pkgs $p"; \
     done; \
     if [ -n "$pkgs" ]; then apt-get purge -y --auto-remove $pkgs; fi \
-    && command -v git && command -v ssh && command -v curl && command -v kinit \
-    && test -e /opt/microsoft/msodbcsql17 && { command -v sqv || command -v gpgv; }
+    && command -v git && command -v curl && { command -v sqv || command -v gpgv; } \
+    && { ! grep -qx openssh-client /tmp/build/system-packages || command -v ssh; } \
+    && { ! grep -qx kerberos /tmp/build/system-packages || command -v kinit; } \
+    && { ! grep -qx msodbcsql17 /tmp/build/system-packages || test -e /opt/microsoft/msodbcsql17; }
 
 # Strip setuid/setgid bits. The agent never calls su, mount, passwd, ksu or
 # ssh-keysign, and with the bits set they are the only way code running as the
@@ -284,7 +313,9 @@ RUN dnf -y upgrade --releasever=latest
 # install git as we need it for the direct oscrypto dependency
 RUN dnf install git -y
 # install libxcrypt-compat for IBM DB2 ibm-db package compatibility (requires libcrypt.so.1)
-RUN dnf install -y libxcrypt-compat
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx libcrypt /tmp/build/system-packages; then \
+    dnf install -y libxcrypt-compat; fi
 
 # requirements.txt or the selection's subset, see the base stage.
 COPY --from=integration-selection /out/requirements.txt ./
@@ -321,39 +352,61 @@ COPY --from=lambda-builder --chown=mcdagent:mcdagent "${LAMBDA_TASK_ROOT}" "${LA
 # latest AL2023 release first, so this upgrade and every install below resolve
 # against current repos (e.g. systemd-libs 252.23-15, ALAS2023-2026-3224,
 # pulled in as a dependency of the packages installed here).
+# Each install below runs only for the system packages the image's selection needs (see
+# integration-selection); ACCEPT_EULA only where the Microsoft driver is installed.
 RUN dnf -y upgrade --releasever=latest
-RUN dnf -y install unixODBC git
-RUN curl https://packages.microsoft.com/config/rhel/7/prod.repo \
-    | tee /etc/yum.repos.d/mssql-release.repo
-RUN ACCEPT_EULA=Y dnf install -y msodbcsql17
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx msodbcsql17 /tmp/build/system-packages; then \
+    dnf -y install unixODBC git; else dnf -y install git; fi
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx msodbcsql17 /tmp/build/system-packages; then \
+    curl https://packages.microsoft.com/config/rhel/7/prod.repo \
+    | tee /etc/yum.repos.d/mssql-release.repo \
+    && ACCEPT_EULA=Y dnf install -y msodbcsql17; fi
 
 # kinit, for SQL Server Windows Authentication on the password credential form. This stage
 # has its own base (AL2023, dnf) rather than system-base, so it needs its own install and
 # the package is krb5-workstation, not krb5-user.
-RUN dnf -y install krb5-workstation
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx kerberos /tmp/build/system-packages; then \
+    dnf -y install krb5-workstation; fi
+
+# libpam, which the IBM Db2 driver links. The Lambda base lacks it; krb5-workstation above
+# depends on it, so only an image with Db2 and without Kerberos installs it here.
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx pam /tmp/build/system-packages; then \
+    rpm -q pam >/dev/null || dnf -y install pam; fi
 
 # Oracle Instant Client for thick mode.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
-RUN dnf -y install libaio unzip \
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx oracle-instant-client /tmp/build/system-packages; then \
+    dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
     && ln -s /opt/oracle/instantclient_* /opt/oracle/instantclient \
     && echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf \
-    && /sbin/ldconfig
+    && /sbin/ldconfig; fi
 
-# orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder).
-COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
+# orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder and the
+# system-base stage).
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    --mount=type=bind,from=oracle-pki-builder,source=/opt/oracle-pki,target=/tmp/oracle-pki \
+    if grep -qx oracle-pki /tmp/build/system-packages; then \
+    mkdir -p /opt && cp -a /tmp/oracle-pki /opt/oracle-pki; fi
 
 # YET-3479: scanners match /usr/bin/curl and /usr/bin/openssl by their upstream
 # version and ignore AL2023 backports. The agent runs neither CLI; curl is only
 # the build-time downloader above. --nodeps because rpm (for `rpm -i <url>`) and
 # msodbcsql17 declare package deps on them; the driver links libcrypto, not the
 # CLI. The libraries stay: libcurl (rpm, dnf, git https) and openssl-libs.
-# Must run before the rpmdb removal below.
-RUN rpm -e --nodeps curl-minimal openssl \
+# The openssl package comes with the system packages of some integrations only, so it is
+# removed when it is there. Must run before the rpmdb removal below.
+RUN pkgs=curl-minimal; if rpm -q openssl >/dev/null; then pkgs="$pkgs openssl"; fi; \
+    rpm -e --nodeps $pkgs \
     && ! command -v curl && ! command -v openssl
 
 # VULN-464
@@ -429,10 +482,14 @@ RUN if getent passwd ubuntu >/dev/null; then userdel ubuntu && rm -rf /home/ubun
     && mkdir -p /home/data /home/LogFiles \
     && chown mcdagent:mcdagent /home/site/wwwroot /home/data /home/LogFiles
 
+# Each system install below runs only for the system packages the image's selection needs
+# (see integration-selection).
 RUN apt-get update
 RUN apt-get install -y --no-install-recommends git
 # install libcrypt1 for IBM DB2 ibm-db package compatibility (provides libcrypt.so.1)
-RUN apt-get install -y --no-install-recommends libcrypt1
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx libcrypt /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends libcrypt1; fi
 
 # Azure database clients and sql-server use pyodbc, which requires unixODBC and
 # 'ODBC Driver 17 for SQL Server'. The base image ships msodbcsql18; on Ubuntu
@@ -441,19 +498,26 @@ RUN apt-get install -y --no-install-recommends libcrypt1
 # removals. That's why there are no version pins or `apt-mark hold` here: on the
 # old Debian 12 base the ODBC stack had to be held at 2.3.11-2+deb12u1 to keep
 # msodbcsql17 installable, which also blocked security updates for those packages.
-RUN ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql17 unixodbc unixodbc-dev
+# ACCEPT_EULA only where the driver is installed, as in system-base.
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx msodbcsql17 /tmp/build/system-packages; then \
+    ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql17 unixodbc unixodbc-dev; fi
 
 # kinit, for SQL Server Windows Authentication on the password credential form. Needed
 # here as well as in system-base and lambda: this stage has its own base image, so nothing
 # is inherited. Three bases, three installs; see integrations/db/CLAUDE.md.
-RUN apt-get install -y --no-install-recommends krb5-user
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx kerberos /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends krb5-user; fi
 
 # Upgrade everything else to pick up OS security fixes (glibc, dpkg, xorg-server,
 # etc.) on every rebuild rather than waiting for the base image to be republished.
 RUN apt-get upgrade -y
 
 # openssh-client required by git client
-RUN apt-get install -y openssh-client
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx openssh-client /tmp/build/system-packages; then \
+    apt-get install -y openssh-client; fi
 
 # Oracle Instant Client for thick mode. libaio is a runtime dependency; both Ubuntu
 # 24.04 (this stage) and Debian trixie (the other stages) renamed libaio1 ->
@@ -461,7 +525,10 @@ RUN apt-get install -y openssh-client
 # libaio.so.1 symlink the Oracle libs link against.
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
-RUN apt-get install -y --no-install-recommends unzip curl \
+# curl (core; the base image has it) is installed in the same transaction either way.
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    if grep -qx oracle-instant-client /tmp/build/system-packages; then \
+    apt-get install -y --no-install-recommends unzip curl \
     && (apt-get install -y --no-install-recommends libaio1t64 \
         || apt-get install -y --no-install-recommends libaio1) \
     && if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then \
@@ -472,10 +539,15 @@ RUN apt-get install -y --no-install-recommends unzip curl \
     && rm /tmp/${ORACLE_IC_ZIP} \
     && ln -s /opt/oracle/instantclient_* /opt/oracle/instantclient \
     && echo /opt/oracle/instantclient > /etc/ld.so.conf.d/oracle-instantclient.conf \
-    && ldconfig
+    && ldconfig; \
+    else apt-get install -y --no-install-recommends curl; fi
 
-# orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder).
-COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
+# orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder and the
+# system-base stage).
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    --mount=type=bind,from=oracle-pki-builder,source=/opt/oracle-pki,target=/tmp/oracle-pki \
+    if grep -qx oracle-pki /tmp/build/system-packages; then \
+    mkdir -p /opt && cp -a /tmp/oracle-pki /opt/oracle-pki; fi
 
 # Purge the X11/GTK + cups/tiff/nss surface the MS azure-functions base drags in
 # but the data-collector agent never uses. These packages carry a large block of
@@ -535,7 +607,8 @@ RUN rm -rf /opt/startupcmdgen/
 #
 # The extension bundle also ships Windows-only native DLLs (runtimes/win-*),
 # which a Linux host never loads but scanners still flag.
-RUN pkgs=""; \
+RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+    pkgs=""; \
     for p in binutils binutils-common binutils-x86-64-linux-gnu libbinutils libctf0 \
              libctf-nobfd0 libgprofng0 libsframe1 wget xdg-utils libasound2t64 \
              libasound2-data alsa-ucm-conf alsa-topology-conf gnupg gnupg2 gnupg-l10n \
@@ -546,7 +619,9 @@ RUN pkgs=""; \
     if [ -n "$pkgs" ]; then apt-get purge -y --auto-remove $pkgs; fi \
     && apt-get clean \
     && find /FuncExtensionBundles -type d -path '*/runtimes/win*' -prune -exec rm -rf {} + \
-    && command -v git && command -v ssh && command -v kinit && command -v gpgv \
+    && command -v git && command -v gpgv \
+    && { ! grep -qx openssh-client /tmp/build/system-packages || command -v ssh; } \
+    && { ! grep -qx kerberos /tmp/build/system-packages || command -v kinit; } \
     && test -x /opt/startup/start_nonappservice.sh \
     # No setuid/setgid binaries either (see system-base): on Azure Functions they
     # are the only route from the agent user to root inside the container.
