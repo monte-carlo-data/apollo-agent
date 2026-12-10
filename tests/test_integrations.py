@@ -63,6 +63,13 @@ class IntegrationManifestTests(TestCase):
             self.assertNotIn(name, ("all", "core"))
             self.assertTrue(integration.connection_types, name)
 
+    def test_aws_services_integration(self):
+        # Named apart from any cloud: the cloud SDKs get their own names later.
+        for connection_type in ("s3", "glue", "athena", "msk-connect", "msk-kafka"):
+            integration = get_manifest().integration_for(connection_type)
+            self.assertEqual("aws-services", integration.name if integration else None)
+        self.assertNotIn("aws", get_manifest().integrations)
+
     def test_each_import_has_one_owner(self):
         owners: dict[str, list[str]] = {}
         for integration in get_manifest().integrations.values():
@@ -291,6 +298,22 @@ class IntegrationSelectionHealthTests(TestCase):
             [f"{MCD_INTEGRATIONS_ENV_VAR} lists unknown integrations, ignored: nope"],
             health["warnings"],
         )
+
+    @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "snowflak"})
+    def test_unknown_names_are_logged_at_start_up(self):
+        with self.assertLogs("apollo.agent.integrations", level="WARNING") as logs:
+            Agent(LoggingUtils())
+        self.assertEqual(
+            [
+                f"{MCD_INTEGRATIONS_ENV_VAR} lists unknown integrations, ignored: snowflak"
+            ],
+            [record.getMessage() for record in logs.records],
+        )
+
+    @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "snowflake"})
+    def test_known_names_log_nothing_at_start_up(self):
+        with self.assertNoLogs("apollo.agent.integrations", level="WARNING"):
+            Agent(LoggingUtils())
 
     @patch.dict(os.environ, _no_selection())
     def test_health_without_selection_has_no_warnings(self):
