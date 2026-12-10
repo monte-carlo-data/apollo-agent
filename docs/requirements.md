@@ -9,7 +9,7 @@ versions from it.
 | file | what it holds |
 |---|---|
 | `requirements/core.in` | what every agent installs: the agent runtime (Flask, gunicorn, agent-base with boto3), credentials, storage and the cloud SDKs the agent itself uses, HTTP and templating |
-| `requirements/<name>.in` | one per integration in [`apollo/integrations/integrations.toml`](../apollo/integrations/integrations.toml), named after it: its driver and the version floors of what the driver pulls in. Empty (a comment only) when the integration runs on core packages, for example `aws` (boto3) |
+| `requirements/<name>.in` | one per integration in [`apollo/integrations/integrations.toml`](../apollo/integrations/integrations.toml), named after it: its driver and the version floors of what the driver pulls in. Empty (a comment only) when the integration runs on core packages, for example `aws-services` (boto3) |
 | `requirements.in` | `-r` includes of all the files above, nothing else |
 | `requirements.txt` | the lock, compiled from `requirements.in`: every integration. The full images install it |
 | `requirements-{lambda,cloudrun,azure,dev}.in/.txt` | per-image additions, constrained by `requirements.txt` (unchanged by the split) |
