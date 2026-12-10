@@ -25,6 +25,10 @@ Rules, checked by `tests/test_requirements.py`:
   coming from that file, and every locked package is needed by core or some integration.
 - Each integration's driver modules (the manifest's `imports`) are installed by core plus that
   integration's file, and none by core alone.
+- A driver's optional dependencies that the full lock installs are in its integration's file too,
+  since drivers import them when present (databricks-sql-connector fetches Arrow results with
+  pyarrow; clickhouse-connect uses orjson and tzlocal). The exceptions, optional packages the agent
+  never uses (DataFrame APIs, test extras), are listed with a reason in the test.
 
 To change a version, edit the file that lists the package and recompile `requirements.txt` as
 the [README](../README.md#1-updating-vulnerable-dependencies) describes.
@@ -37,7 +41,8 @@ the [README](../README.md#1-updating-vulnerable-dependencies) describes.
   starts and serves `http` and `storage` connections, and no integration.
 - `pip install "mcd-agent[snowflake,postgres]"`: core plus those integrations. Each integration
   in the manifest is an extra of the same name.
-- `pip install "mcd-agent[all]"`: every integration, the same packages as `requirements.txt`.
+- `pip install "mcd-agent[all]"`: every integration, the same packages as `requirements.txt` plus
+  setuptools (for `looker-git`, see below).
 
 Extras carry the `.in` specifiers, not the lock's pins. Add `-c requirements.txt` to get the
 locked versions, for example `pip install ".[snowflake]" -c requirements.txt`.
@@ -70,6 +75,12 @@ The same set, letting pip walk the dependencies instead:
 ```shell
 pip install -r requirements/core.in -r requirements/snowflake.in -r requirements/postgres.in -c requirements.txt
 ```
+
+`looker-git` also needs setuptools, which no lock line holds: its `lambda-git` driver imports
+`distutils`, which on Python 3.12+ comes from setuptools, and pip-compile leaves setuptools out of
+`requirements.txt`. The images install setuptools themselves and `mcd-agent[looker-git]` declares
+it; with the requirement files above, add `pip install setuptools` when the selection includes
+`looker-git`.
 
 The integration names are those of the manifest, the same names `MCD_INTEGRATIONS` takes
 ([integrations.md](integrations.md)). Selecting an integration installs its Python packages;

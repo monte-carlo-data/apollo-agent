@@ -193,7 +193,96 @@ def test_selection_installs_the_integrations_drivers(name: str):
         assert not dists & core, f"core installs {module}, the driver of {name}"
 
 
-def _run_setup() -> dict:
+# Optional dependencies of a driver (Requires-Dist with an `extra ==` marker) that the full lock
+# installs but an integration's selection leaves out, each with why that changes nothing the agent
+# does. Any other such dependency must be in the integration's requirements file: drivers import
+# optional packages when present (databricks-sql-connector fetches Arrow results with pyarrow,
+# clickhouse-connect parses JSON with orjson and finds the local zone with tzlocal), so leaving one
+# out makes a slim agent behave differently from the full one.
+OPTIONAL_NOT_NEEDED: dict[tuple[str, str], str] = {
+    ("databricks-sdk", "httpx"): "dev and openai extras only",
+    (
+        "clickhouse-connect",
+        "numpy",
+    ): "query_np/query_df only; the agent uses the DB-API",
+    ("clickhouse-connect", "pandas"): "query_df only; the agent uses the DB-API",
+    ("clickhouse-connect", "pyarrow"): "Arrow queries only; the agent uses the DB-API",
+    (
+        "clickhouse-connect",
+        "tzdata",
+    ): "zoneinfo uses the image's system time zone database",
+    ("snowflake-connector-python", "more-itertools"): "development extra",
+    ("snowflake-connector-python", "numpy"): "development extra",
+    (
+        "snowflake-connector-python",
+        "pandas",
+    ): "fetch_pandas_* only, which the agent never calls",
+    (
+        "snowflake-connector-python",
+        "pyarrow",
+    ): "fetch_pandas_*/fetch_arrow_* only, never called",
+    ("duckdb", "numpy"): "DataFrame/NumPy results only, which the agent never requests",
+    ("duckdb", "pandas"): "DataFrame results only, which the agent never requests",
+    ("duckdb", "pyarrow"): "Arrow results only, which the agent never requests",
+    ("oracledb", "numpy"): "test extra",
+    ("oracledb", "pandas"): "test extra",
+    ("oracledb", "pyarrow"): "test extra",
+    ("simple-salesforce", "pytz"): "test extra",
+}
+
+
+_EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
+
+
+def _optional_dependencies(distribution: str) -> set[str]:
+    """Requires-Dist names behind an `extra` marker. Only the driver's own optional
+    dependencies: those of the packages it pulls in are not checked."""
+    names = set()
+    for requirement in importlib.metadata.requires(distribution) or []:
+        if _EXTRA_MARKER_RE.search(requirement):
+            match = _SPEC_NAME_RE.match(requirement)
+            assert match, requirement
+            names.add(select_requirements.normalize(match.group(1)))
+    return names
+
+
+@pytest.mark.parametrize("name", [n for n in NAMES if INTEGRATIONS[n]["imports"]])
+def test_selection_installs_what_the_full_image_gives_its_drivers(name: str):
+    selected = {p.name for p in select_requirements.select(LOCK, [name])}
+    drivers = set().union(*_driver_distributions(name).values())
+    missing = sorted(
+        (driver, package)
+        for driver in drivers
+        for package in _optional_dependencies(driver)
+        if package in LOCKED
+        and package not in selected
+        and (driver, package) not in OPTIONAL_NOT_NEEDED
+    )
+    assert not missing, (
+        f"the full image gives {name}'s driver these optional packages, a {name} selection does "
+        f"not: {missing}. Add them to requirements/{name}.in, or to OPTIONAL_NOT_NEEDED with why "
+        "the agent does not need them"
+    )
+
+
+def test_optional_not_needed_entries_are_still_relevant():
+    checked, not_installed = 0, set()
+    for driver, package in OPTIONAL_NOT_NEEDED:
+        try:
+            optional = _optional_dependencies(driver)
+        except importlib.metadata.PackageNotFoundError:
+            not_installed.add(driver)
+            continue
+        assert (
+            package in optional
+        ), f"{driver} no longer has {package} as an optional dependency"
+        checked += 1
+    if not checked:
+        pytest.skip(f"none of the drivers is installed here: {sorted(not_installed)}")
+
+
+def _run_setup() -> tuple[dict, dict]:
+    """setup()'s keyword arguments and setup.py's globals."""
     captured: dict = {}
     fake = types.ModuleType("setuptools")
     fake.setup = lambda **kwargs: captured.update(kwargs)  # type: ignore[attr-defined]
@@ -201,17 +290,18 @@ def _run_setup() -> dict:
     saved = sys.modules.get("setuptools")
     sys.modules["setuptools"] = fake
     try:
-        runpy.run_path(str(ROOT / "setup.py"), run_name="__main__")
+        setup_globals = runpy.run_path(str(ROOT / "setup.py"), run_name="__main__")
     finally:
         if saved is None:
             sys.modules.pop("setuptools", None)
         else:
             sys.modules["setuptools"] = saved
-    return captured
+    return captured, setup_globals
 
 
 def test_setup_declares_core_and_one_extra_per_integration():
-    kwargs = _run_setup()
+    kwargs, setup_globals = _run_setup()
+    extra_only: dict[str, list[str]] = setup_globals["EXTRA_ONLY_REQUIREMENTS"]
     core = set(kwargs["install_requires"])
     assert {
         select_requirements.normalize(_SPEC_NAME_RE.match(r).group(1)) for r in core
@@ -220,10 +310,26 @@ def test_setup_declares_core_and_one_extra_per_integration():
     assert sorted(extras) == sorted([*NAMES, "all"])
     for name in NAMES:
         assert sorted(" ".join(r.split()) for r in extras[name]) == sorted(
-            line for lines in FILE_SPECS[name].values() for line in lines
+            [
+                *(line for lines in FILE_SPECS[name].values() for line in lines),
+                *extra_only.get(name, []),
+            ]
         )
     assert set(extras["all"]) == {r for name in NAMES for r in extras[name]}
     assert not core & set(extras["all"])
+
+
+def test_extra_only_requirements_are_never_in_the_lock():
+    # Only packages pip-compile leaves out of requirements.txt belong in setup.py's
+    # EXTRA_ONLY_REQUIREMENTS; anything else goes in the integration's requirements file.
+    _, setup_globals = _run_setup()
+    for name, reqs in setup_globals["EXTRA_ONLY_REQUIREMENTS"].items():
+        assert name in NAMES, name
+        for req in reqs:
+            package = select_requirements.normalize(_SPEC_NAME_RE.match(req).group(1))
+            assert (
+                package not in LOCKED
+            ), f"{package} is in the lock: list it in {name}.in"
 
 
 def test_select_all_is_the_whole_lock(capsys):
