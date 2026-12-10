@@ -242,6 +242,11 @@ def _resolve(
                 raise ConfigError(
                     f"{where}: cannot read {file}: {exc.strerror}"
                 ) from None
+            except UnicodeDecodeError:
+                # The codec's message quotes the offending byte: don't show it.
+                raise ConfigError(
+                    f"{where}: {file} is not UTF-8 text (base64-encode binary keys)"
+                ) from None
             return _secret(content, where, redact)
         return {
             k: _resolve(v, f"{where}.{k}", base, environ, redact, k)
@@ -252,8 +257,14 @@ def _resolve(
             _resolve(v, f"{where}[{i}]", base, environ, redact, key)
             for i, v in enumerate(value)
         ]
-    if isinstance(value, str) and (key or "").lower() not in NON_SECRET_KEYS:
+    secret_key = (key or "").lower() not in NON_SECRET_KEYS
+    if isinstance(value, str) and secret_key:
         return _secret(value, where, redact)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and secret_key:
+        # A number under a secret key (a numeric password) keeps its type for the driver;
+        # short numbers (timeouts, flags) are left readable rather than refused.
+        if len(str(value)) >= MIN_SECRET_LENGTH:
+            redact.add(str(value))
     return value
 
 
@@ -496,12 +507,26 @@ class AgentContainer:
         self, mode: str, stdin: dict[str, Any] | None = None, timeout: float = 120
     ) -> dict:
         assert self.container
-        proc = self.docker.run(
+        try:
+            proc = self._exec(self.container, mode, stdin, timeout)
+        except DockerError as exc:  # a hung exec fails this check, not the whole run
+            return {"error": str(exc)}
+        result = parse_result(proc.stdout)
+        if result is None:
+            return {
+                "error": tail(proc.stdout + proc.stderr, 10) or "the container exited"
+            }
+        return result
+
+    def _exec(
+        self, container: str, mode: str, stdin: dict[str, Any] | None, timeout: float
+    ) -> subprocess.CompletedProcess:
+        return self.docker.run(
             "exec",
             "-i",
             "-w",
             self.workdir,
-            self.container,
+            container,
             self.python,
             "-c",
             IN_CONTAINER_SOURCE,
@@ -510,12 +535,6 @@ class AgentContainer:
             timeout=timeout + 30,
             check=False,
         )
-        result = parse_result(proc.stdout)
-        if result is None:
-            return {
-                "error": tail(proc.stdout + proc.stderr, 10) or "the container exited"
-            }
-        return result
 
     def http(
         self,

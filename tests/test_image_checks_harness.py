@@ -294,3 +294,21 @@ def test_azure_skips_functions_host_by_default():
     assert "health" not in harness.image_checks_for("azure", False)
     assert "health" in harness.image_checks_for("azure", True)
     assert "health" in harness.image_checks_for("lambda", False)
+
+
+def test_numeric_secret_values_are_redacted(tmp_path):
+    entry = pg_entry(98765432)
+    path = write_connections(tmp_path / "c.json", [entry])
+    redact = harness.Redactor()
+    [conn] = harness.load_connections(str(path), redact, {})
+    assert conn.credentials["connect_args"]["password"] == 98765432  # type is kept
+    assert redact("pw 98765432 port 5432") == "pw [REDACTED] port 5432"
+
+
+def test_binary_file_value_is_a_config_error(tmp_path):
+    (tmp_path / "key.der").write_bytes(b"\xff\xfe\x80fake")
+    entry = pg_entry({"$file": "key.der"})
+    path = write_connections(tmp_path / "c.json", [entry])
+    with pytest.raises(harness.ConfigError, match="not UTF-8 text") as exc:
+        harness.load_connections(str(path), harness.Redactor(), {})
+    assert "0xff" not in str(exc.value)
