@@ -6,6 +6,11 @@ from setuptools import setup, find_packages
 
 ROOT = Path(__file__).parent
 ALL_INTEGRATIONS = "all"
+# Packages an extra needs that requirements.txt never holds. pip-compile leaves setuptools out of
+# the lock (an "unsafe" package), so it can't go in a requirements/*.in file without changing the
+# lock. lambda-git (looker-git) imports distutils, which on Python 3.12+ comes from setuptools.
+# The images install setuptools themselves; this covers `pip install mcd-agent[looker-git]`.
+EXTRA_ONLY_REQUIREMENTS: dict[str, list[str]] = {"looker-git": ["setuptools"]}
 
 
 _COMMENT_RE = re.compile(r"(^|\s)#.*$")
@@ -35,6 +40,7 @@ def integration_extras() -> dict[str, list[str]]:
     )
     extras = {
         name: parse_requirements(f"requirements/{name}.in")
+        + EXTRA_ONLY_REQUIREMENTS.get(name, [])
         for name in manifest["integrations"]
     }
     extras[ALL_INTEGRATIONS] = sorted({req for reqs in extras.values() for req in reqs})

@@ -193,7 +193,8 @@ def test_selection_installs_the_integrations_drivers(name: str):
         assert not dists & core, f"core installs {module}, the driver of {name}"
 
 
-def _run_setup() -> dict:
+def _run_setup() -> tuple[dict, dict]:
+    """setup()'s keyword arguments and setup.py's globals."""
     captured: dict = {}
     fake = types.ModuleType("setuptools")
     fake.setup = lambda **kwargs: captured.update(kwargs)  # type: ignore[attr-defined]
@@ -201,17 +202,18 @@ def _run_setup() -> dict:
     saved = sys.modules.get("setuptools")
     sys.modules["setuptools"] = fake
     try:
-        runpy.run_path(str(ROOT / "setup.py"), run_name="__main__")
+        setup_globals = runpy.run_path(str(ROOT / "setup.py"), run_name="__main__")
     finally:
         if saved is None:
             sys.modules.pop("setuptools", None)
         else:
             sys.modules["setuptools"] = saved
-    return captured
+    return captured, setup_globals
 
 
 def test_setup_declares_core_and_one_extra_per_integration():
-    kwargs = _run_setup()
+    kwargs, setup_globals = _run_setup()
+    extra_only: dict[str, list[str]] = setup_globals["EXTRA_ONLY_REQUIREMENTS"]
     core = set(kwargs["install_requires"])
     assert {
         select_requirements.normalize(_SPEC_NAME_RE.match(r).group(1)) for r in core
@@ -220,10 +222,26 @@ def test_setup_declares_core_and_one_extra_per_integration():
     assert sorted(extras) == sorted([*NAMES, "all"])
     for name in NAMES:
         assert sorted(" ".join(r.split()) for r in extras[name]) == sorted(
-            line for lines in FILE_SPECS[name].values() for line in lines
+            [
+                *(line for lines in FILE_SPECS[name].values() for line in lines),
+                *extra_only.get(name, []),
+            ]
         )
     assert set(extras["all"]) == {r for name in NAMES for r in extras[name]}
     assert not core & set(extras["all"])
+
+
+def test_extra_only_requirements_are_never_in_the_lock():
+    # Only packages pip-compile leaves out of requirements.txt belong in setup.py's
+    # EXTRA_ONLY_REQUIREMENTS; anything else goes in the integration's requirements file.
+    _, setup_globals = _run_setup()
+    for name, reqs in setup_globals["EXTRA_ONLY_REQUIREMENTS"].items():
+        assert name in NAMES, name
+        for req in reqs:
+            package = select_requirements.normalize(_SPEC_NAME_RE.match(req).group(1))
+            assert (
+                package not in LOCKED
+            ), f"{package} is in the lock: list it in {name}.in"
 
 
 def test_select_all_is_the_whole_lock(capsys):
