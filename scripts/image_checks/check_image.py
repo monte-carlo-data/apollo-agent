@@ -15,8 +15,9 @@ first. See docs/image-contract-tests.md.
 Images built with only some integrations (Dockerfile ``MCD_INTEGRATIONS``, see
 docs/custom-images.md) are checked against their own selection, read from the image: core and
 the selected integrations' modules must import, the other integrations' driver modules must be
-absent, and the custom build marker must list the selection. An image built with ``all``, or
-before selections existed, is checked exactly as before.
+absent, the custom build marker must list the selection, and the system packages the manifest
+gives each integration (``[system_packages]``) must be there for the selected integrations and
+absent for the others. An image built with ``all`` must have every one of them.
 """
 
 from __future__ import annotations
@@ -75,11 +76,19 @@ NATIVE_MODULES: tuple[str, ...] = (
     "pydantic_core",
     "git",
 )
-PROBES: tuple[str, ...] = ("oracledb thick mode", "SQL Server ODBC driver")
-# The integration (apollo/integrations/integrations.toml) whose driver each probe loads.
+PROBES: tuple[str, ...] = (
+    "oracledb thick mode",
+    "SQL Server ODBC driver",
+    "Kerberos kinit",
+    "Oracle orapki wallet",
+)
+# The integration (apollo/integrations/integrations.toml) whose driver or system package each
+# probe loads.
 PROBE_OWNERS: dict[str, str] = {
     "oracledb thick mode": "oracle",
     "SQL Server ODBC driver": "sql-server",
+    "Kerberos kinit": "sql-server",
+    "Oracle orapki wallet": "oracle",
 }
 # Native modules of core (requirements/core.in): required whatever the selection. The other
 # NATIVE_MODULES are transitive libraries of some integrations; an image built with a
@@ -93,7 +102,11 @@ SELECTION_ENV = "MCD_INTEGRATIONS"
 ALL_INTEGRATIONS = "all"
 MARKER_PATH = "apollo/agent/custom_build"
 # System libraries outside site-packages that drivers load.
-NATIVE_LIB_DIRS: tuple[str, ...] = ("/opt/oracle/instantclient", "/opt/microsoft")
+NATIVE_LIB_DIRS: tuple[str, ...] = (
+    "/opt/oracle/instantclient",
+    "/opt/microsoft",
+    "/opt/oracle-pki",
+)
 
 # Unresolved dependencies that are expected: (path substring, library). Each needs a reason.
 LDD_IGNORED: tuple[tuple[str, str], ...] = (
@@ -244,7 +257,7 @@ TARGETS: dict[str, Target] = {
         azure_host=True,
     ),
 }
-ALL_CHECKS = ("version", "selection", "imports", "ldd", "health")
+ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
 
 
 @dataclass
@@ -569,6 +582,48 @@ class Checker:
             )
         else:
             self.report.ok(f"{label}: custom build marker lists {expected}")
+
+    def check_system(self) -> None:
+        """The manifest's system packages with ``paths`` are in the image exactly when core or a
+        selected integration owns them (every integration for a full image)."""
+        checked = self._checked_selection("system package check")
+        if checked is None:
+            return
+        raw, selection = checked
+        system = self.build_info().get("system")
+        if system is None:
+            print(
+                "  skip: system packages (the image's manifest has no [system_packages])"
+            )
+            return
+        owners: dict[str, list[str]] = system["owners"]
+        wanted = set(system["core"]).union(
+            *(owners[name] for name in (owners if selection is None else selection))
+        )
+        label = f"{SELECTION_ENV}={raw}" if selection is not None else "full image"
+        problems = 0
+        for piece, paths in sorted(system["paths"].items()):
+            for path, exists in sorted(paths.items()):
+                if piece in wanted and not exists:
+                    problems += 1
+                    self.report.fail(f"{path} ({piece}) missing ({label})")
+                elif piece not in wanted and exists:
+                    problems += 1
+                    owner = ", ".join(
+                        n for n, pieces in owners.items() if piece in pieces
+                    )
+                    self.report.fail(
+                        f"{path} ({piece}) found although {label} leaves out {owner}"
+                    )
+        if not problems:
+            present = sorted(
+                p for p in system["paths"] if p in wanted and system["paths"][p]
+            )
+            absent = sorted(p for p in system["paths"] if p not in wanted)
+            self.report.ok(
+                f"{label}: system packages present: {', '.join(present) or 'none'};"
+                f" absent: {', '.join(absent) or 'none'}"
+            )
 
     def check_imports(self) -> None:
         checked = self._checked_selection("import check")

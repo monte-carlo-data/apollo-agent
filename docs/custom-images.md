@@ -58,8 +58,9 @@ agent report its version (the defaults are `local` and `0`).
   installs the subset of the lock those integrations need (`scripts/select_requirements.py`,
   see [requirements.md](requirements.md)). Nothing is resolved anew and nothing is downloaded
   when the agent runs.
-- System libraries (ODBC driver, Oracle Instant Client, Kerberos tools) are installed whatever
-  the selection.
+- Only the system packages core and the listed integrations need (see
+  [System packages](#system-packages)): a Snowflake-only image has no ODBC driver, no Oracle
+  Instant Client and no Kerberos tools.
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
@@ -73,6 +74,55 @@ agent report its version (the defaults are `local` and `0`).
 
 An image built with `all` has no marker, its environment says `MCD_INTEGRATIONS=all`, and it
 behaves like the images Monte Carlo publishes.
+
+## System packages
+
+The manifest also lists what each integration needs outside Python, in its `system_packages`
+field, and the `[system_packages.<name>]` table at the end of the manifest says what each name
+installs. An image installs core's and those of the listed integrations, and nothing else:
+
+| Name | What it is | Needed by |
+|---|---|---|
+| `git` | git | core (the build installs a requirement from a git URL; Looker views are cloned with it) |
+| `curl` | curl | core (downloads at build time; health checks from inside the container) |
+| `msodbcsql17` | Microsoft ODBC Driver 17 for SQL Server and unixODBC | `sql-server` |
+| `kerberos` | MIT Kerberos client tools (`kinit`) | `sql-server` (Windows authentication with a password) |
+| `oracle-instant-client` | Oracle Instant Client Basic and libaio | `oracle` (thick mode) |
+| `oracle-pki` | Oracle's `orapki` wallet tool and a minimal Java runtime for it | `oracle` (thick-mode TLS) |
+| `libcrypt` | `libcrypt.so.1` | `db2` |
+| `pam` | `libpam` (Lambda only; the other base images have it) | `db2` |
+| `openssh-client` | `ssh` | `looker-git` (SSH clones) |
+
+Notes:
+
+- The Kerberos (GSSAPI) libraries are linked only by the Microsoft ODBC driver; no Python driver
+  in the agent links them. Hive's `GSSAPI` authentication needs a Python Kerberos module the
+  agent doesn't ship, so it needs nothing here.
+- Leaving a package out removes only what the build adds. Some base images already ship parts
+  of them: the Lambda base image has the Kerberos libraries, and the Azure Functions base image
+  has ODBC Driver 18, unixODBC and the Kerberos libraries.
+- Building an image without `sql-server` installs no Microsoft driver and so accepts no
+  Microsoft licence terms: `ACCEPT_EULA=Y` is set only for the driver's install step. Building
+  an image with it (or with `all`) accepts the
+  licence terms of the Microsoft ODBC driver, as the full image always has.
+- The Oracle Instant Client and the `orapki` jars are downloaded from Oracle while building;
+  an image without `oracle` doesn't ship them. Nothing is downloaded when the agent runs.
+
+### The `system-base` image
+
+The `system-base` target is the system layer alone (no agent code, no Python packages), for
+images that install the agent into their own environment on top of it. It takes the same
+argument:
+
+```shell
+docker build --platform linux/amd64 --target system-base \
+  --build-arg MCD_INTEGRATIONS=snowflake,postgres -t my-agent:system-base .
+```
+
+Built with `all` (the default) it has every integration's system packages, as the published
+`<version>-system-base` image does. An image built on a custom `system-base` must install the
+same selection's Python packages (`pip install "mcd-agent[snowflake,postgres]"`, see
+[requirements.md](requirements.md)) and set `MCD_INTEGRATIONS` to it.
 
 ## Errors
 
@@ -88,7 +138,10 @@ select_integrations: MCD_INTEGRATIONS='snowflak': unknown integration(s): snowfl
 With Docker and Python 3 on the build host, `make image-check` builds a target and runs the
 same image contract checks the agent's CI runs ([image-contract-tests.md](image-contract-tests.md)):
 the selected integrations' drivers import, the others are absent (except modules of a package
-the selection itself needs), the marker matches, the entrypoint answers health.
+the selection itself needs), the selected integrations' system packages are there and work (the
+ODBC driver loads, `kinit` runs, `orapki` creates a wallet, Oracle thick mode starts, `ssh`
+runs) and the others' are absent, every native library resolves, the marker matches, the
+entrypoint answers health.
 
 ```shell
 make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
