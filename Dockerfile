@@ -18,14 +18,14 @@ ARG ORACLE_IC_SHA256=b0f9b427e6571e85323234c17be9e5cff34cf31ae98b8f769f3d46a7bcf
 # Amazon Linux 2023 (glibc 2.34 — the oldest of our runtime bases) so the runtime
 # is forward-compatible with the newer-glibc Debian stages. osdt_core/osdt_cert
 # are not published at the Instant Client version, so they are pinned separately.
-ARG ORACLE_PKI_VERSION=23.8.0.25.04
-ARG ORACLE_OSDT_VERSION=21.11.0.0
 # SHA-256 of each jar; the build checks them after download and fails on a mismatch.
-# Change each together with its version above: download the new jar, run
+# Change each together with its version below: download the new jar, run
 # `sha256sum` on it, and cross-check with Maven Central's .sha1 and .asc files.
 ARG ORACLE_PKI_SHA256=8e6f30ab21706feff5a0468ac6327d21bcd3d13d5b192fd8b78c8ce38a2126d6
 ARG ORACLE_OSDT_CORE_SHA256=df4576f0c243b754725b781cce329fae48b83887c1c422ca3fce494228f11371
 ARG ORACLE_OSDT_CERT_SHA256=06ce7a9456e6d8e206779f4fab5c089e0bc2221ae6090b227b82474d1d3d0787
+ARG ORACLE_PKI_VERSION=23.8.0.25.04
+ARG ORACLE_OSDT_VERSION=21.11.0.0
 
 # MCD_INTEGRATIONS: the integrations whose Python packages an image ships. `all` (the
 # default) builds the full image. A comma-separated list of integration names from
