@@ -7,3 +7,4 @@ thrift>=0.25.0  # CVE-2026-66055, CVE-2026-66858, CVE-2026-85087, CVE-2026-85494
 numpy>=2.1.0  # numpy 2 required for Python 3.13: cp313 wheels first shipped in 2.1.0. The old "numpy.dtype size changed" ABI risk (https://github.com/numpy/numpy/issues/26710) is moot once every native dep is built against numpy 2.
 pandas>=2.3.3  # lowest release with a cp314 wheel (azure image, YET-2254); transitive
 lz4>=4.4.3  # lowest release with a cp313 wheel (no compiler in the image); transitive
+pyarrow==26.0.1  # optional for databricks-sql-connector, which fetches Arrow results when it is installed, as in the full image; same pin as dremio.in
