@@ -1,3 +1,4 @@
+import re
 import tomllib
 from pathlib import Path
 
@@ -7,10 +8,17 @@ ROOT = Path(__file__).parent
 ALL_INTEGRATIONS = "all"
 
 
+_COMMENT_RE = re.compile(r"(^|\s)#.*$")
+
+
 def parse_requirements(file_name: str) -> list[str]:
-    """Requirement lines of a file relative to this one (comments and blank lines dropped)."""
+    """Requirement lines of a file relative to this one (comments and blank lines dropped).
+
+    A comment starts at a `#` that begins the line or follows whitespace, so URL fragments
+    such as `#subdirectory=` stay.
+    """
     lines = (
-        line.split("#", 1)[0].strip()
+        _COMMENT_RE.sub("", line).strip()
         for line in (ROOT / file_name).read_text().splitlines()
     )
     return [line for line in lines if line]
@@ -34,7 +42,7 @@ def integration_extras() -> dict[str, list[str]]:
 
 
 def get_long_description():
-    with open("README.md", "r") as fh:
+    with open(ROOT / "README.md", "r") as fh:
         return fh.read()
 
 

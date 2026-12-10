@@ -73,7 +73,8 @@ FILE_SPECS = {path.stem: _specs(path) for path in sorted(REQUIREMENTS_DIR.glob("
 
 
 def test_one_requirements_file_per_integration_and_core():
-    assert sorted(p.name for p in REQUIREMENTS_DIR.iterdir()) == sorted(
+    files = (p for p in REQUIREMENTS_DIR.iterdir() if not p.name.startswith("."))
+    assert sorted(p.name for p in files) == sorted(
         f"{name}.in" for name in ["core", *NAMES]
     ), "requirements/ must hold core.in plus <name>.in for each integration in the manifest"
 
@@ -250,7 +251,7 @@ def test_select_unknown_integration_fails(capsys):
 
 def test_parse_lock_reads_multi_line_via():
     lock = select_requirements.parse_lock(
-        "#\n# header\n#\n"
+        "#\n# header\n#\n--index-url https://example.invalid/simple\n"
         "a==1\n    # via -r requirements/core.in\n"
         'b==2 ; python_version < "3.14"\n    # via\n    #   -r requirements/x.in\n    #   a\n'
         "c==3\n    # via b\n"
