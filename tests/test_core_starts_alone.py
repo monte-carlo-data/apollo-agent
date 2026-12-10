@@ -101,11 +101,17 @@ print(json.dumps({
 """
 
 
+def _import_path() -> str:
+    return os.pathsep.join([str(_REPO_ROOT), *(p for p in sys.path if p)])
+
+
 def _run(script: str, *args: list[str], env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
         [sys.executable, "-c", _PRELUDE + script, *(json.dumps(a) for a in args)],
         cwd=_REPO_ROOT,
-        env={**os.environ, "PYTHONPATH": str(_REPO_ROOT), **(env or {})},
+        # the same import path as this process: some test images install packages outside
+        # site-packages and point PYTHONPATH at them
+        env={**os.environ, "PYTHONPATH": _import_path(), **(env or {})},
         capture_output=True,
         text=True,
         timeout=180,
