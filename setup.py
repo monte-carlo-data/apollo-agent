@@ -1,16 +1,36 @@
-import distutils.text_file  # type: ignore
+import tomllib
 from pathlib import Path
-from typing import List, Optional
 
 from setuptools import setup, find_packages
 
+ROOT = Path(__file__).parent
+ALL_INTEGRATIONS = "all"
 
-def parse_requirements(
-    file_name: Optional[str] = "requirements.in",
-) -> List[str]:
-    return distutils.text_file.TextFile(
-        filename=str(Path(__file__).with_name(file_name))  # type: ignore
-    ).readlines()
+
+def parse_requirements(file_name: str) -> list[str]:
+    """Requirement lines of a file relative to this one (comments and blank lines dropped)."""
+    lines = (
+        line.split("#", 1)[0].strip()
+        for line in (ROOT / file_name).read_text().splitlines()
+    )
+    return [line for line in lines if line]
+
+
+def integration_extras() -> dict[str, list[str]]:
+    """One extra per integration in the manifest, from requirements/<name>.in, plus `all`.
+
+    The manifest names the integrations; tests/test_requirements.py checks that every one has
+    its requirements file and that no other file is there.
+    """
+    manifest = tomllib.loads(
+        (ROOT / "apollo" / "integrations" / "integrations.toml").read_text()
+    )
+    extras = {
+        name: parse_requirements(f"requirements/{name}.in")
+        for name in manifest["integrations"]
+    }
+    extras[ALL_INTEGRATIONS] = sorted({req for reqs in extras.values() for req in reqs})
+    return extras
 
 
 def get_long_description():
@@ -42,7 +62,10 @@ setup(
         "apollo.integrations.git": ["known_hosts"],
         "apollo.integrations": ["integrations.toml"],
     },
-    install_requires=parse_requirements(),
+    # Core only: `pip install mcd-agent` serves no integration. mcd-agent[all] installs every
+    # integration (what requirements.txt pins); mcd-agent[snowflake,...] a selection.
+    install_requires=parse_requirements("requirements/core.in"),
+    extras_require=integration_extras(),
     classifiers=[
         "Development Status :: 3 - Alpha",
         "Intended Audience :: Developers",

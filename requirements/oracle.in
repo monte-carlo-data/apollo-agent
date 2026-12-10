@@ -1,0 +1,3 @@
+# Integration `oracle` (connection types: oracle). Extra: mcd-agent[oracle].
+
+oracledb>=3.3.0,<5  # cp314 wheels first shipped in 3.3.0 (YET-2254, azure image on Python 3.14). <5, not <4: this file is mcd-agent's install_requires, and data-collector already runs 4.x. Moving our images to 4.x (drops Oracle Client <19c for thick mode; the image ships Instant Client 23.8) is its own change. Releases after 4.0.2 are calendar-versioned (26.x), which <5 also excludes

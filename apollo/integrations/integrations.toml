@@ -16,6 +16,11 @@
 #                     integration runs on core libraries only (requests, boto3).
 #
 # Every key of _CLIENT_FACTORY_MAPPING is in exactly one connection_types list; a test enforces it.
+#
+# Requirements: each integration's packages are in requirements/<name>.in (core's in
+# requirements/core.in), and <name> is also its pip extra (mcd-agent[<name>]). This file is the
+# list of names; tests/test_requirements.py fails when a name has no requirements file, a file
+# has no name, or an integration's `imports` are not installed by core plus its own file.
 
 [core]
 connection_types = ["http", "storage"]
@@ -145,4 +150,4 @@ imports = []
 
 [integrations.mcp]
 connection_types = ["mcp"]
-imports = []
+imports = ["mcp"]

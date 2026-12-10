@@ -1,0 +1,264 @@
+"""The requirements layout agrees with the integration manifest, the lock and setup.py.
+
+- requirements/ holds core.in plus one <name>.in per integration in the manifest, nothing else,
+  and requirements.in includes exactly those files;
+- a package has one owner: core, or integrations that all give it the same specifier;
+- requirements.txt was compiled from these files: every requirement of every file is in the lock
+  under that file, and every locked package is needed by core or some integration;
+- each integration's driver modules (manifest `imports`) are installed by core plus its own
+  file, and none is installed by core alone;
+- setup.py declares one extra per integration plus `all`, with core as install_requires;
+- scripts/select_requirements.py prints a selection's locked subset.
+
+Needs the repo's packaging files, so it skips in the Docker test images, which copy neither
+requirements/ nor scripts/. CI runs it in the linter job's venv.
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib.metadata
+import importlib.util
+import re
+import runpy
+import sys
+import tomllib
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+REQUIREMENTS_DIR = ROOT / "requirements"
+SCRIPT = ROOT / "scripts" / "select_requirements.py"
+MANIFEST_PATH = ROOT / "apollo" / "integrations" / "integrations.toml"
+
+if not REQUIREMENTS_DIR.is_dir() or not SCRIPT.exists():
+    pytest.skip("repo packaging files not available", allow_module_level=True)
+
+_spec = importlib.util.spec_from_file_location("select_requirements", SCRIPT)
+assert _spec and _spec.loader
+select_requirements = importlib.util.module_from_spec(_spec)
+sys.modules["select_requirements"] = select_requirements
+_spec.loader.exec_module(select_requirements)
+
+MANIFEST = tomllib.loads(MANIFEST_PATH.read_text())
+INTEGRATIONS: dict[str, dict] = MANIFEST["integrations"]
+NAMES = list(INTEGRATIONS)
+LOCK = select_requirements.parse_lock((ROOT / "requirements.txt").read_text())
+LOCKED = {p.name: p for p in LOCK}
+
+_SPEC_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _specs(file: Path) -> dict[str, tuple[str, ...]]:
+    """Package name -> its requirement lines (comments and spacing stripped). A package can
+    have several lines with different environment markers."""
+    specs: dict[str, list[str]] = {}
+    for line in file.read_text().splitlines():
+        spec = line.split("#", 1)[0].strip()
+        if not spec:
+            continue
+        assert not spec.startswith(
+            "-"
+        ), f"{file.name}: options don't belong here: {spec}"
+        match = _SPEC_NAME_RE.match(spec)
+        assert match, f"{file.name}: unparseable line {line!r}"
+        name = select_requirements.normalize(match.group(1))
+        specs.setdefault(name, []).append(" ".join(spec.split()))
+    return {name: tuple(sorted(lines)) for name, lines in specs.items()}
+
+
+FILE_SPECS = {path.stem: _specs(path) for path in sorted(REQUIREMENTS_DIR.glob("*.in"))}
+
+
+def test_one_requirements_file_per_integration_and_core():
+    assert sorted(p.name for p in REQUIREMENTS_DIR.iterdir()) == sorted(
+        f"{name}.in" for name in ["core", *NAMES]
+    ), "requirements/ must hold core.in plus <name>.in for each integration in the manifest"
+
+
+def test_integration_names_are_valid_extras():
+    # PEP 685 normalized extra names: lowercase letters, digits and single dashes.
+    for name in NAMES:
+        assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name), name
+    assert "all" not in NAMES and "core" not in NAMES
+
+
+def test_requirements_in_includes_every_file_and_nothing_else():
+    lines = [
+        line.split("#", 1)[0].strip()
+        for line in (ROOT / "requirements.in").read_text().splitlines()
+    ]
+    assert [line for line in lines if line] == [
+        f"-r requirements/{name}.in" for name in ["core", *NAMES]
+    ]
+
+
+def test_core_packages_are_not_repeated_by_an_integration():
+    core = FILE_SPECS["core"].keys()
+    for name in NAMES:
+        repeated = sorted(core & FILE_SPECS[name].keys())
+        assert not repeated, f"requirements/{name}.in repeats core packages {repeated}"
+
+
+def test_shared_packages_have_the_same_specifier_everywhere():
+    seen: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for name in NAMES:
+        for package, spec in FILE_SPECS[name].items():
+            if package in seen:
+                other, other_spec = seen[package]
+                assert spec == other_spec, (
+                    f"{package}: requirements/{name}.in has {spec!r}, "
+                    f"requirements/{other}.in has {other_spec!r}"
+                )
+            else:
+                seen[package] = (name, spec)
+
+
+@pytest.mark.parametrize("file", ["core", *NAMES])
+def test_lock_was_compiled_from_the_file(file: str):
+    source = f"requirements/{file}.in"
+    for package in FILE_SPECS[file]:
+        assert package in LOCKED, f"{package} ({source}) is not in requirements.txt"
+        assert source in LOCKED[package].files, (
+            f"requirements.txt does not list {package} as coming from {source}: recompile "
+            "it (README, 'Updating dependencies')"
+        )
+    for package in LOCK:
+        if source in package.files:
+            assert package.name in FILE_SPECS[file], (
+                f"requirements.txt says {package.name} comes from {source}, which does not "
+                "list it: recompile requirements.txt"
+            )
+
+
+def test_every_locked_package_belongs_to_core_or_an_integration():
+    sources = {f"requirements/{name}.in" for name in ["core", *NAMES]}
+    for package in LOCK:
+        assert (
+            package.files <= sources
+        ), f"{package.name} comes from {sorted(package.files - sources)}"
+    selected = {p.name for p in select_requirements.select(LOCK, NAMES)}
+    orphans = sorted(LOCKED.keys() - selected)
+    assert not orphans, f"locked but needed by no integration nor core: {orphans}"
+
+
+@functools.cache
+def _installed_files() -> dict[str, list[str]]:
+    """Installed distribution (PEP 503 name) -> the files it installed, relative paths."""
+    return {
+        select_requirements.normalize(dist.metadata["Name"]): [
+            str(f) for f in dist.files or []
+        ]
+        for dist in importlib.metadata.distributions()
+    }
+
+
+def _distributions(module: str) -> set[str]:
+    """Distributions that install ``module``. Matched on file paths, not top-level names:
+    namespace packages such as ``google`` are shared by many distributions."""
+    path = module.replace(".", "/")
+    return {
+        dist
+        for dist, files in _installed_files().items()
+        if any(
+            f.startswith(f"{path}/") or f == f"{path}.py" or f.startswith(f"{path}.")
+            for f in files
+        )
+    }
+
+
+def _driver_distributions(name: str) -> dict[str, set[str]]:
+    drivers = {
+        module: _distributions(module) for module in INTEGRATIONS[name]["imports"]
+    }
+    if any(not dists for dists in drivers.values()):
+        pytest.skip(f"{name}: a driver is not installed here ({drivers})")
+    return drivers
+
+
+@pytest.mark.parametrize("name", [n for n in NAMES if INTEGRATIONS[n]["imports"]])
+def test_selection_installs_the_integrations_drivers(name: str):
+    selected = {p.name for p in select_requirements.select(LOCK, [name])}
+    core = {p.name for p in select_requirements.select(LOCK, [])}
+    for module, dists in _driver_distributions(name).items():
+        assert dists & selected, (
+            f"{name} imports {module} (from {sorted(dists)}), which core plus "
+            f"requirements/{name}.in does not install"
+        )
+        assert not dists & core, f"core installs {module}, the driver of {name}"
+
+
+def _run_setup() -> dict:
+    captured: dict = {}
+    fake = types.ModuleType("setuptools")
+    fake.setup = lambda **kwargs: captured.update(kwargs)  # type: ignore[attr-defined]
+    fake.find_packages = lambda **_: []  # type: ignore[attr-defined]
+    saved = sys.modules.get("setuptools")
+    sys.modules["setuptools"] = fake
+    try:
+        runpy.run_path(str(ROOT / "setup.py"), run_name="__main__")
+    finally:
+        if saved is None:
+            sys.modules.pop("setuptools", None)
+        else:
+            sys.modules["setuptools"] = saved
+    return captured
+
+
+def test_setup_declares_core_and_one_extra_per_integration():
+    kwargs = _run_setup()
+    core = set(kwargs["install_requires"])
+    assert {
+        select_requirements.normalize(_SPEC_NAME_RE.match(r).group(1)) for r in core
+    } == set(FILE_SPECS["core"])
+    extras = kwargs["extras_require"]
+    assert sorted(extras) == sorted([*NAMES, "all"])
+    for name in NAMES:
+        assert sorted(" ".join(r.split()) for r in extras[name]) == sorted(
+            line for lines in FILE_SPECS[name].values() for line in lines
+        )
+    assert set(extras["all"]) == {r for name in NAMES for r in extras[name]}
+    assert not core & set(extras["all"])
+
+
+def test_select_all_is_the_whole_lock(capsys):
+    assert select_requirements.main(["all"]) == 0
+    lines = [l for l in capsys.readouterr().out.splitlines() if not l.startswith("#")]
+    assert lines == [p.line for p in LOCK]
+
+
+def test_select_one_integration(capsys):
+    assert select_requirements.main(["Snowflake"]) == 0
+    out = capsys.readouterr().out
+    lines = [l for l in out.splitlines() if not l.startswith("#")]
+    names = {
+        select_requirements.normalize(_SPEC_NAME_RE.match(l).group(1)) for l in lines
+    }
+    assert "MCD_INTEGRATIONS=snowflake" in out
+    assert {"snowflake-connector-python", "agent-base", "flask"} <= names
+    assert not names & {"psycopg2-binary", "databricks-sql-connector", "mcp", "pyarrow"}
+    # Exactly the lock's lines, so the versions are the full image's.
+    assert set(lines) <= {p.line for p in LOCK}
+
+
+def test_select_unknown_integration_fails(capsys):
+    assert select_requirements.main(["snowflake,nope"]) == 2
+    assert "nope" in capsys.readouterr().err
+
+
+def test_parse_lock_reads_multi_line_via():
+    lock = select_requirements.parse_lock(
+        "#\n# header\n#\n"
+        "a==1\n    # via -r requirements/core.in\n"
+        'b==2 ; python_version < "3.14"\n    # via\n    #   -r requirements/x.in\n    #   a\n'
+        "c==3\n    # via b\n"
+    )
+    assert [(p.name, p.files, p.parents) for p in lock] == [
+        ("a", {"requirements/core.in"}, set()),
+        ("b", {"requirements/x.in"}, {"a"}),
+        ("c", set(), {"b"}),
+    ]
+    assert [p.name for p in select_requirements.select(lock, [])] == ["a", "b", "c"]
+    assert [p.name for p in select_requirements.select(lock[2:], [])] == []

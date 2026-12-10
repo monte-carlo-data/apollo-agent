@@ -1,0 +1,3 @@
+# Integration `sap-hana` (connection types: sap-hana). Extra: mcd-agent[sap-hana].
+
+hdbcli==2.18.27

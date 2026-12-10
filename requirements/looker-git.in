@@ -1,0 +1,3 @@
+# Integration `looker-git` (connection types: git). Extra: mcd-agent[looker-git].
+
+lambda-git==0.1.1

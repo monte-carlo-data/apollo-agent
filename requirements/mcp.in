@@ -1,0 +1,6 @@
+# Integration `mcp` (connection types: mcp). Extra: mcd-agent[mcp].
+
+mcp==1.30.0  # K2-1344: generic MCP client (apollo/integrations/mcp). 1.x, not 2.x: 2.x moved to httpx2 and a new client API. Also pulls server-side packages (starlette, uvicorn, sse-starlette, python-multipart, pydantic-settings) that the agent never imports
+httpx==0.28.1  # transitive (mcp); pinned because integrations/http/httpx_safety.py relies on private httpx attrs (_transport, _mounts, _pool). Re-run TestSsrfGuardWiring before bumping
+httpcore==1.0.9  # transitive (httpx); pinned because integrations/http/httpx_safety.py swaps httpcore's private _network_backend. Re-run TestSsrfGuardWiring before bumping
+pydantic==2.13.5  # K2-1344: required by the MCP SDK; pinned so every image resolves the same version. 2.12+ ships cp314 wheels for pydantic-core, which the azure image (Python 3.14) needs

@@ -1,0 +1,2 @@
+# Integration `aws` (connection types: s3, glue, athena, msk-connect, msk-kafka). Extra: mcd-agent[aws].
+# Runs on core packages only; the file exists so the extra does.

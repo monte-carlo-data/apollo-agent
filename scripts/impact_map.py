@@ -32,6 +32,8 @@ AREAS = ("metadata_collection", "query_logs", "monitors", "other")
 SCOPES = ("direct", "transitive", "runtime", "dev")
 DEFAULT_MANIFEST = Path(__file__).with_name("impact_map_manifest.toml")
 SCANNED_SOURCE_DIR = "apollo"
+# Per-integration requirement files (core.in, <integration>.in), all included by requirements.in.
+SPLIT_REQUIREMENTS_DIR = "requirements"
 
 AREA_LABELS = {
     "metadata_collection": "metadata collection",
@@ -397,8 +399,17 @@ class ImpactMap:
             "until then every image and platform is checked.",
         )
 
+    @staticmethod
+    def _compiled_file(path: str) -> str:
+        """The lock a ``.in`` file compiles into. The per-integration files under
+        ``requirements/`` are all included by ``requirements.in``, so they compile into
+        ``requirements.txt``; any other ``x.in`` compiles into ``x.txt``."""
+        if path.startswith(f"{SPLIT_REQUIREMENTS_DIR}/"):
+            return "requirements.txt"
+        return path[: -len(".in")] + ".txt"
+
     def _analyze_in(self, path: str, changed: set[str], result: Result) -> None:
-        txt = path[: -len(".in")] + ".txt"
+        txt = self._compiled_file(path)
         base_specs = parse_requirements_in(self.git.show(self.base, path))
         head_specs = parse_requirements_in(self.git.show(self.head, path))
         differing = sorted(
