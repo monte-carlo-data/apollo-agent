@@ -39,11 +39,11 @@ build_wheel() {
   WHEEL=$(ls "$VENVS"/wheel/*.whl) && echo "built $(basename "$WHEEL")"
 }
 
-# Every image upgrades pip and setuptools in its environment (Dockerfile), and a driver may rely on
-# setuptools' distutils shim on Python >= 3.12 (lambda-git does), so the venvs get it too.
+# A bare venv: on Python >= 3.12 it has no setuptools, so an extra that needs it (looker-git:
+# lambda-git imports distutils) must install it itself, as `pip install mcd-agent[<name>]` does.
 new_venv() {
   rm -rf "$VENVS/$1"
-  "$PYTHON" -m venv "$VENVS/$1" && "$VENVS/$1/bin/pip" install --quiet --upgrade setuptools
+  "$PYTHON" -m venv "$VENVS/$1"
 }
 
 record() {

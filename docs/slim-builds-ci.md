@@ -49,9 +49,9 @@ venv. Then:
 
 For each integration, a fresh venv with the agent's wheel and that one extra
 (`mcd-agent[<name>]`, the lock as constraints) and the test tools (`pytest`, `responses`,
-`python-box`). Like every image, the venv has an up-to-date `setuptools`, and the host has
-unixODBC (`pyodbc` loads `libodbc` at import); other system libraries are the slim image checks'
-job. Then:
+`python-box`). The venv starts bare (no `setuptools` on Python 3.13), so an extra
+must install everything its driver imports, and the host has unixODBC (`pyodbc` loads `libodbc` at
+import); other system libraries are the slim image checks' job. Then:
 
 1. the integration's `imports` and the client modules of its connection types import (the
    modules the proxy client factory loads; no connection is made);
