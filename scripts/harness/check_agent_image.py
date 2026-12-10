@@ -54,6 +54,7 @@ SCHEMA_VERSION = 1
 TARGETS = ("generic", "aws_proxied", "cloudrun", "lambda", "azure")
 IMAGE_CHECKS = ("selection", "imports", "ldd", "health")
 SELECTION_ENV = "MCD_INTEGRATIONS"
+PLATFORM = "linux/amd64"
 ALL_INTEGRATIONS = "all"
 LOG_DIR = "/tmp/mcd-harness"
 INTEGRATION_NOT_AVAILABLE = "IntegrationNotAvailableError"
@@ -656,18 +657,21 @@ class AgentChecks:
             ),
             self.out,
         )
-        self._load_info()
+        error = self._load_info()
+        if error:
+            self.results.add(Check("agent.selection", "static", FAIL, error), self.out)
+            return True
         self._check_selection(env.get(SELECTION_ENV), platform_info, health)
         return True
 
-    def _load_info(self) -> None:
+    def _load_info(self) -> str | None:
+        """Read the image's manifest; the error, if it can't."""
         info = self.agent.call("info", timeout=60)
         if "error" in info:
-            raise DockerError(
-                f"could not read the image's integration manifest: {info['error']}"
-            )
+            return f"could not read the image's integration manifest: {info['error']}"
         self.integrations = info.get("integrations") or {}
         self.core = info.get("core") or []
+        return None
 
     def _check_selection(
         self, raw: str | None, platform_info: dict[str, Any], health: dict[str, Any]
@@ -893,12 +897,19 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
     if shutil.which("docker") is None:
         raise ConfigError("docker is not on PATH")
     docker = Docker(out)
-    if (
-        docker.run("image", "inspect", args.image, check=False, timeout=60).returncode
-        != 0
-    ):
+    inspect = docker.run(
+        "image", "inspect", "-f", "{{.Os}}/{{.Architecture}}", args.image, check=False
+    )
+    if inspect.returncode != 0:
         raise ConfigError(
             f"image {args.image} not found locally (build or pull it first)"
+        )
+    platform = inspect.stdout.strip()
+    if platform != PLATFORM:
+        # Docker would pull the linux/amd64 variant of this name from a registry instead.
+        raise ConfigError(
+            f"image {args.image} is {platform}; agent images must be built for {PLATFORM}"
+            f" (docker build --platform {PLATFORM} ...)"
         )
 
     results = Results(args.image, args.target)

@@ -171,7 +171,7 @@ def test_validate_operation_is_the_agents_no_op():
 # -- end to end, with a fake docker ------------------------------------------------------------
 
 
-def run_harness(tmp_path: Path, *args: str, secret_env: str = SECRET):
+def run_harness(tmp_path: Path, *args: str, platform: str = "linux/amd64"):
     bin_dir = tmp_path.parent / f"{tmp_path.name}-bin"
     bin_dir.mkdir(exist_ok=True)
     docker = bin_dir / "docker"
@@ -181,7 +181,8 @@ def run_harness(tmp_path: Path, *args: str, secret_env: str = SECRET):
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-        "PG_PASSWORD": secret_env,
+        "PG_PASSWORD": SECRET,
+        "FAKE_DOCKER_PLATFORM": platform,
         "FAKE_DOCKER_SECRET": SECRET,
         "FAKE_DOCKER_CALLS": str(calls),
     }
@@ -312,3 +313,12 @@ def test_binary_file_value_is_a_config_error(tmp_path):
     with pytest.raises(harness.ConfigError, match="not UTF-8 text") as exc:
         harness.load_connections(str(path), harness.Redactor(), {})
     assert "0xff" not in str(exc.value)
+
+
+def test_image_for_another_platform_is_refused_before_running_it(tmp_path):
+    proc, calls = run_harness(
+        tmp_path, "--image", "x", "--target", "generic", platform="linux/arm64"
+    )
+    assert proc.returncode == 2
+    assert "is linux/arm64; agent images must be built for linux/amd64" in proc.stderr
+    assert [c[:2] for c in calls] == [["image", "inspect"]]
