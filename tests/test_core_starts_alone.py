@@ -4,7 +4,6 @@ The agent's core must import and serve requests with no integration installed.
 Each test runs a fresh interpreter, because this test session has already imported most drivers.
 """
 
-import importlib.util
 import json
 import os
 import subprocess
@@ -16,15 +15,24 @@ from apollo.agent.integrations import MCD_INTEGRATIONS_ENV_VAR, get_manifest
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Entry points of the shipped images. The Lambda handler needs apig-wsgi and the Cloud Run one
-# needs Google credentials at import time, so those two are checked only where they can import.
+# Entry points of the shipped images. The Cloud Run one needs Google credentials at import time,
+# so it is not checked here.
 _ENTRY_POINTS = [
     "apollo.interfaces.generic.main",
     "apollo.interfaces.aws.main",
     "apollo.interfaces.azure.main",
+    "apollo.interfaces.lambda_function.handler",
 ]
-if importlib.util.find_spec("apig_wsgi"):
-    _ENTRY_POINTS.append("apollo.interfaces.lambda_function.handler")
+
+# The Lambda handler imports apig-wsgi, which only the Lambda image installs (not the test image):
+# where it is missing, a stand-in lets the handler import. It is not a driver.
+_PRELUDE = """
+import importlib.util, sys, types
+if importlib.util.find_spec("apig_wsgi") is None:
+    stand_in = types.ModuleType("apig_wsgi")
+    stand_in.make_lambda_handler = lambda app, **kwargs: app
+    sys.modules["apig_wsgi"] = stand_in
+"""
 
 # Cloud SDKs used only by the optional Azure Key Vault and GCP Secret Manager credential backends.
 _CREDENTIAL_BACKEND_MODULES = ["azure.keyvault", "google.cloud.secretmanager"]
@@ -95,7 +103,7 @@ print(json.dumps({
 
 def _run(script: str, *args: list[str], env: dict[str, str] | None = None) -> str:
     result = subprocess.run(
-        [sys.executable, "-c", script, *(json.dumps(a) for a in args)],
+        [sys.executable, "-c", _PRELUDE + script, *(json.dumps(a) for a in args)],
         cwd=_REPO_ROOT,
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT), **(env or {})},
         capture_output=True,

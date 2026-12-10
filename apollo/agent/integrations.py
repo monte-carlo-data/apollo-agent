@@ -35,7 +35,12 @@ class IntegrationNotAvailableError(AgentError):
     left out of the agent's selection, or its driver is not installed.
     """
 
-    def __init__(self, connection_type: str, integration: str):
+    def __init__(
+        self,
+        connection_type: str,
+        integration: str,
+        missing_module: str | None = None,
+    ):
         super().__init__(
             f"This agent image was built without {integration}, "
             f"so it cannot serve connection type {connection_type}. "
@@ -43,13 +48,18 @@ class IntegrationNotAvailableError(AgentError):
         )
         self.connection_type = connection_type
         self.integration = integration
+        # Set when a module could not be imported, to tell a missing driver from a broken install.
+        self.missing_module = missing_module
 
     @property
     def error_attrs(self) -> dict[str, str]:
-        return {
+        attrs = {
             "connection_type": self.connection_type,
             "integration": self.integration,
         }
+        if self.missing_module:
+            attrs["missing_module"] = self.missing_module
+        return attrs
 
 
 @dataclass(frozen=True)
@@ -186,7 +196,9 @@ def missing_driver_error(
         return None
     if integration is None:
         return None
-    return IntegrationNotAvailableError(connection_type, integration.name)
+    return IntegrationNotAvailableError(
+        connection_type, integration.name, missing_module=error.name
+    )
 
 
 def selection_warnings() -> list[str]:

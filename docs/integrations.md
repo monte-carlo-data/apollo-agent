@@ -37,7 +37,8 @@ A refused connection type, or one whose driver is not installed, fails with:
 - error: `This agent image was built without <integration>, so it cannot serve connection type
   <connection type>. ...`
 - error type: `IntegrationNotAvailableError`
-- error attributes: `{"connection_type": ..., "integration": ...}`
+- error attributes: `{"connection_type": ..., "integration": ...}`, plus `missing_module` when a
+  module could not be imported
 
 Without a selection and with every driver installed, as in the images published today, this
 error does not occur.

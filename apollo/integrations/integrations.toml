@@ -113,7 +113,7 @@ connection_types = ["looker"]
 imports = ["looker_sdk"]
 
 [integrations.looker-git]
-# Git clones of Looker projects (GitPython).
+# Git clones of Looker projects, for Looker view collection: select it together with looker.
 connection_types = ["git"]
 imports = ["git"]
 
