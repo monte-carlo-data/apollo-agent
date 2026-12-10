@@ -293,6 +293,7 @@ oracledb==3.3.0
     # via -r requirements/oracle.in
 orjson==3.11.7
     # via
+    #   -r requirements/clickhouse.in
     #   -r requirements/trino.in
     #   trino
 packaging==24.1
@@ -339,6 +340,7 @@ pure-sasl==0.6.2
     #   thrift-sasl
 pyarrow==26.0.1
     # via
+    #   -r requirements/databricks.in
     #   -r requirements/dremio.in
     #   -r requirements/salesforce-data-cloud.in
     #   salesforce-cdp-connector
@@ -506,7 +508,9 @@ typing-inspection==0.4.4
 tzdata==2024.1
     # via pandas
 tzlocal==5.3.1
-    # via trino
+    # via
+    #   -r requirements/clickhouse.in
+    #   trino
 uritemplate==4.1.1
     # via google-api-python-client
 urllib3==2.8.0
