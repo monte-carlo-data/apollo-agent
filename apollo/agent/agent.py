@@ -20,6 +20,12 @@ from apollo.agent.additional_env_vars import (
     is_sensitive_env_var_name,
     sanitized_blob_for_health,
 )
+from apollo.agent.custom_build import (
+    PLATFORM_INFO_KEY_CUSTOM_BUILD,
+    PLATFORM_INFO_KEY_CUSTOM_BUILD_INTEGRATIONS,
+    RemoteUpgradeNotSupportedError,
+    get_custom_build,
+)
 from apollo.agent.evaluation_utils import AgentEvaluationUtils
 from apollo.agent.integrations import selection_warnings
 from apollo.agent.platform import AgentPlatformProvider
@@ -151,11 +157,22 @@ class Agent:
                     warnings.append(f"Failed to retrieve current image: {exc}")
             # The selection itself is in env (MCD_INTEGRATIONS); report names it cannot use.
             warnings.extend(selection_warnings())
+            env = self._env_dictionary()
+            custom_build = get_custom_build()
+            if custom_build:
+                platform_info[PLATFORM_INFO_KEY_CUSTOM_BUILD] = True
+                platform_info[PLATFORM_INFO_KEY_CUSTOM_BUILD_INTEGRATIONS] = list(
+                    custom_build.integrations
+                )
+                warnings.extend(custom_build.problems)
+                # A custom image refuses remote upgrades whatever the environment says; report
+                # it the way the existing flag is read, so callers that only know the flag see it.
+                env[IS_REMOTE_UPGRADABLE_ENV_VAR] = "false"
         return AgentHealthInformation(
             version=VERSION,
             build=BUILD_NUMBER,
             platform=self.platform,
-            env=self._env_dictionary(),
+            env=env,
             platform_info=platform_info,
             trace_id=trace_id,
             extra=self._extra_health_information() if full else None,
@@ -336,8 +353,10 @@ class Agent:
         """
         Updates the agent to the specified image, see AgentUpdater for more information about the supported
         parameters.
-        This method checks if there's an agent updater installed in `agent.updater` property and that
-        the env var `MCD_AGENT_IS_REMOTE_UPGRADABLE` is set to `true`.
+        A custom image (built with only some integrations, see `apollo.agent.custom_build`) refuses
+        every update request with `RemoteUpgradeNotSupportedError`, whatever the env vars say.
+        Otherwise this method checks if there's an agent updater installed in `agent.updater`
+        property and that the env var `MCD_AGENT_IS_REMOTE_UPGRADABLE` is set to `true`.
         When an image is specified it must pass `validate_upgrade_image`: it has to come from the same
         registry/namespace as the currently running image (widenable via `MCD_AGENT_UPGRADE_ALLOWED_REPOS`)
         and must not be older than the running version. This prevents the upgrade path from being used to
@@ -491,6 +510,9 @@ class Agent:
         timeout_seconds: Optional[int],
         **kwargs,  # type: ignore
     ) -> Dict:
+        # Before every other check: a custom image refuses image, parameter and restart requests.
+        if get_custom_build():
+            raise RemoteUpgradeNotSupportedError()
         updater = self._check_updater()
         upgradable = os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "false").lower() == "true"
         if not upgradable:
