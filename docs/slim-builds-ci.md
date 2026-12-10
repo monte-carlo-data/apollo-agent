@@ -133,7 +133,7 @@ make slim-core
 ```
 
 ```bash
-make slim-extras INTEGRATIONS="snowflake postgres"
+make slim-extras SLIM_INTEGRATIONS="snowflake postgres"
 ```
 
 ```bash
