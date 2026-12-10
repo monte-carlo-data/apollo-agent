@@ -55,18 +55,53 @@ def _downloading_runs() -> list[str]:
         for i in _instructions()
         if i.upper().startswith("RUN ")
         and re.search(r"\b(curl|wget)\s+(-|https?://|\$)", i)
-        and not any(url in i for url in REPO_CONFIG_URLS)
     ]
 
 
+def _artifact_downloads(run: str) -> list[str]:
+    """The curl/wget commands in `run` that fetch something other than repository config."""
+    return [
+        command.strip()
+        for command in re.split(r"&&|\|\||;|\|", run)
+        if re.search(r"\b(curl|wget)\s+(-|https?://|\$)", command)
+        and not any(url in command for url in REPO_CONFIG_URLS)
+    ]
+
+
+def _unchecked_downloads(run: str) -> list[str]:
+    """The artifact downloads in `run` not written to a file that a `( ... | sha256sum -c`
+    check in the same RUN names."""
+    checks = re.findall(r"\(([^()]*?)\bsha256sum -c\b", run)
+    unchecked = []
+    for command in _artifact_downloads(run):
+        dest = re.search(r"\bcurl\s+(?:-\S+\s+)*?-[a-zA-Z]*o\s+(\S+)", command)
+        name = dest.group(1).rsplit("/", 1)[-1] if dest else None
+        if not name or not any(name in check for check in checks):
+            unchecked.append(command)
+    return unchecked
+
+
 def test_downloads_found():
-    # system-base, lambda and azure fetch the Instant Client; oracle-pki-builder the jars.
-    assert len(_downloading_runs()) == 4
+    # The Instant Client zip in system-base, lambda and azure; three jars in oracle-pki-builder.
+    assert sum(len(_artifact_downloads(r)) for r in _downloading_runs()) == 6
 
 
 @pytest.mark.parametrize("run", _downloading_runs(), ids=lambda r: r[:60])
 def test_download_is_checksummed(run: str):
-    assert "sha256sum -c" in run, f"download without a SHA-256 check: {run[:200]}"
+    unchecked = _unchecked_downloads(run)
+    assert not unchecked, f"download without a SHA-256 check: {unchecked}"
+
+
+def test_unchecked_download_is_caught():
+    run = (
+        "RUN curl -fsSLo /x/a.jar $M/a.jar && curl -fsSLo /x/b.jar $M/b.jar"
+        " && (cd /x && printf '%s  %s\\n' \"$A\" a.jar | sha256sum -c --quiet -)"
+    )
+    assert _unchecked_downloads(run) == ["curl -fsSLo /x/b.jar $M/b.jar"]
+    mixed = (
+        f"RUN curl -fsSL {REPO_CONFIG_URLS[0]} | gpg && curl -fsSLo /x/c.zip $U/c.zip"
+    )
+    assert _unchecked_downloads(mixed) == ["curl -fsSLo /x/c.zip $U/c.zip"]
 
 
 def test_no_add_from_url():
