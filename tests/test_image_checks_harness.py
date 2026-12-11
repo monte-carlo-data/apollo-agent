@@ -480,3 +480,44 @@ def test_short_numbers_under_secret_looking_keys_are_refused(tmp_path):
     entry["credentials"]["connect_args"]["keepalives_idle"] = 30  # not a secret
     path = write_connections(tmp_path / "c.json", [entry])
     harness.load_connections(str(path), harness.Redactor(), {})
+
+
+def test_words_containing_secret_names_are_not_secret_keys(tmp_path):
+    entry = pg_entry("fake-password")
+    entry["credentials"]["connect_args"]["ping_interval"] = 30
+    entry["credentials"]["connect_args"]["keepalives"] = 1
+    path = write_connections(tmp_path / "c.json", [entry])
+    harness.load_connections(str(path), harness.Redactor(), {})
+    entry = pg_entry("fake-password")
+    entry["credentials"]["connect_args"]["pin"] = 12
+    path = write_connections(tmp_path / "c.json", [entry])
+    with pytest.raises(harness.ConfigError, match="shorter than 4"):
+        harness.load_connections(str(path), harness.Redactor(), {})
+
+
+def test_redaction_keeps_response_keys_and_unique_ids(tmp_path):
+    redact = harness.Redactor()
+    redact.add("error")
+    assert redact.deep({"__mcd_error__": "error here"}) == {
+        "__mcd_error__": "[REDACTED] here"
+    }
+    work = tmp_path / "w"
+    work.mkdir()
+    entries = [
+        {**pg_entry({"$env": "PG_PASSWORD"}), "name": SECRET},
+        {**pg_entry({"$env": "PG_PASSWORD"}), "name": SECRET + "-2"},
+    ]
+    connections = write_connections(tmp_path / "c.json", entries)
+    _, _ = run_harness(
+        work,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--connections",
+        str(connections),
+        "--json",
+        "r.json",
+    )
+    ids = [c["id"] for c in json.loads((work / "r.json").read_text())["checks"]]
+    assert len(ids) == len(set(ids))

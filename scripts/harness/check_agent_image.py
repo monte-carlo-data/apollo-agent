@@ -100,8 +100,12 @@ NON_SECRET_KEYS = frozenset(
 )
 # Keys whose values are secrets even when short or numeric; a value too short to redact
 # reliably under one of these is refused.
+# Short words (key, pin, pw) only as a whole part of the key ("api_key", "apiKey", "pin"),
+# so "ping_interval" or "keyspace" are not taken for secrets.
 SENSITIVE_KEY_RE = re.compile(
-    r"pass|pwd|secret|token|key|pin|credential|auth|private|cert", re.IGNORECASE
+    r"pass|pwd|secret|token|credential|auth|private|cert"
+    r"|(?:^|[_.-])(?:key|pin|pw)(?:$|[_.-])|key$",
+    re.IGNORECASE,
 )
 # Key/value pairs inside a secret string (ODBC or JDBC connection strings, query strings).
 SECRET_PART_RE = re.compile(r"(?:^|[;&?\s])([A-Za-z_][\w.-]*)=([^;&\s]+)")
@@ -178,11 +182,14 @@ class Redactor:
         return text
 
     def deep(self, value: Any) -> Any:
-        """``value`` with every string in it (keys included) redacted; structure unchanged."""
+        """``value`` with every string value in it redacted; keys and structure unchanged.
+
+        Keys are the agent's field names (``__mcd_error__``), never credentials.
+        """
         if isinstance(value, str):
             return self(value)
         if isinstance(value, dict):
-            return {self.deep(k): self.deep(v) for k, v in value.items()}
+            return {k: self.deep(v) for k, v in value.items()}
         if isinstance(value, list):
             return [self.deep(v) for v in value]
         return value
@@ -716,6 +723,7 @@ class AgentChecks:
         self.integrations: dict[str, list[str]] = {}
         self.core: list[str] = []
         self.manifest_read = False
+        self.connection_ids: set[str] = set()
 
     def server(self, startup_timeout: float) -> bool:
         started = time.monotonic()
@@ -925,6 +933,9 @@ class AgentChecks:
         elapsed = time.monotonic() - started
         error_type, message = agent_error(response)
         check_id = f"connection.{name}"
+        if check_id in self.connection_ids:  # two names alike once redacted
+            check_id = f"{check_id}.{len(self.connection_ids) + 1}"
+        self.connection_ids.add(check_id)
         if error_type is None:
             check = Check(
                 check_id,
