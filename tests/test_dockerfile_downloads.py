@@ -107,15 +107,17 @@ def _runs() -> list[str]:
 
 def _chain(run: str) -> list[tuple[int, int, str, str | None]]:
     """The top-level commands of a shell-form RUN: (start, end, text, operator after).
-    Operators inside quotes, `( )`, `{ }`, `$( )` and `${ }` don't split."""
+    Operators inside quotes, `( )`, `{ }`, `$( )` and `${ }` don't split; a command's
+    leading `then`/`else`/`do` is dropped, so `;` around it still breaks a chain."""
     body_start = len(run) - len(re.sub(r"^RUN\s+", "", run, flags=re.I))
     elements: list[tuple[int, int, str, str | None]] = []
     depth, quote, i, start = 0, "", body_start, body_start
 
     def close(end: int, op: str | None) -> None:
+        # A leading `then`/`else`/`do` belongs to the `if`/`for` around the command.
         text = run[start:end]
-        lead = len(text) - len(text.lstrip())
-        elements.append((start + lead, end, text.strip(), op))
+        body = re.sub(r"^\s*(?:(?:then|else|do)\s+)*", "", text)
+        elements.append((start + len(text) - len(body), end, body.strip(), op))
 
     while i < len(run):
         c = run[i]
@@ -298,7 +300,17 @@ GOOD_JARS = (
 )
 
 
-@pytest.mark.parametrize("run", [GOOD_JARS, GOOD_ZIP])
+@pytest.mark.parametrize(
+    "run",
+    [
+        GOOD_JARS,
+        GOOD_ZIP,
+        # the same inside an `if` that decides whether the stage needs it
+        GOOD_ZIP.replace("RUN mkdir", "RUN if grep -qx oracle /p; then mkdir") + "; fi",
+        "RUN if a; then apt-get install -y gnupg curl; else apt-get install -y curl; fi",
+        f"RUN if a; then curl {REPO_CONFIG_URLS[1]} | tee /etc/r.repo && dnf install -y x; fi",
+    ],
+)
 def test_rules_accept_a_proper_check(run: str):
     assert _check_problems(run) == []
 
@@ -335,6 +347,10 @@ def test_rules_accept_a_proper_check(run: str):
         # curl/wget in forms the guard doesn't follow
         GOOD_ZIP + ' && curl -fsSL "https://example.com/x.tgz" -o /tmp/x.tgz',
         GOOD_ZIP + " && if true; then curl -fsSLo /tmp/x https://example.com/x; fi",
+        GOOD_ZIP.replace(f" && {ZIP_CHECK}", f"; fi && if a; then {ZIP_CHECK}").replace(
+            "RUN mkdir", "RUN if a; then mkdir"
+        )
+        + "; fi",
         GOOD_ZIP
         + " && for f in a b; do curl -fsSLo /tmp/$f https://example.com/$f; done",
         GOOD_ZIP + " && X=$(curl -fsSL https://example.com/x)",

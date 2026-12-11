@@ -105,8 +105,8 @@ RUN apt-get install -y --no-install-recommends krb5-user
 # trixie the time_t transition renamed libaio1 -> libaio1t64 (shipping
 # libaio.so.1t64), so add the libaio.so.1 symlink the Oracle libs link against.
 ARG ORACLE_IC_ZIP
-ARG ORACLE_IC_URL
 ARG ORACLE_IC_SHA256
+ARG ORACLE_IC_URL
 RUN apt-get install -y --no-install-recommends unzip \
     && (apt-get install -y --no-install-recommends libaio1t64 \
         || apt-get install -y --no-install-recommends libaio1) \
@@ -324,8 +324,8 @@ RUN dnf -y install krb5-workstation
 
 # Oracle Instant Client for thick mode.
 ARG ORACLE_IC_ZIP
-ARG ORACLE_IC_URL
 ARG ORACLE_IC_SHA256
+ARG ORACLE_IC_URL
 RUN dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
@@ -449,8 +449,8 @@ RUN apt-get install -y openssh-client
 # libaio1t64 in the time_t transition (shipping libaio.so.1t64), so add the
 # libaio.so.1 symlink the Oracle libs link against.
 ARG ORACLE_IC_ZIP
-ARG ORACLE_IC_URL
 ARG ORACLE_IC_SHA256
+ARG ORACLE_IC_URL
 RUN apt-get install -y --no-install-recommends unzip curl \
     && (apt-get install -y --no-install-recommends libaio1t64 \
         || apt-get install -y --no-install-recommends libaio1) \
