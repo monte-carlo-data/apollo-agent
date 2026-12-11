@@ -515,3 +515,13 @@ def test_agent_runtime_imports_are_declared_in_core():
     assert (
         not undeclared
     ), f"apollo/agent imports packages core.in does not list: {undeclared}"
+
+
+def test_parse_lock_ignores_a_bare_comment_line():
+    lock = select_requirements.parse_lock(
+        "a==1\n    # via -r requirements/core.in\n    #\nb==2\n    # via a\n"
+    )
+    assert [(p.name, p.files, p.parents) for p in lock] == [
+        ("a", {"requirements/core.in"}, set()),
+        ("b", set(), {"a"}),
+    ]
