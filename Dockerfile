@@ -43,8 +43,8 @@ RUN dnf install -y binutils \
     && (cd /opt/oracle-pki/lib && printf '%s  %s\n' \
           "${ORACLE_PKI_SHA256}" oraclepki.jar \
           "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar \
-          "${ORACLE_OSDT_CERT_SHA256}" osdt_cert.jar | sha256sum -c --quiet - \
-        || { echo "ERROR: downloaded Oracle jar does not match its pinned SHA-256 (ORACLE_*_SHA256)" >&2; exit 1; })
+          "${ORACLE_OSDT_CERT_SHA256}" osdt_cert.jar | sha256sum -c --strict --quiet - \
+        || { echo "ERROR: an Oracle jar does not match its pinned SHA-256, see ORACLE_*_SHA256" >&2; exit 1; })
 
 # oracle-pki — just /opt/oracle-pki, published multi-arch as `<version>-oracle-pki`
 # for images that copy it in (e.g. data-collector's arm64 CaaS image), since
@@ -114,7 +114,7 @@ RUN apt-get install -y --no-install-recommends unzip \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
-    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --quiet - \
+    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
@@ -329,7 +329,7 @@ ARG ORACLE_IC_SHA256
 RUN dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
-    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --quiet - \
+    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
@@ -458,7 +458,7 @@ RUN apt-get install -y --no-install-recommends unzip curl \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
     && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
-    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --quiet - \
+    && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
     && rm /tmp/${ORACLE_IC_ZIP} \
