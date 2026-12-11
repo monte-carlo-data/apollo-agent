@@ -38,8 +38,10 @@ REPO_CONFIG_URLS = (
 )
 # Other uses of the words curl/wget that download nothing, each with its reason.
 ALLOWED_MENTIONS = (
-    # curl or wget as a package name in an install, removal or purge list
-    re.compile(r"^(?:apt-get|dnf|yum|rpm)\s.*\b(?:install|-e|remove|purge)\b"),
+    # curl or wget as a package name in a plain install list or a purge loop's list
+    re.compile(
+        r"^(?:apt-get|dnf|yum)(?: -[\w-]+)* install(?: -[\w-]+)*(?: [\w.+:~-]+)+$"
+    ),
     re.compile(r"^for p in [\w.+ -]+$"),
     # asserting the curl binary is (or is not) present
     re.compile(r"^!? ?command -v (?:curl|wget)$"),
@@ -341,6 +343,8 @@ def test_rules_accept_a_proper_check(run: str):
         GOOD_ZIP + " && /usr/bin/curl -fsSLo /tmp/x https://example.com/x",
         GOOD_ZIP + ' && sh -c "curl -fsSLo /tmp/x https://example.com/x"',
         GOOD_ZIP + " && env A=1 wget -O /tmp/x https://example.com/x",
+        GOOD_ZIP + " && apt-get install -y $(curl -fsSL https://example.com/pkgs)",
+        GOOD_ZIP + ' && apt-get install -y foo "`curl -fsSL https://example.com/p`"',
         "RUN --mount=type=cache,target=/c curl -fsSLo /tmp/x https://example.com/x",
         'RUN ["curl", "-fsSLo", "/tmp/x", "https://example.com/x"]',
     ],
