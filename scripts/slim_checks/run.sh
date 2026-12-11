@@ -2,20 +2,23 @@
 # Slim install checks (docs/slim-builds-ci.md). Each check runs in its own fresh venv under
 # $SLIM_VENVS (default /tmp/slim-venvs), from the repository root:
 #
-#   scripts/slim_checks/run.sh core                 core only: no driver installed, entry points
-#                                                   import, the agent serves without drivers
+#   scripts/slim_checks/run.sh core                 core only: no driver installed, the installed
+#                                                   package and the entry points import, the agent
+#                                                   serves without drivers
 #   scripts/slim_checks/run.sh extras <name>...     core + one extra at a time: the integration's
-#                                                   driver and client modules import, its unit
-#                                                   tests pass
-#   scripts/slim_checks/run.sh extras --shard i/n   this node's share of every manifest integration
+#                                                   driver and client modules import from the
+#                                                   installed package, its unit tests pass
+#   scripts/slim_checks/run.sh extras [--only a,b] --shard i/n
+#                                                   this node's share of the manifest's
+#                                                   integrations (or of the --only subset)
 #
 # Every failure prints one `slim-check <scope>: ...` line; they are repeated at the end. Exits 1
-# when any check failed. Needs python3 >= 3.11 (tomllib) and network access to the package index.
+# when any check failed or there was nothing to check. Needs python3 >= 3.11 (tomllib) and
+# network access to the package index. Sourcing the file defines the functions without running.
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$ROOT" || exit 2
-CHECK=scripts/slim_checks/slim_check.py
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+CHECK="$ROOT/scripts/slim_checks/slim_check.py"
 VENVS="${SLIM_VENVS:-/tmp/slim-venvs}"
 PYTHON="${PYTHON:-python3}"
 FAILURES=()
@@ -24,7 +27,7 @@ export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_MCD_AGENT="${SETUPTOOLS_SCM_PRETEND_VE
 
 # Test tools, at the versions requirements-dev.txt pins (no driver among them).
 test_tools() {
-  grep -E '^(pytest|responses|python-box)==' requirements-dev.txt
+  grep -E '^(pytest|responses|python-box)==' "$ROOT/requirements-dev.txt"
 }
 
 # The agent's wheel, built once: every venv installs it with a different extra.
@@ -32,7 +35,8 @@ WHEEL=""
 build_wheel() {
   [ -n "$WHEEL" ] && return 0
   rm -rf "$VENVS/wheel" && mkdir -p "$VENVS/wheel" || return 1
-  "$PYTHON" -m pip wheel --quiet --no-deps --wheel-dir "$VENVS/wheel" . 2>"$VENVS/wheel.log" || {
+  (cd "$ROOT" && "$PYTHON" -m pip wheel --quiet --no-deps --wheel-dir "$VENVS/wheel" .) \
+    2>"$VENVS/wheel.log" || {
     cat "$VENVS/wheel.log"
     return 1
   }
@@ -51,20 +55,24 @@ record() {
   echo "$1"
 }
 
-# Run slim_check.py; its failure lines (`slim-check ...:` other than `: ok`) go to the summary.
+# Run a slim_check.py command. Its failure lines (any `slim-check <scope>: ...` line but the
+# `slim-check <scope>: ok (...)` summary) go to the summary; a non-zero exit with no failure
+# line is recorded as such.
 check() {
-  local out line status
+  local out line status found=0
   out=$("$@" 2>&1)
   status=$?
   echo "$out"
   while IFS= read -r line; do
-    case "$line" in
-      "slim-check "*": ok"*) ;;
-      "slim-check "*) FAILURES+=("$line") ;;
-    esac
+    if [[ "$line" =~ ^slim-check\ [a-z0-9-]+:\ ok\ \( ]]; then
+      continue
+    elif [[ "$line" == "slim-check "* ]]; then
+      FAILURES+=("$line")
+      found=1
+    fi
   done <<< "$out"
-  if [ $status -ne 0 ] && ! grep -q '^slim-check ' <<< "$out"; then
-    record "slim-check: $* exited $status (see above)"
+  if [ $status -ne 0 ] && [ $found -eq 0 ]; then
+    record "slim-check: $(basename "$2") ${*:3} exited $status (see above)"
   fi
 }
 
@@ -72,9 +80,9 @@ run_core() {
   local started=$SECONDS py="$VENVS/core/bin/python"
   # Core is install_requires (requirements/core.in) at the lock's versions; the platform add-ons
   # (Azure Functions, Cloud Run logging, apig-wsgi) are installed by those images on top of it.
-  if ! build_wheel || ! new_venv core || ! "$VENVS/core/bin/pip" install --quiet "$WHEEL" -c requirements.txt \
-      -r requirements-azure.txt -r requirements-cloudrun.txt -r requirements-lambda.txt \
-      $(test_tools); then
+  if ! build_wheel || ! new_venv core || ! "$VENVS/core/bin/pip" install --quiet "$WHEEL" \
+      -c "$ROOT/requirements.txt" -r "$ROOT/requirements-azure.txt" \
+      -r "$ROOT/requirements-cloudrun.txt" -r "$ROOT/requirements-lambda.txt" $(test_tools); then
     record "slim-check core: pip could not install core (mcd-agent without extras)"
     return
   fi
@@ -82,8 +90,8 @@ run_core() {
   check "$py" "$CHECK" core
   # The agent answers health, connector types and a refused execute with every driver blocked,
   # and the helper's own tests.
-  if ! "$py" -m pytest -p no:cacheprovider --noconftest -q tests/test_core_starts_alone.py \
-      tests/test_slim_check.py; then
+  if ! (cd "$ROOT" && "$py" -m pytest -p no:cacheprovider --noconftest -q \
+      tests/test_core_starts_alone.py tests/test_slim_check.py); then
     record "slim-check core: tests/test_core_starts_alone.py or tests/test_slim_check.py failed (see above)"
   fi
   echo "core checks took $((SECONDS - started))s"
@@ -92,52 +100,87 @@ run_core() {
 run_extra() {
   local name="$1" started=$SECONDS py="$VENVS/$1/bin/python" tests
   echo "=== $name"
-  if ! build_wheel || ! new_venv "$name" || ! "$VENVS/$name/bin/pip" install --quiet "$WHEEL[$name]" \
-      -c requirements.txt $(test_tools); then
+  if ! build_wheel || ! new_venv "$name" || ! "$VENVS/$name/bin/pip" install --quiet \
+      "$WHEEL[$name]" -c "$ROOT/requirements.txt" $(test_tools); then
     record "slim-check $name: pip could not install mcd-agent[$name] with the lock as constraints"
     return
   fi
+  # From outside the checkout, so the agent's modules come from the installed wheel. Not in a
+  # subshell: check() records the failures in this shell's FAILURES.
+  cd "$VENVS" || return
   check "$py" "$CHECK" extra "$name"
-  if ! tests=$("$py" "$CHECK" tests "$name"); then
-    record "slim-check $name: could not list its unit tests (slim_check.py tests $name failed, see above)"
+  cd "$ROOT" || return
+  if ! tests=$("$py" "$CHECK" tests "$name" 2>&1); then
+    if [[ "$tests" == *"slim-check $name: "* ]]; then
+      record "$(grep -m1 "^slim-check $name: " <<< "$tests")"
+    else
+      echo "$tests"
+      record "slim-check $name: could not list its unit tests (see above)"
+    fi
   elif [ -n "$tests" ]; then
     # shellcheck disable=SC2086
-    if ! "$py" -m pytest -p no:cacheprovider -q $tests; then
+    if ! (cd "$ROOT" && "$py" -m pytest -p no:cacheprovider -q $tests); then
       record "slim-check $name: unit tests fail with only mcd-agent[$name] installed: $(echo $tests)"
     fi
   else
-    echo "slim-check $name: no unit test file references only this integration"
+    echo "slim-check $name: no unit tests (NO_UNIT_TESTS in scripts/slim_checks/slim_check.py)"
   fi
   rm -rf "${VENVS:?}/$name"
   echo "=== $name took $((SECONDS - started))s"
 }
 
-case "${1:-}" in
-  core)
-    run_core
-    ;;
-  extras)
-    shift
-    if [ "${1:-}" = "--shard" ]; then
-      names=$("$PYTHON" "$CHECK" names --shard "${2:-}") || exit 2
-    elif [ $# -gt 0 ]; then
-      names="$*"
-    else
-      names=$("$PYTHON" "$CHECK" names) || exit 2
-    fi
-    echo "integrations: $(echo $names)"
-    for name in $names; do run_extra "$name"; done
-    ;;
-  *)
-    echo "usage: $0 core | extras [<name>... | --shard <index>/<total>]" >&2
-    exit 2
-    ;;
-esac
+# The names an `extras` run checks, one per line; exits non-zero when there are none.
+extra_names() {
+  local only="" spec=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --only) only="${2:-}"; shift 2 ;;
+      --shard) spec="${2:-}"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  if [ $# -gt 0 ]; then
+    printf '%s\n' "$@"
+  elif [ -n "$spec" ]; then
+    "$PYTHON" "$CHECK" names --only "$only" --shard "$spec"
+  else
+    "$PYTHON" "$CHECK" names --only "$only"
+  fi
+}
 
-if [ ${#FAILURES[@]} -gt 0 ]; then
-  echo
-  echo "${#FAILURES[@]} slim check(s) failed:"
-  printf '  %s\n' "${FAILURES[@]}"
-  exit 1
+summary() {
+  if [ ${#FAILURES[@]} -gt 0 ]; then
+    echo
+    echo "${#FAILURES[@]} slim check(s) failed:"
+    printf '  %s\n' "${FAILURES[@]}"
+    return 1
+  fi
+  echo "slim checks passed"
+}
+
+main() {
+  case "${1:-}" in
+    core)
+      run_core
+      ;;
+    extras)
+      shift
+      local names name
+      if ! names=$(extra_names "$@") || [ -z "$names" ]; then
+        record "slim-check: no integration to check (extras $*)"
+      else
+        echo "integrations: $(echo $names)"
+        for name in $names; do run_extra "$name"; done
+      fi
+      ;;
+    *)
+      echo "usage: $0 core | extras [<name>... | [--only <a,b>] --shard <index>/<total>]" >&2
+      return 2
+      ;;
+  esac
+  summary
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
 fi
-echo "slim checks passed"
