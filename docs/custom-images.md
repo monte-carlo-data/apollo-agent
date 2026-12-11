@@ -63,10 +63,13 @@ agent report its version (the defaults are `local` and `0`).
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
-- A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent
-  reports a custom build in its health response and refuses remote upgrades: an upgrade would
-  replace your image with a full one. To upgrade, build a new image from the new agent version
-  and redeploy it.
+- A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent's
+  health response reports `platform_info.custom_build: true` and the integrations
+  (`platform_info.custom_build_integrations`), and the agent refuses every remote update
+  request (new image, new parameters, restart) with `RemoteUpgradeNotSupportedError`, whatever
+  `MCD_AGENT_IS_REMOTE_UPGRADABLE` says: an upgrade would replace your image with a full one.
+  To upgrade, build a new image from the new agent version and redeploy it
+  ([integrations.md](integrations.md#custom-images-and-remote-upgrades)).
 
 An image built with `all` has no marker, its environment says `MCD_INTEGRATIONS=all`, and it
 behaves like the images Monte Carlo publishes.
