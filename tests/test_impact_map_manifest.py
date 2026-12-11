@@ -141,7 +141,12 @@ def test_every_requirements_txt_is_mapped():
 
 
 def test_fail_open_paths_are_packaging_paths():
-    for path in ("Dockerfile", "resources/lambda/openssl"):
+    for path in (
+        "Dockerfile",
+        "resources/lambda/openssl",
+        "scripts/select_integrations.py",
+        "scripts/select_requirements.py",
+    ):
         assert impact_map.ImpactMap._matches(path, MANIFEST.fail_open_paths), path
         assert impact_map.ImpactMap._matches(path, MANIFEST.packaging_paths), path
 

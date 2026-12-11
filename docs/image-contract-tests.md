@@ -13,7 +13,8 @@ containers with no network:
 | Check | What it does |
 |---|---|
 | `version` | `apollo/agent/settings.py` prints the expected `<code_version>,<build_number>`. |
-| `imports` | Imports every native driver and compiled library the agent uses (`oracledb`, `pyodbc`, `ibm_db`, `teradatasql`, `psycopg2`, `snowflake.connector`, `hdbcli`, `duckdb`, `pyarrow`, ... see `NATIVE_MODULES`) and the target's entry modules. Also loads the Oracle Instant Client (thick mode) and checks that a SQL Server ODBC driver (17 or 18) is registered. |
+| `selection` | Reads the image's integration selection (`MCD_INTEGRATIONS` in the image's environment, see [custom-images.md](custom-images.md)). A full image (`all`, or no value: an image built before selections) must have no custom build marker (`apollo/agent/custom_build`); an image built with a selection must have one, readable by the agent's user, listing exactly the selection (canonical names, sorted). An empty value, `all` with names, or a name the image's `apollo/integrations/integrations.toml` doesn't list fails. |
+| `imports` | Imports every native driver and compiled library the agent uses (`oracledb`, `pyodbc`, `ibm_db`, `teradatasql`, `psycopg2`, `snowflake.connector`, `hdbcli`, `duckdb`, `pyarrow`, ... see `NATIVE_MODULES`) and the target's entry modules. Also loads the Oracle Instant Client (thick mode) and checks that a SQL Server ODBC driver (17 or 18) is registered. For an image built with a selection: core's native modules, the selected integrations' driver modules (the manifest's `imports`) and the entry modules must import; every other integration's driver modules must be absent (not merely failing to import), unless every package providing one is a package the selection's locked requirements install (dremio's `pyarrow.flight` in a `databricks` image, which needs `pyarrow`; the locked requirements are those of the checkout running the checks, so check an image from the checkout it was built from): then it must import; the rest of `NATIVE_MODULES` (transitive libraries) must import when the image ships them; each probe runs only when its integration (`PROBE_OWNERS`) is selected. |
 | `ldd` | Runs `ldd` (or the dynamic loader's `--list`) on every shared object on the interpreter's path, `/opt/oracle/instantclient` and `/opt/microsoft`; fails on any `not found`. Known, harmless gaps are listed with a reason in `LDD_IGNORED`. |
 | `health` | Starts the entrypoint and hits health: gunicorn on `/api/v1/test/health` for `generic` (and the `aws_proxied` entry module, run in the `generic` image), `aws_proxied` and `cloudrun`; the Lambda handler from the image's `CMD`, called with an API Gateway event; for `azure`, the image's own Functions host entrypoint is started with an [Azurite](https://github.com/Azure/Azurite) storage emulator (Durable Functions needs storage) and a pre-seeded placeholder function key, and health is called through the host. Only `version` and `build` are read from the health response. The Azure host may download its extension bundle from Microsoft's CDN at startup, so `azure` health (and `image-check-azure`) depends on the network: an occasional timeout there is a flake to rerun, not an image problem. |
 
@@ -45,7 +46,7 @@ finds them all.
 | Pipeline | Images checked |
 |---|---|
 | Feature branch, no packaging change | none: no image is built |
-| Feature branch, packaging change (`requirements*`, `Dockerfile`, `.dockerignore`, `resources/`) | the targets `scripts/impact_map.py` selects, built locally by `image-check-<target>` jobs (never pushed). If the impact map is missing, fails or prints something unexpected: all four. |
+| Feature branch, packaging change (`requirements*`, `Dockerfile`, `.dockerignore`, `resources/`, `scripts/select_integrations.py`, `scripts/select_requirements.py`) | the targets `scripts/impact_map.py` selects, built locally by `image-check-<target>` jobs (never pushed). If the impact map is missing, fails or prints something unexpected: all four. |
 | Merge queue (`gh-readonly-queue/*`), `dev` | every image the pipeline builds (`azure`, `cloudrun`, `aws_proxied`, `lambda`), inside its build job, before the push (to `queue-agent` / `mcd-queue-agent` from the merge queue, `pre-release-agent` / `mcd-pre-release-agent` from `dev`; see the README's "Where CI pushes images") |
 | `v*` tags | none: the release jobs only build and push (`check_image: false`) |
 
@@ -84,7 +85,11 @@ four targets on the branch.
 
 ## Running locally
 
-Needs Docker. Images are built for `linux/amd64` (emulated on Apple Silicon, so slower).
+Needs Docker and Python 3.11 or newer (`check_image.py` stops with one line on an older one).
+Images are built for `linux/amd64` (emulated on Apple Silicon, so slower). Each build gets a tag
+of its own (`apollo-check:<target>-<time>-<pid>`, printed at the end), so runs sharing a Docker
+daemon don't overwrite each other; `make image-check TARGET=lambda IMAGE=<tag>` checks an
+existing image without building. Only values on make's command line count, not exported ones.
 
 ```bash
 make image-check TARGET=lambda
@@ -92,6 +97,12 @@ make image-check TARGET=lambda
 
 ```bash
 make image-checks
+```
+
+An image with only some integrations (the checks follow the image's own selection):
+
+```bash
+make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 ```
 
 Check an image you already built, or run a subset of checks:
@@ -109,7 +120,9 @@ make test-image-checks
 
 ## Adding to the checks
 
-- A new native driver: add its module to `NATIVE_MODULES` in `check_image.py`.
+- A new native driver: add its module to `NATIVE_MODULES` in `check_image.py`, and to its
+  integration's `imports` in `apollo/integrations/integrations.toml` (for images built with
+  a selection). A new probe needs an owner in `PROBE_OWNERS`.
 - A new image target: add a `Target` to `TARGETS`, a marker block and `build-ok` line in
   `continue_config.yml`, and the name to `TARGETS` in `pipeline_setup.py`.
 - A library `ldd` can't resolve and that is never loaded: add it to `LDD_IGNORED` with the
