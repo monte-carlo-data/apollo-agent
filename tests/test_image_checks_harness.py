@@ -671,3 +671,26 @@ def test_example_connections_file_loads(tmp_path):
         "sql-server",
         "bigquery",
     ]
+
+
+def test_account_like_keys_stay_secret():
+    assert harness.is_secret_key("service_account")
+    assert harness.is_secret_key("storage_account")
+    assert not harness.is_secret_key("keepalives_count")
+    assert not harness.is_secret_key("account")
+
+
+def test_short_value_refusal_says_how_to_fix_it(tmp_path):
+    entry = pg_entry("fake-password")
+    entry["credentials"]["connect_args"]["MultiSubnetFailover"] = "yes"
+    path = write_connections(tmp_path / "c.json", [entry])
+    with pytest.raises(harness.ConfigError, match="not a listed connection setting"):
+        harness.load_connections(str(path), harness.Redactor(), {})
+
+
+def test_session_id_is_not_taken_as_authenticated():
+    assert harness.verifies_on_build("salesforce-crm", {"connect_args": {}})
+    assert not harness.verifies_on_build(
+        "salesforce-crm", {"connect_args": {"session_id": "fake-session"}}
+    )
+    assert not harness.verifies_on_build("informatica", {"session_id": "fake"})

@@ -190,8 +190,8 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
   `region`, `location`, `project_id`, `project`, `http_path`, `catalog`, `db`, `dbname`,
   `database`, `schema`, `warehouse`, `user`, `username`, `uid`, `role`, `driver`, `protocol`,
   `authenticator`, `sslmode`, `ssl`, `use_ssl`, `tls`, `encrypt`, `trust_server_certificate`,
-  `verify`, `verify_ssl`, `autocommit`, `keepalives`, `application_name`, `type`, and keys
-  ending in `timeout`, `seconds`, `retries`, `interval`, `idle` or `count`. Keys are compared
+  `verify`, `verify_ssl`, `autocommit`, `keepalives`, `keepalives_count`, `application_name`,
+  `type`, and keys ending in `timeout`, `seconds`, `retries`, `interval` or `idle`. Keys are compared
   without case, `_`, `-` or `.`, so `TrustServerCertificate` is `trust_server_certificate`.
   Every other value is a secret (strings and numbers; `true`, `false` and `null` are not), and
   so is every value read with `$env` or `$file`, whatever its key. Each secret is replaced with
@@ -201,7 +201,8 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
   values inside a connection string (`PWD=...`), the password of a URL and the fields of a JSON
   value. Redaction happens before any text is cut to fit a line. A secret shorter than 4
   characters can't be redacted reliably, so the harness refuses to run with one: a short value
-  under a key not listed above (`"pin": 12`) is refused, while `"encrypt": "no"` is fine.
+  under a key not listed above (`"pin": 12`) is refused, while `"encrypt": "no"` is fine; for a
+  flag under an unlisted key, use a JSON `true` or `false`.
 - **What redaction can't guarantee.** It can only find what it knows: a driver that echoes your
   credential transformed in some other way (hashed, re-encoded, combined with other text and
   encoded, or partly) would not be recognised. Read the output before sharing it, and don't
@@ -218,7 +219,8 @@ credentials. What that proves depends on the type:
   credentials fail the check: `snowflake`, `databricks`, `postgres`, `redshift`, `sql-server`,
   `azure-sql-database`, `azure-dedicated-sql-pool`, `microsoft-fabric`, `oracle`, `db2`,
   `teradata`, `sap-hana`, `motherduck`, `mysql`, `clickhouse`, `salesforce-crm`, `informatica`,
-  `informatica-v2`, `mulesoft`. The check proves the image's driver works and that your network,
+  `informatica-v2`, `mulesoft`; except when the credentials carry a ready `session_id`, which
+  these clients use without logging in (that gives `warn`). The check proves the image's driver works and that your network,
   host, port, TLS settings and credentials are right. No query runs; the only permission it
   needs is the right to connect and log in (for example `CONNECT` on a Postgres database, which
   every role has by default; for MySQL, if you set a default database with `db`, at least one

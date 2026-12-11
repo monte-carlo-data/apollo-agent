@@ -94,6 +94,19 @@ AUTHENTICATED_ON_BUILD = frozenset(
         "mulesoft",
     }
 )
+# ... except with a ready-made session, which these clients use without logging in.
+SESSION_KEYS = ("session_id",)
+
+
+def verifies_on_build(connection_type: str, credentials: dict[str, Any]) -> bool:
+    """Whether building the client for these credentials proves they are right."""
+    if connection_type not in AUTHENTICATED_ON_BUILD:
+        return False
+    args = credentials.get("connect_args")
+    fields = {**credentials, **(args if isinstance(args, dict) else {})}
+    return not any(fields.get(key) for key in SESSION_KEYS)
+
+
 # Types whose client authenticates lazily, with a cheap call that needs no permission beyond
 # being authenticated; it runs after the no-op. BigQuery: list at most one project the
 # credentials can see (an empty list is fine).
@@ -109,6 +122,8 @@ AUTHENTICATED_CALLS: dict[str, list[dict[str, Any]]] = {
         }
     ],
 }
+# An upper bound on the integrations in an image's manifest, for the container's time limit.
+MAX_INTEGRATIONS = 64
 # Secrecy is decided by key. Credential values under these keys are connection settings, shown
 # in output whatever their length; every other value is a secret: redacted from the output, and
 # refused when too short to redact reliably. Keys are compared without case, "_", "-" or ".", so
@@ -152,12 +167,13 @@ NON_SECRET_KEYS = frozenset(
         "verifyssl",
         "autocommit",
         "keepalives",
+        "keepalivescount",
         "applicationname",
         "type",
     }
 )
 # ... and keys ending with one of these (timeouts, retries, intervals).
-NON_SECRET_KEY_SUFFIXES = ("timeout", "seconds", "retries", "interval", "idle", "count")
+NON_SECRET_KEY_SUFFIXES = ("timeout", "seconds", "retries", "interval", "idle")
 
 
 def is_secret_key(key: str | None) -> bool:
@@ -409,7 +425,9 @@ def _secret(value: str, where: str, redact: Redactor) -> str:
     if 0 < len(value) < MIN_SECRET_LENGTH:
         raise ConfigError(
             f"{where}: a value shorter than {MIN_SECRET_LENGTH} characters can't be redacted"
-            " reliably from the output; the harness won't send it"
+            " reliably from the output; the harness won't send it. Its key is not a listed"
+            " connection setting, so the value is taken as a secret (see 'How your credentials"
+            " are handled' in docs/image-harness.md); for a flag, a JSON true or false works"
         )
     redact.add(value)
     return value
@@ -1028,7 +1046,9 @@ class AgentChecks:
                 f"{connection_type}: credentials verified with an authenticated call in"
                 f" {elapsed:.1f}s",
             )
-        elif error_type is None and connection_type in AUTHENTICATED_ON_BUILD:
+        elif error_type is None and verifies_on_build(
+            connection_type, connection.credentials
+        ):
             check = Check(
                 check_id,
                 "connection",
@@ -1041,9 +1061,10 @@ class AgentChecks:
                 "connection",
                 WARN,
                 f"{connection_type}: client built; credentials not verified",
-                f"the {connection_type} client authenticates on its first real call, which"
-                " the harness doesn't make: the image can build the client, but wrong"
-                " credentials would only show once Monte Carlo uses the connection",
+                f"the {connection_type} client (with these credentials) authenticates on its"
+                " first real call, which the harness doesn't make: the image can build the"
+                " client, but wrong credentials would only show once Monte Carlo uses the"
+                " connection",
             )
         else:
             hint = ""
@@ -1191,7 +1212,14 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
 
     network = (args.network or "bridge") if connections else "none"
     startup_timeout = 180
-    max_seconds = int(startup_timeout + 600 + len(connections) * (args.timeout + 60))
+    # Refusal checks: one request (<= 60 s) per left-out integration; the manifest isn't read
+    # yet, so allow for MAX_INTEGRATIONS of them.
+    max_seconds = int(
+        startup_timeout
+        + 600
+        + MAX_INTEGRATIONS * 60
+        + len(connections) * (args.timeout + 60)
+    )
     agent = AgentContainer(docker, args.image, args.target, network, max_seconds)
     checks = AgentChecks(
         agent,
