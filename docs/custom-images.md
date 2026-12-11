@@ -124,7 +124,9 @@ Notes:
   Functions image, sets `ACCEPT_EULA=Y` in its environment and ships ODBC Driver 18
   (`/opt/microsoft/msodbcsql18`) and `mssql-tools18`, whatever the selection. The build leaves
   them as they are; removing them would mean replacing that base image. The `system` image
-  check asserts this per target.
+  check fails any other target with `ACCEPT_EULA` in its environment, or with a Microsoft ODBC
+  driver or SQL Server tools (`/opt/mssql-tools*`) that the selection doesn't account for; on
+  `azure` it reports which of the base image's pieces are actually there.
 - What the build fetches and what ships: the Oracle Instant Client is downloaded from Oracle
   only when `oracle` is selected. The `orapki` jars (from Maven Central) and the Java runtime
   they run on are built in a separate stage (`oracle-pki-builder`, from the
