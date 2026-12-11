@@ -37,23 +37,38 @@ publish-docs: generate-docs
 # linux/amd64 and runs the same checks CI runs: make image-check TARGET=lambda
 # MCD_INTEGRATIONS selects the integrations the image ships (docs/custom-images.md):
 # make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
+# IMAGE checks an image you already built, without building:
+# make image-check TARGET=lambda IMAGE=my-agent:lambda
 IMAGE_TARGETS=generic cloudrun lambda azure
 TARGET?=generic
-# Only a value given on make's command line selects: an MCD_INTEGRATIONS exported in the shell
-# (the agent's run-time variable) must not turn the full checks into slim ones.
+# Only values given on make's command line count: MCD_INTEGRATIONS is also the agent's run-time
+# variable and IMAGE a common one, so an exported value (even with make -e) must not turn the
+# full checks into slim ones or check another image.
 ifneq ($(origin MCD_INTEGRATIONS),command line)
-MCD_INTEGRATIONS:=all
+override MCD_INTEGRATIONS:=all
+endif
+ifneq ($(origin IMAGE),command line)
+override IMAGE:=
+endif
+# A tag of this run's own, so runs sharing a Docker daemon don't overwrite each other's image.
+ifneq ($(filter image-check,$(MAKECMDGOALS)),)
+CHECK_TAG:=apollo-check:$(TARGET)-$(shell date +%Y%m%d%H%M%S)-$(shell echo $$$$)
 endif
 image-check:
+ifeq ($(IMAGE),)
 	docker buildx build --platform linux/amd64 --target $(TARGET) \
 		--build-arg code_version=0.0.0-local --build-arg build_number=0 \
 		--build-arg MCD_INTEGRATIONS="$(MCD_INTEGRATIONS)" \
-		--tag apollo-check:$(TARGET) --load .
-	python3 scripts/image_checks/check_image.py --target $(TARGET) --image apollo-check:$(TARGET) \
+		--tag $(CHECK_TAG) --load .
+	python3 scripts/image_checks/check_image.py --target $(TARGET) --image $(CHECK_TAG) \
 		--expected-version 0.0.0-local,0
+	@echo "checked $(CHECK_TAG); remove it with: docker rmi $(CHECK_TAG)"
+else
+	python3 scripts/image_checks/check_image.py --target $(TARGET) --image $(IMAGE)
+endif
 
 image-checks:
-	@for t in $(IMAGE_TARGETS); do $(MAKE) image-check TARGET=$$t || exit 1; done
+	@for t in $(IMAGE_TARGETS); do $(MAKE) image-check TARGET=$$t IMAGE= || exit 1; done
 
 test-image-checks:
 	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py \
