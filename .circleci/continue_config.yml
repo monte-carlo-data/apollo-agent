@@ -240,11 +240,13 @@ jobs:
             pyright
       # Needs the agent's dependencies installed (it maps each integration's driver modules
       # to their distributions), and the requirements/ files the Docker test images don't copy.
+      # tests/test_packages.py: every code directory under apollo/ ships in the pip package
+      # (needs setup.py, which the Docker test images don't copy, and setuptools).
       - run:
-          name: Run requirements layout tests
+          name: Run requirements layout and package tests
           command: |
             . .venv/bin/activate
-            python -m pytest -p no:cacheprovider tests/test_requirements.py
+            python -m pytest -p no:cacheprovider tests/test_requirements.py tests/test_packages.py
       # The `tests` Docker stages don't copy scripts/ or the .in files, so the CI scripts' tests
       # run here, in a bare venv with only pytest (+ boto3 for scripts/layer3/agent_lease.py):
       # the other scripts must work with the stdlib alone.
