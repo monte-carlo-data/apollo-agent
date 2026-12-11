@@ -1092,3 +1092,17 @@ def test_output_never_raises_on_the_streams_encoding():
     out.print("café \ud800")
     stdout.flush()
     assert raw.getvalue().startswith(b"caf\\xe9")
+
+
+def test_old_python_gets_one_clear_line_before_any_check(monkeypatch):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    monkeypatch.setattr(sys, "version_info", (3, 9, 6, "final", 0))
+    code = harness.main(
+        ["--image", "x", "--target", "generic"], stdout=stdout, stderr=stderr
+    )
+    assert code == 2
+    assert stdout.getvalue() == ""
+    assert stderr.getvalue() == (
+        "error: check_agent_image.py needs Python 3.11 or newer (this is 3.9.6):"
+        " run it with a newer python3\n"
+    )

@@ -2,9 +2,9 @@
 
 If you build your own agent image ([custom-images.md](custom-images.md)), the image harness
 answers "will this image work for my integrations?" on your own machine or CI, before you
-deploy it. It needs Docker and Python 3.9 or later, nothing else: no Monte Carlo account, no
-API key, no packages to install, no network access except to the data sources you ask it to
-test. It works the same on a full image.
+deploy it. It needs Docker and Python 3.11 or later (on an older Python it says so and stops),
+nothing else: no Monte Carlo account, no API key, no packages to install, no network access
+except to the data sources you ask it to test. It works the same on a full image.
 
 It runs two kinds of checks:
 

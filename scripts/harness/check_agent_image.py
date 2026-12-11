@@ -6,7 +6,7 @@ Usage:
         [--integrations snowflake,postgres] [--connections connections.json] \\
         [--network NAME] [--json result.json] [--show-agent-errors] [--verbose]
 
-Runs on your machine or CI with Docker and Python 3.9+ (stdlib only). Needs no Monte Carlo
+Runs on your machine or CI with Docker and Python 3.11+ (stdlib only). Needs no Monte Carlo
 account and sends nothing to Monte Carlo. See docs/image-harness.md.
 
 Static checks (no credentials): the image contract checks of scripts/image_checks/check_image.py
@@ -1604,12 +1604,33 @@ def _terminate(signum: int, frame: Any) -> None:
     raise KeyboardInterrupt  # unwinds through run()'s cleanup, which removes the container
 
 
+# The image contract checks (scripts/image_checks/check_image.py) read the lock with tomllib.
+MIN_PYTHON = (3, 11)
+
+
+def python_too_old() -> str | None:
+    """One line, worded like check_image.py's, when this Python is too old; None otherwise."""
+    version = sys.version_info
+    if tuple(version[:2]) >= MIN_PYTHON:
+        return None
+    found = ".".join(str(part) for part in version[:3])
+    wanted = ".".join(str(part) for part in MIN_PYTHON)
+    return (
+        f"check_agent_image.py needs Python {wanted} or newer (this is {found}): run it"
+        " with a newer python3"
+    )
+
+
 def main(
     argv: list[str] | None = None,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
     environ: dict[str, str] | None = None,
 ) -> int:
+    too_old = python_too_old()
+    if too_old:  # before anything runs: never report a weaker check as a result
+        _write(stderr or sys.stderr, f"error: {too_old}\n")
+        return 2
     args = parse_args(sys.argv[1:] if argv is None else argv)
     out = Output(
         Redactor(),
