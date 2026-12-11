@@ -143,6 +143,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 "apollo/integrations/ctp/transforms/resolve_databricks_token.py" = { connection_types = ["databricks-sql-warehouse", "databricks-metastore-sql-warehouse"] }
 "apollo/integrations/ctp/transforms/resolve_informatica_session.py" = { connection_types = ["informatica-v2"] }
 "apollo/integrations/ctp/transforms/resolve_mulesoft_endpoints.py" = { connection_types = ["mulesoft"] }
+"apollo/integrations/ctp/transforms/resolve_azure_managed_identity_token.py" = { connection_types = ["postgres"] }
 "apollo/integrations/ctp/transforms/resolve_presto_auth.py" = { connection_types = ["presto"] }
 "apollo/integrations/ctp/transforms/resolve_redshift_credentials.py" = { connection_types = ["redshift"] }
 "apollo/integrations/custom/" = { manual = "Custom connectors (custom SQL integrations): validate a custom connector connection" }
