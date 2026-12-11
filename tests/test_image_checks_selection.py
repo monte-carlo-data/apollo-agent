@@ -692,3 +692,36 @@ def test_a_full_build_has_no_marker_for_the_agent(tmp_path, monkeypatch):
     marker = tmp_path / select_integrations.MARKER_DIR / select_integrations.MARKER_NAME
     monkeypatch.setattr(custom_build, "CUSTOM_BUILD_MARKER_PATH", marker)
     assert custom_build.get_custom_build() is None
+
+
+def test_an_unreadable_lock_falls_back_to_the_strict_check(monkeypatch):
+    module = check_image.load_select_requirements()
+    if module is None:
+        pytest.skip("select_requirements.py needs tomllib")
+
+    def broken(_text):
+        raise ValueError("bad lock line")
+
+    monkeypatch.setattr(module, "parse_lock", broken)
+    monkeypatch.setattr(check_image, "load_select_requirements", lambda: module)
+    assert check_image.selection_packages(["databricks"]) is None
+
+
+def test_providers_skip_distributions_without_a_name(tmp_path, monkeypatch):
+    module_file = tmp_path / "mod.py"
+    module_file.write_text("")
+
+    class Dist:
+        def __init__(self, name):
+            self.metadata = {"Name": name}
+            self.files = ["mod.py"]
+
+        def locate_file(self, file):
+            return tmp_path / file
+
+    monkeypatch.setattr(in_image, "_FILE_OWNERS", None)
+    monkeypatch.setattr(
+        in_image.importlib.metadata, "distributions", lambda: [Dist(None), Dist("pkg")]
+    )
+    spec = importlib.util.spec_from_file_location("mod", module_file)
+    assert in_image._providers(spec) == ["pkg"]

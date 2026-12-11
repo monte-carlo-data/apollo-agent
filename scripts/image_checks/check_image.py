@@ -337,13 +337,20 @@ def load_select_requirements() -> Any:
 def selection_packages(selection: list[str]) -> set[str] | None:
     """Normalized names of the packages the selection's locked subset installs (the same
     subset the build installs, from this checkout's requirements.txt); None if unknown.
+
+    The lock is the checkout's, so check an image from the checkout it was built from: another
+    version's lock may give the selection other packages.
     """
     select_requirements = load_select_requirements()
     lock = HERE.parents[1] / "requirements.txt"
     if select_requirements is None or not lock.exists():
         return None
-    packages = select_requirements.parse_lock(lock.read_text())
-    return {normalize(p.name) for p in select_requirements.select(packages, selection)}
+    try:
+        packages = select_requirements.parse_lock(lock.read_text())
+        selected = select_requirements.select(packages, selection)
+    except Exception:  # an unreadable lock: fall back to the strict check
+        return None
+    return {normalize(p.name) for p in selected}
 
 
 def judge_absent(item: dict[str, Any], shipped: set[str] | None) -> str:
