@@ -1,8 +1,9 @@
 import os
 from datetime import datetime, timezone, timedelta
-from typing import Dict, Optional, List, cast
+from typing import Any, Callable, Dict, Optional, List, cast
 
 import boto3
+from botocore.exceptions import ClientError
 
 from apollo.common.agent.constants import PLATFORM_AWS
 from apollo.common.agent.env_vars import (
@@ -17,6 +18,12 @@ from apollo.interfaces.generic.utils import AgentPlatformUtils
 from apollo.interfaces.lambda_function.cf_updater import LambdaCFUpdater
 from apollo.interfaces.lambda_function.cf_utils import CloudFormationUtils
 from apollo.interfaces.lambda_function.direct_updater import LambdaDirectUpdater
+from apollo.interfaces.lambda_function.log_sources import (
+    AWS_LOG_SOURCE_AGENT,
+    LogSourceNotDeployedError,
+    resolve_log_group,
+    validate_log_source,
+)
 
 
 class AwsPlatformProvider(AgentPlatformProvider):
@@ -64,16 +71,13 @@ class AwsPlatformProvider(AgentPlatformProvider):
         start_time_str: Optional[str],
         end_time_str: Optional[str],
         limit: int,
+        source: str = AWS_LOG_SOURCE_AGENT,
     ) -> Dict:
         """
         Returns a dictionary with an "events" attribute containing all events returned by CloudWatch
-        with the specified restrictions.
+        with the specified restrictions, and a "source" attribute echoing the log source read.
         """
-        log_group_arn = os.getenv(CLOUDWATCH_LOG_GROUP_ID_ENV_VAR)
-        if not log_group_arn:
-            raise AgentConfigurationError(
-                f"Missing {CLOUDWATCH_LOG_GROUP_ID_ENV_VAR} environment variable"
-            )
+        log_group_arn = self._log_group_for_source(source)
 
         start_time = AgentPlatformUtils.parse_datetime(
             start_time_str, datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -94,7 +98,9 @@ class AwsPlatformProvider(AgentPlatformProvider):
         logs_client = boto3.client("logs")
         all_events: List[Dict] = []
         while len(all_events) < limit:
-            result = logs_client.filter_log_events(**filter_params)
+            result = self._call_logs_api(
+                source, logs_client.filter_log_events, **filter_params
+            )
             events = result.get("events")
             if events:
                 all_events.extend(events)
@@ -105,6 +111,7 @@ class AwsPlatformProvider(AgentPlatformProvider):
                 break
         return {
             "events": all_events,
+            "source": source,
         }
 
     def start_logs_query(
@@ -113,16 +120,13 @@ class AwsPlatformProvider(AgentPlatformProvider):
         start_time_str: Optional[str],
         end_time_str: Optional[str],
         limit: int,
+        source: str = AWS_LOG_SOURCE_AGENT,
     ) -> Dict:
         """
         Returns a dictionary with a "query_id" with the ID of the query, results can be obtained using
-        get_logs_query_results.
+        get_logs_query_results, and a "source" attribute echoing the log source queried.
         """
-        log_group_arn = os.getenv(CLOUDWATCH_LOG_GROUP_ID_ENV_VAR)
-        if not log_group_arn:
-            raise AgentConfigurationError(
-                f"Missing {CLOUDWATCH_LOG_GROUP_ID_ENV_VAR} environment variable"
-            )
+        log_group_arn = self._log_group_for_source(source)
 
         start_time = cast(
             datetime,
@@ -144,9 +148,12 @@ class AwsPlatformProvider(AgentPlatformProvider):
         }
 
         logs_client = boto3.client("logs")
-        result = logs_client.start_query(**start_query_params)
+        result = self._call_logs_api(
+            source, logs_client.start_query, **start_query_params
+        )
         return {
             "query_id": result.get("queryId"),
+            "source": source,
         }
 
     def stop_logs_query(
@@ -187,6 +194,40 @@ class AwsPlatformProvider(AgentPlatformProvider):
             ],
             "status": result.get("status"),
         }
+
+    @staticmethod
+    def _log_group_for_source(source: str) -> str:
+        """
+        Returns the log group identifier for ``source``, validating it against the allow-list
+        first. Raises ``AgentConfigurationError`` if MCD_LOG_GROUP_ID is not set.
+        """
+        source = validate_log_source(source)
+        log_group_id = os.getenv(CLOUDWATCH_LOG_GROUP_ID_ENV_VAR)
+        if not log_group_id:
+            raise AgentConfigurationError(
+                f"Missing {CLOUDWATCH_LOG_GROUP_ID_ENV_VAR} environment variable"
+            )
+        return resolve_log_group(source, log_group_id)
+
+    @staticmethod
+    def _call_logs_api(source: str, method: Callable[..., Dict], **kwargs: Any) -> Dict:
+        """
+        Calls a CloudWatch Logs API method; for a source other than the agent's own logs, a
+        missing log group raises ``LogSourceNotDeployedError`` instead of the AWS error.
+        """
+        try:
+            return method(**kwargs)
+        except ClientError as exc:
+            error_code = exc.response.get("Error", {}).get("Code")
+            if (
+                source != AWS_LOG_SOURCE_AGENT
+                and error_code == "ResourceNotFoundException"
+            ):
+                raise LogSourceNotDeployedError(
+                    f"{source} is not deployed: its log group was not found in the "
+                    "agent's account and region"
+                ) from exc
+            raise
 
     @classmethod
     def _millis_since_1970(cls, dt: datetime) -> int:
