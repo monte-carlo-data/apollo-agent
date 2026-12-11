@@ -82,6 +82,8 @@ def parse_lock(text: str) -> list[LockedPackage]:
             continue  # a multi-line `# via` block: the parents follow, one per line
         if token.startswith("via "):
             token = token[len("via ") :].strip()
+        if not token:
+            continue  # a bare `#` line
         if token.startswith("-r "):
             current.files.add(token[len("-r ") :].strip())
         elif not token.startswith(("-c ", "--")):
