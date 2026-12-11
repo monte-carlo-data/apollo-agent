@@ -2,11 +2,18 @@
 
 It answers the calls scripts/harness/check_agent_image.py and scripts/image_checks/check_image.py
 make, as an agent image built with ``MCD_INTEGRATIONS=postgres`` would. The agent it plays leaks
-the credentials it receives into its error message, stack trace and log, so the test can prove
-that the harness redacts them. It exits 99 when a credential shows up in its own arguments.
+the credentials it receives into its error message (raw, as a Python repr and as JSON), its stack
+trace and its log, so the test can prove that the harness redacts them. It exits 99 when a
+credential shows up in its own arguments.
 
-Environment: ``FAKE_DOCKER_SECRET`` (the credential the test uses), ``FAKE_DOCKER_CALLS`` (a file
-to append each call's arguments to, outside the directory the test scans).
+Environment:
+- ``FAKE_DOCKER_WATCHED``: JSON list of the credential values the test uses (echoed by the agent
+  it plays, refused on its own command line);
+- ``FAKE_DOCKER_CALLS``: a file to append each call's arguments to, outside the directory the test
+  scans;
+- ``FAKE_DOCKER_PLATFORM``: what ``image inspect`` reports (default linux/amd64);
+- ``FAKE_DOCKER_MODE``: ``start-fails`` (the agent container can't be created), ``health-empty``
+  (health answers ``{}``), ``refusal-succeeds`` (a left-out connection type is served).
 """
 
 import json
@@ -15,6 +22,18 @@ import sys
 
 RESULT = "@@IMAGE-CHECK-RESULT@@"
 HARNESS_RESULT = "@@HARNESS-RESULT@@"
+# Named without "secret": the values are fake, and echoing them is what this stand-in is for.
+WATCHED = json.loads(os.environ.get("FAKE_DOCKER_WATCHED", "[]"))
+MODE = os.environ.get("FAKE_DOCKER_MODE", "")
+SELECTION = os.environ.get("FAKE_DOCKER_SELECTION", "postgres").split(",")
+INTEGRATIONS = {  # integration: (connection types, driver modules)
+    "postgres": (["postgres", "redshift"], ["psycopg2"]),
+    "mysql": (["mysql"], ["pymysql"]),
+    "oracle": (["oracle"], ["oracledb"]),
+    "bigquery": (["bigquery"], ["googleapiclient"]),
+    "looker": (["looker"], ["looker_sdk"]),
+}
+SERVED = {t for name in SELECTION for t in INTEGRATIONS[name][0]}
 
 
 def emit(marker: str, data: dict) -> None:
@@ -27,9 +46,9 @@ def probe(request: dict) -> None:
         emit(
             RESULT,
             {
-                "selection": "postgres",
-                "integrations": {"postgres": ["psycopg2"], "mysql": ["pymysql"]},
-                "marker": {"exists": True, "content": "postgres\n"},
+                "selection": ",".join(SELECTION),
+                "integrations": {k: v[1] for k, v in INTEGRATIONS.items()},
+                "marker": {"exists": True, "content": ",".join(SELECTION) + "\n"},
             },
         )
     elif mode == "imports":
@@ -47,50 +66,146 @@ def probe(request: dict) -> None:
         emit(RESULT, {"status": 200, "version": "0.0.0-test", "build": "1"})
 
 
+def leak(credentials: dict) -> str:
+    password = credentials.get("connect_args", {}).get("password")
+    return (
+        f'connection failed: password "{password}" rejected;'
+        f" options {credentials!r}; as json {json.dumps(credentials)}"
+    )
+
+
+def leaves(value) -> list:
+    if isinstance(value, dict):
+        return [x for v in value.values() for x in leaves(v)]
+    if isinstance(value, list):
+        return [x for v in value for x in leaves(v)]
+    return [value]
+
+
+def echo_forms(value) -> list[str]:
+    """Every way a careless driver might echo a credential (the hostile mode)."""
+    import base64
+    import codecs
+    import urllib.parse
+
+    text = str(value)
+    forms = [
+        text,
+        repr(text),
+        json.dumps(text),
+        json.dumps(text, ensure_ascii=False),
+        urllib.parse.quote(text),
+        urllib.parse.quote(text, safe=""),
+        urllib.parse.quote_plus(text).lower(),
+        base64.b64encode(text.encode()).decode(),
+        base64.b64encode(b"user:" + text.encode()).decode(),
+        "Basic " + base64.b64encode(b"ab:" + text.encode()).decode(),
+        text.encode().hex(),
+        text.upper(),
+        text.lower(),
+    ]
+    for decode in (
+        lambda t: base64.b64decode(t, validate=True).decode(),
+        lambda t: urllib.parse.unquote(t),
+        lambda t: codecs.decode(t, "unicode_escape"),
+        lambda t: json.loads(t),
+    ):
+        try:
+            decoded = decode(text)
+        except Exception:  # noqa: BLE001 - not that encoding
+            continue
+        if isinstance(decoded, str) and decoded != text:
+            forms.append(decoded)
+    return forms
+
+
+def hostile(credentials: dict) -> dict:
+    forms = [f for v in leaves(credentials) for f in echo_forms(v)]
+    numbers = [v for v in leaves(credentials) if isinstance(v, int)]
+    return {
+        "__mcd_error__": "hostile-echo " + " | ".join(forms),
+        "__mcd_error_type__": "OperationalError",
+        "__mcd_stack_trace__": ["hostile-echo " + f for f in forms],
+        "__mcd_details__": {f: numbers for f in forms},
+    }
+
+
 def harness(mode: str, stdin: str) -> None:
     if mode == "info":
         emit(
             HARNESS_RESULT,
             {
-                "selection": "postgres",
+                "selection": ",".join(SELECTION),
                 "core": ["http", "storage"],
-                "integrations": {
-                    "postgres": ["postgres", "redshift"],
-                    "mysql": ["mysql"],
-                },
+                "integrations": {k: v[0] for k, v in INTEGRATIONS.items()},
+                **json.loads(os.environ.get("FAKE_DOCKER_INFO", "{}")),
             },
         )
         return
     if mode == "logs":
-        emit(HARNESS_RESULT, {"log": f"agent log: connecting with {SECRET}\n"})
+        log = "agent log: connecting with " + " ".join(
+            f for value in WATCHED for f in echo_forms(value)
+        )
+        emit(HARNESS_RESULT, {"log": log})
         return
     request = json.loads(stdin)
     path = request["path"]
     if path == "/api/v1/test/health":
-        body = {
-            "version": "0.0.0-test",
+        body: dict = {
+            "version": json.loads(
+                os.environ.get("FAKE_DOCKER_HEALTH_VERSION", '"0.0.0-test"')
+            ),
             "build": "1",
             "platform_info": {
                 "custom_build": True,
-                "custom_build_integrations": ["postgres"],
+                "custom_build_integrations": sorted(SELECTION),
             },
-            "env": {"MCD_INTEGRATIONS": "postgres"},
+            "env": {"MCD_INTEGRATIONS": ",".join(SELECTION)},
             "warnings": [],
         }
-    elif "/mysql/" in path:
+        body.update(json.loads(os.environ.get("FAKE_DOCKER_HEALTH", "{}")))
+        if MODE == "health-empty":
+            body = {}
+    elif path.split("/")[-2] not in SERVED:
         body = {
-            "__mcd_error__": "mysql is not available in this agent image",
+            "__mcd_error__": "not available in this agent image",
             "__mcd_error_type__": "IntegrationNotAvailableError",
         }
+        if MODE == "refusal-succeeds":
+            body = {"__mcd_result__": {"ok": True}}
+    elif path.split("/")[-2] in ("bigquery", "looker"):
+        # Lazy clients: building one succeeds whatever the credentials; only an
+        # authenticated call (bigquery's projects().list) finds them wrong.
+        commands = json.dumps(request["body"]["operation"]["commands"])
+        if '"projects"' in commands and "FAKE_DOCKER_BQ_RESULT" in os.environ:
+            body = {"__mcd_result__": json.loads(os.environ["FAKE_DOCKER_BQ_RESULT"])}
+        elif '"projects"' in commands:
+            body = {
+                "__mcd_error__": "invalid_grant: Invalid grant: account not found",
+                "__mcd_error_type__": "RefreshError",
+            }
+        else:
+            body = {"__mcd_result__": {"ok": True}}
+    elif "FAKE_DOCKER_RESULT" in os.environ:
+        body = {"__mcd_result__": json.loads(os.environ["FAKE_DOCKER_RESULT"])}
+    elif MODE == "hostile":
+        body = hostile(request["body"]["credentials"])
+    elif MODE == "error-type-echo":  # an agent-chosen error type carrying the secret
+        secret = request["body"]["credentials"]["connect_args"]["password"]
+        body = {"__mcd_error__": "x", "__mcd_error_type__": str(secret)[:30]}
+    elif MODE == "plain-error":  # a stock agent's error: no error type
+        body = {"__mcd_error__": "something went wrong"}
+    elif MODE == "result-not-ok":
+        body = {"__mcd_result__": {"ok": False}}
+    elif MODE == "deep" and request["body"]["credentials"].get("deep"):
+        print(HARNESS_RESULT + "[" * 100000 + "]" * 100000)
+        return
     else:
         credentials = request["body"]["credentials"]
-        password = credentials["connect_args"]["password"]
         body = {
-            "__mcd_error__": f'connection failed: password "{password}" rejected',
+            "__mcd_error__": leak(credentials),
             "__mcd_error_type__": "OperationalError",
-            "__mcd_stack_trace__": [
-                f"  File x, in connect\n    dsn={json.dumps(credentials)}"
-            ],
+            "__mcd_stack_trace__": [f"  File x, in connect\n    {leak(credentials)}"],
         }
     emit(HARNESS_RESULT, {"status": 200, "json": body})
 
@@ -104,7 +219,7 @@ def main() -> int:
             f.write(
                 json.dumps([a if len(a) < 200 else "<script>" for a in args]) + "\n"
             )
-    if SECRET and any(SECRET in a for a in args):
+    if any(value in arg for value in WATCHED if len(value) > 4 for arg in args):
         print(
             "fake docker: a credential was passed on the command line", file=sys.stderr
         )
@@ -116,6 +231,12 @@ def main() -> int:
     if command in ("image", "rm", "network", "logs"):
         return 0
     if command == "run" and "-d" in args:
+        if MODE == "start-fails" and args[-1] == "serve":
+            print(
+                "docker: Error response from daemon: fake start failure",
+                file=sys.stderr,
+            )
+            return 125
         print("fakecontainer")
         return 0
     if "-c" in args:
@@ -130,8 +251,6 @@ def main() -> int:
     print(f"fake docker: unexpected call {args[:3]}", file=sys.stderr)
     return 1
 
-
-SECRET = os.environ.get("FAKE_DOCKER_SECRET", "")
 
 if __name__ == "__main__":
     sys.exit(main())

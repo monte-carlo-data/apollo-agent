@@ -24,6 +24,36 @@
           "password": {"$env": "ORDERS_MYSQL_PASSWORD"}
         }
       }
+    },
+    {
+      "name": "mssql",
+      "connection_type": "sql-server",
+      "credentials": {
+        "connect_args": {
+          "host": "mssql.example.com",
+          "port": 1433,
+          "user": "monte_carlo_readonly",
+          "password": {"$env": "MSSQL_PASSWORD"},
+          "trust_server_certificate": "no",
+          "encrypt": "yes",
+          "login_timeout": 15
+        }
+      }
+    },
+    {
+      "name": "bq",
+      "connection_type": "bigquery",
+      "credentials": {
+        "connect_args": {
+          "type": "service_account",
+          "project_id": "example-project",
+          "private_key_id": {"$env": "BQ_PRIVATE_KEY_ID"},
+          "private_key": {"$file": "bq-private-key.pem"},
+          "client_email": "monte-carlo@example-project.iam.gserviceaccount.com",
+          "client_id": {"$env": "BQ_CLIENT_ID"},
+          "token_uri": "https://oauth2.googleapis.com/token"
+        }
+      }
     }
   ]
 }

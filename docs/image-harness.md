@@ -2,9 +2,9 @@
 
 If you build your own agent image ([custom-images.md](custom-images.md)), the image harness
 answers "will this image work for my integrations?" on your own machine or CI, before you
-deploy it. It needs Docker and Python 3.9 or later, nothing else: no Monte Carlo account, no
-API key, no packages to install, no network access except to the data sources you ask it to
-test. It works the same on a full image.
+deploy it. It needs Docker and Python 3.11 or later (on an older Python it says so and stops),
+nothing else: no Monte Carlo account, no API key, no packages to install, no network access
+except to the data sources you ask it to test. It works the same on a full image.
 
 It runs two kinds of checks:
 
@@ -46,7 +46,7 @@ PASS  image.ldd: ldd: 97 shared objects resolve (/usr/bin/ldd)
 PASS  image.health: generic entrypoint health: HTTP 200, version 1.15.6,4242; aws_proxied entrypoint health: HTTP 200, version 1.15.6,4242
 PASS  agent.health: agent 1.15.6 (build 4242) answered health in 1s
 PASS  agent.selection: the image serves mysql, postgres
-PASS  agent.refusal: s3 (aws-services, left out) is refused with IntegrationNotAvailableError
+PASS  agent.refusal: every left-out integration is refused with IntegrationNotAvailableError: aws-services, bigquery, ... , trino
 ==> PASS: 7 passed, 0 warnings, 0 failed, 0 skipped
 ```
 
@@ -81,16 +81,27 @@ python3 scripts/harness/check_agent_image.py --image my-agent:generic --target g
 ```
 
 ```
-PASS  connection.warehouse: postgres: connected in 0.4s
+PASS  connection.warehouse: postgres: connected and authenticated in 0.4s
 ```
 
-A wrong password, an unreachable host or an integration the image was built without fail with
-the agent's own error:
+A wrong password, an unreachable host or an integration the image was built without fail. The
+harness says what kind of failure it was, in its own words, plus the error type when the agent
+reports one of the types it is known to use:
 
 ```
-FAIL  connection.warehouse: postgres: Error: connection to server at "db.example.com" (10.0.0.12), port 5432 failed: FATAL:  password authentication failed for user "monte_carlo_readonly"
-FAIL  connection.sales: snowflake: IntegrationNotAvailableError (the image was built without snowflake): This agent image was built without snowflake, so it cannot serve connection type snowflake. Build the agent image with snowflake included to use it.
+FAIL  connection.warehouse: postgres: authentication rejected
+FAIL  connection.sales: snowflake: the image was built without snowflake (IntegrationNotAvailableError)
 ```
+
+The categories are: authentication rejected, host unreachable or no answer in time, TLS or
+certificate problem, driver or native library missing, integration not built into this image,
+permission denied, and other error. The harness picks one from the error type the agent
+reports when that decides it, and otherwise from the agent's error text, read in memory and
+never printed. Words that text happens to echo can steer the category (a database named
+`timeout_db` may read as "no answer in time"); use `--show-agent-errors` to see the text. The
+harness doesn't print that text by default: it can contain your credentials in forms no redaction can
+recognise (see "How your credentials are handled"). To see it, run again with
+`--show-agent-errors`: it goes to stderr only, never to the JSON result.
 
 ## Options
 
@@ -100,12 +111,13 @@ FAIL  connection.sales: snowflake: IntegrationNotAvailableError (the image was b
 | `--target` | The Dockerfile target it was built from: `generic`, `aws_proxied`, `cloudrun`, `lambda` or `azure`. Required. |
 | `--integrations` | The integrations you built it with, as you passed them to `MCD_INTEGRATIONS` (`all` for a full image). The check fails when the image serves anything else. Without it, the harness reports what the image serves. |
 | `--connections` | A connections file (below). Without it, only static checks run and the container has no network at all. |
-| `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. |
+| `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. `host` is refused: it would expose the agent's unauthenticated endpoint on your machine. |
 | `--json` | Write the result as JSON to this file. |
 | `--timeout` | Seconds to wait for each connection check (default 120). |
 | `--skip-image-checks` | Skip the image contract checks (driver imports, native libraries, entry point) and run only the agent checks. |
 | `--azure-functions-host` | `azure` images only: also start the Azure Functions host (see "What each target covers"). |
-| `--verbose` | Also show the Docker commands, the image checks' output and the agent's log, redacted. |
+| `--show-agent-errors` | Also print the agent's and drivers' own error text and the agent's log, to stderr only (never to `--json`), after a warning. Known secrets are redacted, best-effort: read it before sharing it. |
+| `--verbose` | Also show the Docker commands and the image checks' output. |
 
 `make harness` takes the same as variables: `IMAGE`, `TARGET`, `INTEGRATIONS`, `CONNECTIONS`, and
 any other option in `HARNESS_ARGS` (for example `HARNESS_ARGS="--network my-net --json result.json"`).
@@ -122,7 +134,7 @@ JSON, with one entry per connection:
 |---|---|
 | `name` | A label for the output and the JSON result. Optional; defaults to `<connection_type>-<n>`. |
 | `connection_type` | The agent's connection type, for example `postgres`, `redshift`, `mysql`, `snowflake`, `sql-server`, `bigquery`, `databricks`. The types each integration serves are in `apollo/integrations/integrations.toml`. |
-| `credentials` | The connection's credentials, in the shape the agent receives them for that connection type. The fields each type accepts are in the credential schema of `apollo/integrations/ctp/defaults/<type>.py`; for databases they usually sit under `connect_args`. |
+| `credentials` | The connection's credentials, in the shape the agent receives them for that connection type; for databases they usually sit under `connect_args`. [`connections.example.json`](../scripts/harness/connections.example.json) has entries for `postgres`, `mysql`, `sql-server` and `bigquery`. For other types, the fields are in the field map of `apollo/integrations/ctp/defaults/<type>.py` (the keys the agent reads from `connect_args`, not the driver's own connection-string keys: for `sql-server` that is `host`, `port`, `user`, `password`, not `SERVER` or `UID`). |
 
 Any value in `credentials` can be read from elsewhere instead of written in the file:
 
@@ -130,39 +142,133 @@ Any value in `credentials` can be read from elsewhere instead of written in the 
 - `{"$file": "path"}`: the content of a file, for example a private key (a relative path is
   relative to the connections file).
 
+SQL Server and BigQuery entries (fake values; the secrets come from the environment or a file):
+
+```json
+{
+  "name": "mssql",
+  "connection_type": "sql-server",
+  "credentials": {
+    "connect_args": {
+      "host": "mssql.example.com",
+      "port": 1433,
+      "user": "monte_carlo_readonly",
+      "password": {"$env": "MSSQL_PASSWORD"},
+      "trust_server_certificate": "no",
+      "encrypt": "yes",
+      "login_timeout": 15
+    }
+  }
+},
+{
+  "name": "bq",
+  "connection_type": "bigquery",
+  "credentials": {
+    "connect_args": {
+      "type": "service_account",
+      "project_id": "example-project",
+      "private_key_id": {"$env": "BQ_PRIVATE_KEY_ID"},
+      "private_key": {"$file": "bq-private-key.pem"},
+      "client_email": "monte-carlo@example-project.iam.gserviceaccount.com",
+      "client_id": {"$env": "BQ_CLIENT_ID"},
+      "token_uri": "https://oauth2.googleapis.com/token"
+    }
+  }
+}
+```
+
+For BigQuery, `connect_args` holds the fields of the service account's JSON key file.
+
 ## How your credentials are handled
 
-- They are read from the connections file, the environment variables and the files it names, on
-  your machine, and kept in memory only. The harness writes nothing to disk except the JSON
-  result you ask for, which is redacted.
-- They are sent only to the agent container the harness starts on your machine, on the standard
-  input of `docker exec`, never on a command line. The agent calls your data source from that
-  container. Nothing is sent to Monte Carlo or anyone else.
-- The agent's HTTP endpoint used for the checks has no authentication, so it listens only on
-  the container's own loopback interface: no port is published, not even on your machine. The
-  container is removed when the harness ends, Docker keeps no log of it (`--log-driver none`),
-  and the agent's own log lives in memory inside it.
-- Every value read with `$env` or `$file`, and every other value in `credentials` except
-  `host`, `port`, `user`, `username`, `db`, `dbname`, `database`, `schema`, `warehouse`, `account`,
-  `role`, `region` and a few similar non-secret fields, is treated as a secret: it is replaced
-  with `[REDACTED]` in everything the harness prints or writes, including the agent's errors, the
-  JSON result and `--verbose` output (also in JSON-escaped and URL-encoded form). A secret
-  shorter than 4 characters can't be redacted reliably, so the harness refuses to run with one.
-  Numbers under those keys (a numeric password) are redacted too when they have 4 digits or
-  more; shorter numbers, such as timeouts, are shown.
+- **On your machine.** The harness reads them from the connections file, the environment
+  variables and the files it names, and holds them in memory. It writes no file except the JSON
+  result you ask for, which holds no agent text.
+- **To the container only.** They are sent only to the agent container the harness starts on
+  your machine, on the standard input of `docker exec`, never on a command line or in the
+  container's environment. The agent calls your data source from that container. Nothing is
+  sent to Monte Carlo or anyone else.
+- **Inside the container.** The agent's HTTP endpoint used for the checks has no
+  authentication, so it listens only on the container's own loopback interface: no port is
+  published. `--network host` is refused for that reason. Docker keeps no log of the container
+  (`--log-driver none`). Its `/tmp` is in memory (tmpfs): that is where the agent writes the
+  temporary files some clients need (a CA certificate, a private key) and where its log goes.
+  Anything the agent wrote elsewhere stays in the container's own file system until the
+  container is removed, which the harness does when it ends (also on Ctrl-C or when a CI job is
+  cancelled). If the harness is killed outright, the agent stops by itself after the longest the
+  run could take, and Docker removes the container.
+- **What is printed by default.** The harness prints, and writes to `--json`, only its own
+  words and facts it parsed: check statuses, connection names (your labels, as written) and
+  types, integration names, elapsed times and, for a failed connection, a failure category and
+  an error type from the fixed set the agent uses (any other value is shown as `other`). From the
+  agent's health answer, which it reads before any credential is sent, it also shows the version,
+  build, selection and warnings as the agent reports them, each on one line, with characters
+  that aren't printable replaced by `?` and long values shortened. It never prints the agent's or a
+  driver's text after credentials are sent (error messages, stack traces, logs, results): a
+  driver can echo a credential decoded, re-encoded or in pieces, and no pattern-matching can
+  recognise every form. This is the guarantee: by default no credential reaches the output,
+  because no text that could contain one is printed. Nothing printed by default goes through
+  redaction, so a password equal to a word the harness prints (`postgres`, `PASS`) changes
+  nothing in the output.
+- **Which values are secrets.** Decided by key. Values under these keys are connection
+  settings, not secrets, and may appear in output (for example in a failure the agent reports,
+  with `--show-agent-errors`): `host`, `hostname`, `server`, `port`, `account`, `region`,
+  `location`, `project_id`, `project`, `http_path`, `catalog`, `db`, `dbname`, `database`,
+  `schema`, `warehouse`, `user`, `username`, `uid`, `role`, `driver`, `protocol`,
+  `authenticator`, `sslmode`, `ssl`, `use_ssl`, `tls`, `encrypt`, `trust_server_certificate`,
+  `verify`, `verify_ssl`, `autocommit`, `keepalives`, `keepalives_count`, `application_name`,
+  `type`, and keys ending in `timeout`, `seconds`, `retries`, `interval` or `idle`. Keys are
+  compared without case, `_`, `-` or `.`, so `TrustServerCertificate` is
+  `trust_server_certificate`. A value under one of these keys that embeds a credential (a URL
+  with a password, or a `PWD=...` / `password=...` part) is refused: put the secret under its own
+  key, or read the whole value with `$env`. Every other value is a secret (strings and numbers; `true`, `false`
+  and `null` are not), and so is every value read with `$env` or `$file`, whatever its key. A
+  secret shorter than 4 characters can't be redacted reliably, so the harness refuses to run
+  with one: a short value under a key not listed above (`"pin": 12`) is refused, while
+  `"encrypt": "no"` is fine; for a flag under an unlisted key, use a JSON `true` or `false`.
+- **With `--show-agent-errors` (best-effort).** The agent's text is printed to stderr only,
+  after a warning, never to stdout or the JSON result. Known secrets are replaced with
+  `[REDACTED]`, matched without case, raw and in common encodings, as is what a value you
+  configured encoded (base64, URL-encoded, with `\n` escapes) decodes to. That is best-effort:
+  a driver that echoes a credential transformed some other way (hashed, wrapped, partly, mixed
+  with other text and encoded) would not be recognised. Read that output before sharing it, and
+  don't paste it in public places.
+- **Configuration errors** name the file, the connection and the key, never a value. A `$env`
+  value that is not a variable name (a secret pasted where its name belongs) is reported
+  without showing it.
 - Prefer `$env` or `$file` over writing secrets in the connections file.
 
 ## What a connection check proves, and the permissions it needs
 
 The connection check sends the agent the same no-op operation that starts Monte Carlo's
-connection validation. The agent builds its client for the connection type with your
-credentials. For database drivers that opens a connection and authenticates; no query runs.
-So the check proves the image's driver works and that your network, host, port, TLS settings and
-credentials are right. The only permission it needs is the right to connect and log in (for
-example `CONNECT` on a Postgres database, which every role has by default; for MySQL, if you set
-a default database with `db`, at least one privilege on it). For integrations whose client
-connects lazily (some REST APIs), creating the client may not reach the service, and the check
-only proves the image can build it.
+connection validation: the agent builds its client for the connection type with your
+credentials. What that proves depends on the type:
+
+- **Connected and authenticated (`pass`).** These clients log in when they are built, so wrong
+  credentials fail the check: `snowflake`, `databricks`, `postgres`, `redshift`, `sql-server`,
+  `azure-sql-database`, `azure-dedicated-sql-pool`, `microsoft-fabric`, `oracle`, `db2`,
+  `teradata`, `sap-hana`, `motherduck`, `mysql`, `clickhouse`, `salesforce-crm`, `informatica`,
+  `informatica-v2`, `mulesoft`; except when the credentials carry a ready-made session or token
+  that these clients use without logging in (`session_id` for `salesforce-crm`, `informatica`
+  and `informatica-v2`, `token` for `mulesoft`), which gives `warn`. The check proves the image's driver works and that your network,
+  host, port, TLS settings and credentials are right. No query runs; the only permission it
+  needs is the right to connect and log in (for example `CONNECT` on a Postgres database, which
+  every role has by default; for MySQL, if you set a default database with `db`, at least one
+  privilege on it).
+- **Verified with an authenticated call (`pass`).** `bigquery` builds its client without
+  authenticating, so the harness also lists at most one project the credentials can see
+  (`projects.list`, which needs no permission beyond being authenticated; an empty list is
+  fine). It passes only on a project list (`"kind": "bigquery#projectList"`); an empty or
+  error-shaped answer fails. Wrong credentials fail with Google's error (`invalid_grant`). It can also fail with
+  `accessNotConfigured` when the BigQuery API is disabled on the service account's project.
+- **Client built, credentials not verified (`warn`).** Every other type, including
+  `gcp-dataform`, `databricks-rest`, `hive`, `starburst-galaxy`, `starburst-enterprise`,
+  `presto`, `dremio`, `salesforce-data-cloud`, the AWS services (`s3`, `glue`, `athena`,
+  `msk-connect`, `msk-kafka`), `looker`, `git`, `tableau`, `power-bi`, `azure-data-factory`,
+  `fivetran`, `mcp` and `http`: their clients authenticate on their first real call (or, for
+  some, only with some options), which the harness doesn't make. The check proves the image can
+  build the client with your credentials; wrong credentials would only show once Monte Carlo
+  uses the connection.
 
 It does not check the read permissions Monte Carlo's collection needs (metadata, query history),
 nor anything that runs through Monte Carlo. Monte Carlo's own connection validation does, once
@@ -206,7 +312,7 @@ have: put the credentials themselves in the connections file to test the connect
   "checks": [
     {"id": "image.imports", "kind": "static", "status": "pass", "summary": "..."},
     {"id": "agent.selection", "kind": "static", "status": "pass", "summary": "the image serves mysql, postgres", "integrations": ["mysql", "postgres"]},
-    {"id": "connection.warehouse", "kind": "connection", "status": "fail", "summary": "postgres: Error: ...", "details": "...", "connection": "warehouse", "connection_type": "postgres", "integration": "postgres", "error_type": "Error"}
+    {"id": "connection.warehouse", "kind": "connection", "status": "fail", "summary": "postgres: authentication rejected", "connection": "warehouse", "connection_type": "postgres", "integration": "postgres", "category": "authentication", "error_type": null}
   ]
 }
 ```
@@ -215,8 +321,27 @@ have: put the credentials themselves in the connections file to test the connect
 - `checks[].status`: `pass`, `warn` (worth reading, doesn't fail the run: for example an agent
   version that does not report `custom_build` yet), `fail` or `skip` (not applicable, for
   example the refusal check on a full image).
+- `checks[].category` and `checks[].error_type` (failed connection checks): the failure
+  category (`authentication`, `network`, `tls`, `driver`, `not_built`, `permission`, `other`)
+  and the error type the agent reported: one of the agent's known types, `other`, or `null`
+  when it reported none. There is no agent text in the result after credentials are sent; the
+  `agent` block holds the version, build, selection and warnings from the health answer, read
+  before any credential is sent.
 - `checks[].id`: `image.<check>` (contract checks), `agent.health`, `agent.selection`,
-  `agent.refusal`, `connection.<name>`.
+  `agent.refusal` (one request per integration the image left out), `connection.<name>`
+  (`connection.<name>.<n>` when two names would be alike once redacted), and `harness` when the
+  harness itself failed. A health answer or manifest of an unexpected shape (warnings that aren't
+  a list of strings, a selection that isn't a string) fails `agent.selection` with category
+  `other`, and the run goes on. Numbers that JSON can't hold (NaN, Infinity) are written as
+  strings, and long summaries, detail lines and lists are shortened.
+
+## Agent versions
+
+The harness checks images built from agent versions that support `MCD_INTEGRATIONS` (they have
+`apollo/integrations/integrations.toml`). Versions from before custom-build reporting answer
+health without `platform_info.custom_build`: the selection check then gives a `warn` and reads
+the selection from `MCD_INTEGRATIONS` only. Newer versions report `custom_build` and
+`custom_build_integrations`, and the harness checks they match.
 - `agent`: what the agent reported in its health response; fields it doesn't report are `null`.
 - `schema_version` changes only when a field changes meaning or is removed.
 
