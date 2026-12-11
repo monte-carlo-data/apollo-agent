@@ -127,7 +127,9 @@ is at least `require` (`verify-ca` / `verify-full` are kept). The host check is 
 client, the token is minted at CTP time here: the audience is fixed and known then, and the token
 only has to last for login (psycopg2 connects in the proxy client's constructor and Azure checks the
 token only at login). Power BI / ADF pick the audience per request, and their clients make many
-requests over a long time.
+requests over a long time. Managed identity works only with the default Postgres CTP: a custom
+`ctp_config` replaces its steps, so the token is never fetched and the mapper fails for the missing
+password. The data-collector refuses managed identity on a connection with a custom `ctp_config`.
 
 ## Security note
 
