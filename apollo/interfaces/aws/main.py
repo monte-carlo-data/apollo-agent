@@ -1,7 +1,7 @@
 import logging
 import os
 import sys
-from typing import Tuple, Dict, Optional, cast, Callable, Union
+from typing import Any, Tuple, Dict, Optional, cast, Callable, Union
 
 from flask import request
 
@@ -101,8 +101,8 @@ def _perform_aws_operation(
 
 
 def _read_log_source(
-    request_dict: Dict, trace_id: Optional[str]
-) -> Tuple[Optional[str], Optional[AgentResponse]]:
+    request_dict: dict[str, Any], trace_id: str | None
+) -> tuple[str | None, AgentResponse | None]:
     """
     Returns the validated "source" request parameter (default "agent"), or a 400 response
     if it is not an allow-listed source.
@@ -110,6 +110,10 @@ def _read_log_source(
     try:
         return validate_log_source(request_dict.get("source")), None
     except UnknownLogSourceError as exc:
+        logger.warning(
+            "Rejected AWS logs request with invalid source",
+            extra={"source": request_dict.get("source"), "mcd_trace_id": trace_id},
+        )
         return None, AgentUtils.agent_response_for_error(
             str(exc), status_code=400, trace_id=trace_id
         )
