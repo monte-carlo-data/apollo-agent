@@ -84,13 +84,21 @@ python3 scripts/harness/check_agent_image.py --image my-agent:generic --target g
 PASS  connection.warehouse: postgres: connected and authenticated in 0.4s
 ```
 
-A wrong password, an unreachable host or an integration the image was built without fail with
-the agent's own error:
+A wrong password, an unreachable host or an integration the image was built without fail. The
+harness says what kind of failure it was, in its own words, and the exception class the agent
+reported:
 
 ```
-FAIL  connection.warehouse: postgres: Error: connection to server at "db.example.com" (10.0.0.12), port 5432 failed: FATAL:  password authentication failed for user "monte_carlo_readonly"
-FAIL  connection.sales: snowflake: IntegrationNotAvailableError (the image was built without snowflake): This agent image was built without snowflake, so it cannot serve connection type snowflake. Build the agent image with snowflake included to use it.
+FAIL  connection.warehouse: postgres: authentication rejected (OperationalError)
+FAIL  connection.sales: snowflake: the image was built without snowflake (IntegrationNotAvailableError)
 ```
+
+The categories are: authentication rejected, host unreachable or no answer in time, TLS or
+certificate problem, driver or native library missing, integration not built into this image,
+permission denied, and other error. The harness picks one from the agent's error text in
+memory, but doesn't print that text: it can contain your credentials in forms no redaction can
+recognise (see "How your credentials are handled"). To see it, run again with
+`--show-agent-errors`: it goes to stderr only, never to the JSON result.
 
 ## Options
 
@@ -105,7 +113,8 @@ FAIL  connection.sales: snowflake: IntegrationNotAvailableError (the image was b
 | `--timeout` | Seconds to wait for each connection check (default 120). |
 | `--skip-image-checks` | Skip the image contract checks (driver imports, native libraries, entry point) and run only the agent checks. |
 | `--azure-functions-host` | `azure` images only: also start the Azure Functions host (see "What each target covers"). |
-| `--verbose` | Also show the Docker commands, the image checks' output and the agent's log, redacted. |
+| `--show-agent-errors` | Also print the agent's and drivers' own error text and the agent's log, to stderr only (never to `--json`), after a warning. Known secrets are redacted, best-effort: read it before sharing it. |
+| `--verbose` | Also show the Docker commands and the image checks' output. |
 
 `make harness` takes the same as variables: `IMAGE`, `TARGET`, `INTEGRATIONS`, `CONNECTIONS`, and
 any other option in `HARNESS_ARGS` (for example `HARNESS_ARGS="--network my-net --json result.json"`).
@@ -171,7 +180,7 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
 
 - **On your machine.** The harness reads them from the connections file, the environment
   variables and the files it names, and holds them in memory. It writes no file except the JSON
-  result you ask for, which is redacted.
+  result you ask for, which holds no agent text.
 - **To the container only.** They are sent only to the agent container the harness starts on
   your machine, on the standard input of `docker exec`, never on a command line or in the
   container's environment. The agent calls your data source from that container. Nothing is
@@ -185,28 +194,38 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
   container is removed, which the harness does when it ends (also on Ctrl-C or when a CI job is
   cancelled). If the harness is killed outright, the agent stops by itself after the longest the
   run could take, and Docker removes the container.
-- **Redaction.** Which values are secrets is decided by their key. Values under these keys are
-  connection settings and are shown in output: `host`, `hostname`, `server`, `port`, `account`,
-  `region`, `location`, `project_id`, `project`, `http_path`, `catalog`, `db`, `dbname`,
-  `database`, `schema`, `warehouse`, `user`, `username`, `uid`, `role`, `driver`, `protocol`,
+- **What is printed by default.** The harness prints, and writes to `--json`, only its own
+  words and facts it parsed: check statuses, connection names and types, integration names,
+  versions, elapsed times and, for a failed connection, a failure category and the exception
+  class name. It never prints the agent's or a driver's text (error messages, stack traces,
+  logs, health payloads): a driver can echo a credential decoded, re-encoded or in pieces, and no
+  pattern-matching can recognise every form. This is the guarantee: by default no credential
+  reaches the output, because no text that could contain one is printed.
+- **Which values are secrets.** Decided by key. Values under these keys are connection
+  settings, not secrets, and may appear in output (for example in a failure the agent reports,
+  with `--show-agent-errors`): `host`, `hostname`, `server`, `port`, `account`, `region`,
+  `location`, `project_id`, `project`, `http_path`, `catalog`, `db`, `dbname`, `database`,
+  `schema`, `warehouse`, `user`, `username`, `uid`, `role`, `driver`, `protocol`,
   `authenticator`, `sslmode`, `ssl`, `use_ssl`, `tls`, `encrypt`, `trust_server_certificate`,
   `verify`, `verify_ssl`, `autocommit`, `keepalives`, `keepalives_count`, `application_name`,
-  `type`, and keys ending in `timeout`, `seconds`, `retries`, `interval` or `idle`. Keys are compared
-  without case, `_`, `-` or `.`, so `TrustServerCertificate` is `trust_server_certificate`.
-  Every other value is a secret (strings and numbers; `true`, `false` and `null` are not), and
-  so is every value read with `$env` or `$file`, whatever its key. Each secret is replaced with
-  `[REDACTED]` in everything the harness prints or writes, including the agent's errors, the
-  JSON result and `--verbose` output. It is matched as is and JSON-escaped, as a Python string,
-  URL-encoded and base64-encoded; so are each line of a multi-line value (a private key), the
-  values inside a connection string (`PWD=...`), the password of a URL and the fields of a JSON
-  value. Redaction happens before any text is cut to fit a line. A secret shorter than 4
-  characters can't be redacted reliably, so the harness refuses to run with one: a short value
-  under a key not listed above (`"pin": 12`) is refused, while `"encrypt": "no"` is fine; for a
-  flag under an unlisted key, use a JSON `true` or `false`.
-- **What redaction can't guarantee.** It can only find what it knows: a driver that echoes your
-  credential transformed in some other way (hashed, re-encoded, combined with other text and
-  encoded, or partly) would not be recognised. Read the output before sharing it, and don't
-  paste it in public places.
+  `type`, and keys ending in `timeout`, `seconds`, `retries`, `interval` or `idle`. Keys are
+  compared without case, `_`, `-` or `.`, so `TrustServerCertificate` is
+  `trust_server_certificate`. Don't put a secret under one of these keys (a URL with a password
+  in `host`, for example). Every other value is a secret (strings and numbers; `true`, `false`
+  and `null` are not), and so is every value read with `$env` or `$file`, whatever its key. A
+  secret shorter than 4 characters can't be redacted reliably, so the harness refuses to run
+  with one: a short value under a key not listed above (`"pin": 12`) is refused, while
+  `"encrypt": "no"` is fine; for a flag under an unlisted key, use a JSON `true` or `false`.
+- **With `--show-agent-errors` (best-effort).** The agent's text is printed to stderr only,
+  after a warning, never to stdout or the JSON result. Known secrets are replaced with
+  `[REDACTED]`, matched without case, raw and in common encodings, as is what a value you
+  configured encoded (base64, URL-encoded, with `\n` escapes) decodes to. That is best-effort:
+  a driver that echoes a credential transformed some other way (hashed, wrapped, partly, mixed
+  with other text and encoded) would not be recognised. Read that output before sharing it, and
+  don't paste it in public places.
+- **Configuration errors** name the file, the connection and the key, never a value. A `$env`
+  value that is not a variable name (a secret pasted where its name belongs) is reported
+  without showing it.
 - Prefer `$env` or `$file` over writing secrets in the connections file.
 
 ## What a connection check proves, and the permissions it needs
@@ -281,7 +300,7 @@ have: put the credentials themselves in the connections file to test the connect
   "checks": [
     {"id": "image.imports", "kind": "static", "status": "pass", "summary": "..."},
     {"id": "agent.selection", "kind": "static", "status": "pass", "summary": "the image serves mysql, postgres", "integrations": ["mysql", "postgres"]},
-    {"id": "connection.warehouse", "kind": "connection", "status": "fail", "summary": "postgres: Error: ...", "details": "...", "connection": "warehouse", "connection_type": "postgres", "integration": "postgres", "error_type": "Error"}
+    {"id": "connection.warehouse", "kind": "connection", "status": "fail", "summary": "postgres: authentication rejected (OperationalError)", "connection": "warehouse", "connection_type": "postgres", "integration": "postgres", "category": "authentication", "error_type": "OperationalError"}
   ]
 }
 ```
@@ -290,6 +309,9 @@ have: put the credentials themselves in the connections file to test the connect
 - `checks[].status`: `pass`, `warn` (worth reading, doesn't fail the run: for example an agent
   version that does not report `custom_build` yet), `fail` or `skip` (not applicable, for
   example the refusal check on a full image).
+- `checks[].category` and `checks[].error_type` (failed connection checks): the failure
+  category (`authentication`, `network`, `tls`, `driver`, `not_built`, `permission`, `other`)
+  and the exception class the agent reported. There is no agent text in the result.
 - `checks[].id`: `image.<check>` (contract checks), `agent.health`, `agent.selection`,
   `agent.refusal` (one request per integration the image left out), `connection.<name>`
   (`connection.<name>.<n>` when two names would be alike once redacted), and `harness` when the

@@ -72,16 +72,23 @@ def test_redactor_replaces_every_form():
     assert redacted.count("[REDACTED]") == 5
 
 
-def test_output_redacts_stdout_and_stderr_and_debug():
+def test_output_redacts_debug_and_agent_text_and_hides_agent_text_by_default():
     redact = harness.Redactor()
     redact.add(SECRET)
     stdout, stderr = io.StringIO(), io.StringIO()
     out = harness.Output(redact, stdout, stderr, verbose=True)
-    out.print(f"a {SECRET}")
-    out.error(f"b {SECRET}")
     out.debug(f"c {SECRET}")
+    out.agent_text("x", f"d {SECRET}")  # not asked for: not printed at all
     assert SECRET not in stdout.getvalue() + stderr.getvalue()
     assert "debug: c [REDACTED]" in stderr.getvalue()
+    assert "d " not in stderr.getvalue()
+    shown = harness.Output(
+        redact, stdout, stderr, verbose=False, show_agent_errors=True
+    )
+    shown.agent_text("x", f"line one\ne {SECRET}")
+    assert "agent: x: e [REDACTED]" in stderr.getvalue()
+    assert "best-effort" in stderr.getvalue()
+    assert stdout.getvalue() == ""
 
 
 # -- connections file --------------------------------------------------------------------------
@@ -117,7 +124,7 @@ def test_literal_values_under_unknown_keys_are_secret(tmp_path):
 @pytest.mark.parametrize(
     "entries, message",
     [
-        ([pg_entry({"$env": "MISSING"})], "environment variable 'MISSING' is not set"),
+        ([pg_entry({"$env": "MISSING"})], "environment variable MISSING is not set"),
         ([pg_entry("abc")], "shorter than 4 characters"),
         ([{**pg_entry("fake-password"), "connection_type": "../x"}], "connection_type"),
         ([pg_entry("fake-password"), pg_entry("fake-password")], "duplicate name"),
@@ -150,7 +157,7 @@ def test_agent_error():
     assert harness.agent_error(err) == ("X", "boom")
     assert harness.agent_error({"status": 500, "text": "oops"})[0] == "HTTPError"
     assert harness.agent_error({"error": "gone"}) == ("HarnessError", "gone")
-    assert harness.agent_error({"status": 200, "json": {"__mcd_result__": 1}})[0] == (
+    assert harness.agent_error({"status": 200, "json": {"other": 1}})[0] == (
         "UnexpectedResult"
     )
 
@@ -179,6 +186,7 @@ def run_harness(
     env: dict | None = None,
     secrets: list | None = None,
     mode: str = "",
+    selection: str = "",
 ):
     bin_dir = tmp_path.parent / f"{tmp_path.name}-bin"
     bin_dir.mkdir(exist_ok=True)
@@ -194,6 +202,7 @@ def run_harness(
         "FAKE_DOCKER_SECRETS": json.dumps(secrets or [SECRET]),
         "FAKE_DOCKER_CALLS": str(calls),
         "FAKE_DOCKER_MODE": mode,
+        **({"FAKE_DOCKER_SELECTION": selection} if selection else {}),
         **(env or {}),
     }
     proc = subprocess.run(
@@ -274,15 +283,22 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
         "--json",
         "result.json",
         "--verbose",
+        "--show-agent-errors",
         env={"LONG_TOKEN": long_token, "QUOTED": quoted},
         secrets=secrets,
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "[REDACTED]" in proc.stdout
-    assert "[REDACTED]" in proc.stderr  # the agent log, shown with --verbose
+    assert "[REDACTED]" in proc.stderr  # the agent's text, shown on request
+    assert "agent: " not in proc.stdout
     written = {p: p.read_text(errors="replace") for p in work.rglob("*") if p.is_file()}
     assert list(written) == [work / "result.json"]
     for secret in secrets:
+        if secret in (
+            "true",
+            "fail",
+        ):  # also the harness's own words; no agent text below
+            assert "connection failed" not in proc.stdout
+            continue
         for form in encoded_forms(secret):
             assert form not in proc.stdout, (secret[:8], form[:8])
             assert form not in proc.stderr, (secret[:8], form[:8])
@@ -319,7 +335,8 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
     assert conn["kind"] == "connection"
     assert conn["error_type"] == "OperationalError"
     assert conn["integration"] == "postgres"
-    assert "[REDACTED]" in conn["summary"]
+    assert conn["summary"] == "postgres: other error (OperationalError)"
+    assert conn["category"] == "other"
     # credentials travel on stdin of `docker exec -i`, and the container has the network
     assert any(c[:2] == ["exec", "-i"] and c[-1] == "request" for c in calls)
     serve = next(c for c in calls if c[-1] == "serve")
@@ -631,8 +648,10 @@ def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
         env={"FAKE_DOCKER_SELECTION": "bigquery,looker"},
     )
     # bigquery: an authenticated call runs, and bad credentials fail it.
-    assert "FAIL  connection.bq: bigquery: " in proc.stdout
-    assert "invalid_grant" in proc.stdout
+    assert (
+        "FAIL  connection.bq: bigquery: authentication rejected (RefreshError)"
+        in proc.stdout
+    )
     # looker: building the client proves nothing about the credentials.
     assert (
         "WARN  connection.lk: looker: client built; credentials not verified"
@@ -694,3 +713,187 @@ def test_session_id_is_not_taken_as_authenticated():
         "salesforce-crm", {"connect_args": {"session_id": "fake-session"}}
     )
     assert not harness.verifies_on_build("informatica", {"session_id": "fake"})
+
+
+def _fake_module():
+    spec = importlib.util.spec_from_file_location("fake_docker_harness", FAKE_DOCKER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_default_mode_prints_no_agent_text_for_a_hostile_agent(tmp_path):
+    """The agent echoes every credential in every form it can think of: raw, decoded,
+    repr, JSON, URL-encoded both ways, base64 (with prefixes), hex, upper and lower case,
+    as dict keys and as numbers. In default mode none of it may reach any output."""
+    fake = _fake_module()
+    pem = fake_pem()
+    secrets = {
+        "S_PLAIN": "fake-pass-Alpha7",
+        "S_B64": base64.b64encode(b"fake-decoded-Bravo8").decode(),
+        "S_PCT": "fake%2Fpct%40Charlie9",
+        "S_ESC": "fake-line-one\\nfake-line-two",
+        "S_PEM": pem,
+        "S_LONG": "fake-long-" + "Lq3" * 140,
+        "S_POSTGRES": "postgres",
+        "S_MYSQL": "mysql",
+        "S_PASS": "PASS",
+        "S_TRUE": "true",
+    }
+    entries = [
+        {
+            "name": f"c{i}",
+            "connection_type": "postgres",
+            "credentials": {
+                "connect_args": {"host": "db.example.com", "password": {"$env": env}}
+            },
+        }
+        for i, env in enumerate(secrets)
+    ]
+    entries.append(
+        {
+            "name": "numeric",
+            "connection_type": "postgres",
+            "credentials": {"connect_args": {"password": 9876543210}},
+        }
+    )
+    private = tmp_path / "private"
+    private.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+    connections = write_connections(private / "c.json", entries)
+    proc, _ = run_harness(
+        work,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--connections",
+        str(connections),
+        "--json",
+        "r.json",
+        env=secrets,
+        # word-like ones are also integration names in the harness's own argv
+        secrets=[v for v in secrets.values() if v not in ("postgres", "mysql")]
+        + ["9876543210"],
+        mode="hostile",
+        selection="postgres",
+    )
+    files = {p.name: p.read_text() for p in work.rglob("*") if p.is_file()}
+    outputs = {"stdout": proc.stdout, "stderr": proc.stderr, **files}
+    words = {"postgres", "mysql", "PASS", "true"}
+    for value in [*secrets.values(), "9876543210"]:
+        if value in words:
+            continue
+        for form in fake.echo_forms(value):
+            if len(form) < 4:
+                continue
+            for where, text in outputs.items():
+                assert (
+                    form not in text
+                ), f"{value[:12]!r} leaked as {form[:24]!r} in {where}"
+        for line in value.splitlines():
+            if len(line) >= 4:
+                assert all(line not in text for text in outputs.values())
+    # No agent text at all, whatever the secret: the fake's marker never shows.
+    for where, text in outputs.items():
+        assert "hostile-echo" not in text, where
+    result = json.loads(files["r.json"])
+    statuses = {c["id"]: c["status"] for c in result["checks"]}
+    # Word-like passwords don't change what the harness reads from the agent.
+    assert statuses["agent.selection"] == "pass"
+    assert statuses["agent.refusal"] == "pass"
+    connection_checks = [c for c in result["checks"] if c["kind"] == "connection"]
+    assert len(connection_checks) == len(entries), [c["id"] for c in connection_checks]
+    assert all(c["status"] == "fail" for c in connection_checks)
+    assert all(c.get("category") in harness.CATEGORIES for c in connection_checks)
+    assert all(c.get("error_type") == "OperationalError" for c in connection_checks)
+    assert all("details" not in c for c in connection_checks)
+    assert result["counts"]["fail"] == len(entries)
+    assert result["result"] == "fail"
+    assert proc.returncode == 1
+
+
+def test_agent_errors_are_shown_only_on_request_and_only_on_stderr(tmp_path):
+    work = tmp_path / "w"
+    work.mkdir()
+    connections = write_connections(
+        tmp_path / "c.json", [pg_entry({"$env": "PG_PASSWORD"})]
+    )
+    args = ["--image", "x", "--target", "generic", "--connections", str(connections)]
+    proc, _ = run_harness(work, *args, "--json", "r.json", "--show-agent-errors")
+    assert "connection failed: password" in proc.stderr  # the agent's words, redacted
+    assert "redaction is best-effort" in proc.stderr
+    assert SECRET not in proc.stderr + proc.stdout
+    assert "connection failed" not in proc.stdout
+    assert "connection failed" not in (work / "r.json").read_text()
+
+
+@pytest.mark.parametrize(
+    "message, category",
+    [
+        ('FATAL:  password authentication failed for user "x"', "authentication"),
+        ("invalid_grant: Invalid grant: account not found", "authentication"),
+        ("Login failed for user 'sa'. (18456)", "authentication"),
+        ('could not translate host name "db" to address', "network"),
+        ("[HYT00] Login timeout expired", "network"),
+        ("SSL error: certificate verify failed", "tls"),
+        ("[IM002] Data source name not found", "driver"),
+        ("No module named 'oracledb'", "driver"),
+        ("permission denied for database x", "permission"),
+        (
+            'could not connect to server "tlsdb.example.com": Connection refused',
+            "network",
+        ),
+        ("[SSL: WRONG_VERSION_NUMBER] wrong version number", "tls"),
+        ("something else entirely", "other"),
+    ],
+)
+def test_failure_categories(message, category):
+    assert harness.failure_category("Error", message) == category
+
+
+def test_env_reference_that_is_not_a_variable_name_is_not_echoed(tmp_path):
+    entry = pg_entry({"$env": "fake pasted-secret value"})
+    path = write_connections(tmp_path / "c.json", [entry])
+    with pytest.raises(harness.ConfigError) as exc:
+        harness.load_connections(str(path), harness.Redactor(), {})
+    assert "pasted-secret" not in str(exc.value)
+    assert "not a variable name" in str(exc.value)
+
+
+def test_opt_in_agent_text_goes_to_stderr_redacted_best_effort(tmp_path):
+    fake = _fake_module()
+    secret = "fake-pass-Delta4"
+    work = tmp_path / "w"
+    work.mkdir()
+    connections = write_connections(
+        tmp_path / "c.json", [pg_entry({"$env": "S_PLAIN"})]
+    )
+    proc, _ = run_harness(
+        work,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--connections",
+        str(connections),
+        "--json",
+        "r.json",
+        "--show-agent-errors",
+        env={"S_PLAIN": secret},
+        secrets=[secret],
+        mode="hostile",
+    )
+    json_text = (work / "r.json").read_text()
+    # Guaranteed: the agent's text is on stderr only, after the warning, never in stdout
+    # or the JSON result.
+    assert "hostile-echo" in proc.stderr
+    assert proc.stderr.index("best-effort") < proc.stderr.index("hostile-echo")
+    assert "hostile-echo" not in proc.stdout + json_text
+    # Redacted on stderr: every form the doc lists for opt-in mode (the fake also tries
+    # others, which are best-effort).
+    for form in fake.echo_forms(secret):
+        assert form not in proc.stderr, form
+    assert proc.returncode == 1

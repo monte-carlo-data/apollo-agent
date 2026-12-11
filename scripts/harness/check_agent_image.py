@@ -185,6 +185,7 @@ def is_secret_key(key: str | None) -> bool:
 SECRET_PART_RE = re.compile(r"(?:^|[;&?\s])([A-Za-z_][\w.-]*)=([^;&\s]+)")
 URL_PASSWORD_RE = re.compile(r"://[^/:@\s]+:([^@/\s]+)@")
 MIN_SECRET_LENGTH = 4
+ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 REDACTED = "[REDACTED]"
 
 PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
@@ -197,27 +198,145 @@ class ConfigError(Exception):
     """A usage or configuration problem: exit status 2. Messages never carry secret values."""
 
 
+# -- failure categories ------------------------------------------------------------------------
+
+# What the harness says about a failed connection check, in its own words: the agent's error
+# text can carry the credentials in forms no redaction can know, so by default none of it is
+# shown (see --show-agent-errors). The category is derived from that text in memory.
+CATEGORIES = {
+    "not_built": "integration not built into this image",
+    "driver": "driver or native library missing",
+    "authentication": "authentication rejected",
+    "permission": "permission denied",
+    "tls": "TLS or certificate problem",
+    "network": "host unreachable or no answer in time",
+    "other": "other error",
+}
+CATEGORY_MARKERS = [  # first match wins; matched without case
+    (
+        "driver",
+        (
+            "no module named",
+            "modulenotfounderror",
+            "importerror",
+            "cannot open shared object",
+            "can't open lib",
+            "data source name not found",
+            "[im002]",
+            "[im003]",
+            "library not loaded",
+            "dpi-1047",
+        ),
+    ),
+    (
+        "authentication",
+        (
+            "authentication failed",
+            "login failed",
+            "invalid_grant",
+            "invalid_client",
+            "invalid username",
+            "incorrect username",
+            "access denied for user",
+            "invalid credentials",
+            "unauthorized",
+            "28p01",
+            "18456",
+        ),
+    ),
+    (
+        "permission",
+        (
+            "permission denied",
+            "insufficient privilege",
+            "not authorized",
+            "forbidden",
+            "accessnotconfigured",
+            "access denied",
+        ),
+    ),
+    (
+        "tls",
+        (
+            "certificate",
+            "ssl error",
+            "sslerror",
+            "ssl:",
+            "ssl routines",
+            "ssl connection",
+            "ssl handshake",
+            "tls handshake",
+            "wrong version number",
+        ),
+    ),
+    (
+        "network",
+        (
+            "timeout",
+            "timed out",
+            "could not connect",
+            "connection refused",
+            "connection reset",
+            "unreachable",
+            "could not translate host",
+            "name or service not known",
+            "nodename nor servname",
+            "getaddrinfo",
+            "no route to host",
+            "[hyt00]",
+            "[08001]",
+            "transporterror",
+            "unable to find the server",
+            "no answer within",
+        ),
+    ),
+]
+ERROR_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,79}$")
+
+
+def failure_category(error_type: str | None, message: str) -> str:
+    if error_type == INTEGRATION_NOT_AVAILABLE:
+        return "not_built"
+    text = f"{error_type or ''} {message}".lower()
+    for category, markers in CATEGORY_MARKERS:
+        if any(marker in text for marker in markers):
+            return category
+    return "other"
+
+
+def error_class(error_type: str | None) -> str | None:
+    """The exception class the agent reported, if it looks like one (never free text)."""
+    if error_type and ERROR_CLASS_RE.match(error_type):
+        return error_type
+    return None
+
+
 # -- redaction ---------------------------------------------------------------------------------
 
 
 class Redactor:
-    """Replaces every known secret in a text, in every form the harness knows of.
+    """Best-effort: replaces known secrets in text the user asked to see (--show-agent-errors,
+    --verbose) and, as a second line of defence, in what the harness writes itself.
 
-    A secret is expanded into pieces that may be echoed on their own: each line of a multi-line
-    value (a private key), the values of ``key=value`` pairs (connection strings), a URL's
-    password, and the leaves of a JSON value. Each piece is matched raw, JSON-escaped (once and
-    twice), as a Python repr, URL-encoded and base64-encoded. A secret transformed any other way
-    by a driver (hashed, re-encoded, partly echoed) can't be recognised.
+    A secret is expanded into pieces that may be echoed on their own (each line of a multi-line
+    value, the values of ``key=value`` pairs, a URL's password, the leaves of a JSON value, and
+    the decoded value of one that looks base64-, URL- or backslash-encoded), and each piece into
+    common encodings, matched without case. Text a driver transformed any other way is not
+    recognised: that is why the harness shows no agent text by default.
     """
 
     def __init__(self) -> None:
         self._forms: list[str] = []
+        self._pattern: re.Pattern[str] | None = None
 
     def add(self, secret: str) -> None:
         pieces = self._pieces(secret)
         forms = {form for piece in pieces for form in self._forms_of(piece)}
         forms = {form for form in forms if len(form) >= MIN_SECRET_LENGTH}
         self._forms = sorted(set(self._forms) | forms, key=len, reverse=True)
+        self._pattern = re.compile(
+            "|".join(re.escape(form) for form in self._forms), re.IGNORECASE
+        )
 
     @staticmethod
     def _pieces(secret: str) -> set[str]:
@@ -234,26 +353,38 @@ class Redactor:
         if isinstance(parsed, (dict, list)):
             for leaf in _leaves(parsed):
                 pieces |= Redactor._pieces(leaf)
+        elif isinstance(parsed, str):
+            pieces.add(parsed)
+        pieces |= _decoded(secret.strip())
         return {piece for piece in pieces if len(piece) >= MIN_SECRET_LENGTH}
 
     @staticmethod
     def _forms_of(piece: str) -> set[str]:
         raw = piece.encode("utf-8")
-        return {
+        forms = {
             piece,
             json.dumps(piece)[1:-1],
+            json.dumps(piece, ensure_ascii=False)[1:-1],
             json.dumps(json.dumps(piece))[1:-1],
             repr(piece)[1:-1],
+            repr(piece)[1:-1].replace("'", "\\'"),
+            urllib.parse.quote(piece),
             urllib.parse.quote(piece, safe=""),
             urllib.parse.quote_plus(piece),
-            base64.b64encode(raw).decode().rstrip("="),
-            base64.urlsafe_b64encode(raw).decode().rstrip("="),
+            raw.hex(),
         }
+        # base64 at each of the three alignments a prefix ("user:", "Basic ...") can give it;
+        # only the characters that depend on the piece alone.
+        for offset, start in ((0, 0), (1, 2), (2, 3)):
+            for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                encoded = encode(b"\0" * offset + raw).decode().rstrip("=")
+                forms.add(encoded[start:] if offset == 0 else encoded[start:-2])
+        return forms
 
     def __call__(self, text: str) -> str:
-        for form in self._forms:
-            text = text.replace(form, REDACTED)
-        return text
+        if self._pattern is None:
+            return text
+        return self._pattern.sub(REDACTED, text)
 
     def deep(self, value: Any) -> Any:
         """``value`` with every string value in it redacted; keys and structure unchanged.
@@ -269,6 +400,30 @@ class Redactor:
         return value
 
 
+def _decoded(value: str) -> set[str]:
+    """What a value configured in an encoded form decodes to: the agent may echo either."""
+    found: set[str] = set()
+    if re.fullmatch(r"[A-Za-z0-9+/_-]{8,}={0,2}", value):
+        try:
+            text = base64.b64decode(
+                value + "=" * (-len(value) % 4),
+                altchars=b"-_" if "-" in value else None,
+            ).decode("utf-8")
+            if text.isprintable() or "\n" in text:
+                found |= {text} | {line.strip() for line in text.splitlines()}
+        except ValueError:
+            pass
+    if "%" in value:
+        found.add(urllib.parse.unquote(value))
+    if "\\" in value:
+        try:
+            text = value.encode("latin-1", "backslashreplace").decode("unicode_escape")
+            found |= {text} | {line.strip() for line in text.splitlines()}
+        except (UnicodeDecodeError, ValueError):
+            pass
+    return found
+
+
 def _leaves(value: Any) -> list[str]:
     if isinstance(value, dict):
         return [leaf for v in value.values() for leaf in _leaves(v)]
@@ -280,30 +435,54 @@ def _leaves(value: Any) -> list[str]:
 
 
 class Output:
-    """The only way the harness writes text: every line goes through the redactor."""
+    """The only way the harness writes text.
+
+    By default it prints only its own words and facts it parsed (statuses, names, versions,
+    categories), never the agent's or a driver's text. That text is printed only with
+    --show-agent-errors, to stderr, redacted (best-effort) and after a warning.
+    """
 
     def __init__(
-        self, redact: Redactor, stdout: TextIO, stderr: TextIO, verbose: bool
+        self,
+        redact: Redactor,
+        stdout: TextIO,
+        stderr: TextIO,
+        verbose: bool,
+        show_agent_errors: bool = False,
     ) -> None:
         self.redact = redact
         self._stdout = stdout
         self._stderr = stderr
         self.verbose = verbose
+        self.show_agent_errors = show_agent_errors
+        self._warned = False
 
-    # Text is redacted where it enters the harness (agent responses, docker output, errors);
-    # these redact the whole text again, before any line is split off or cut.
     def print(self, text: str = "") -> None:
-        self._stdout.write(self.redact(text) + "\n")
+        self._stdout.write(text + "\n")
         self._stdout.flush()
 
     def error(self, text: str) -> None:
-        self._stderr.write(self.redact(text) + "\n")
+        self._stderr.write(text + "\n")
         self._stderr.flush()
 
     def debug(self, text: str) -> None:
         if self.verbose:
             lines = self.redact(text).splitlines()
             self.error("\n".join(f"debug: {line}" for line in lines))
+
+    def agent_text(self, label: str, text: str) -> None:
+        """The agent's own words, only on request: whole text redacted, then split."""
+        if not self.show_agent_errors or not text.strip():
+            return
+        if not self._warned:
+            self.error(
+                "warning: --show-agent-errors prints the agent's and drivers' own text."
+                " Known secrets are redacted, but redaction is best-effort: read this"
+                " output before sharing it, and don't paste it in public places."
+            )
+            self._warned = True
+        lines = self.redact(text).splitlines()
+        self.error("\n".join(f"agent: {label}: {line}" for line in lines))
 
 
 # -- connections file --------------------------------------------------------------------------
@@ -381,8 +560,14 @@ def _resolve(
     if isinstance(value, dict):
         if set(value) == {"$env"}:
             name = value["$env"]
-            if not isinstance(name, str) or name not in environ:
-                raise ConfigError(f"{where}: environment variable {name!r} is not set")
+            if not isinstance(name, str) or not ENV_NAME_RE.match(name):
+                # Possibly a secret pasted where its variable's name belongs: not shown.
+                raise ConfigError(
+                    f"{where}: $env must be an environment variable's name; this value is"
+                    " not a variable name (not shown)"
+                )
+            if name not in environ:
+                raise ConfigError(f"{where}: environment variable {name} is not set")
             return _secret(environ[name], where, redact)
         if set(value) == {"$file"}:
             file = value["$file"]
@@ -467,9 +652,11 @@ class Results:
 
     def add(self, check: Check, out: Output) -> None:
         self.checks.append(check)
-        out.print(f"{check.status.upper():4}  {check.id}: {check.summary}")
+        out.print(
+            f"{check.status.upper():4}  " + out.redact(f"{check.id}: {check.summary}")
+        )
         if check.details and (check.status in (FAIL, WARN) or out.verbose):
-            for line in check.details.splitlines()[:40]:
+            for line in out.redact(check.details).splitlines()[:40]:
                 out.print(f"        {line}")
 
     @property
@@ -679,20 +866,27 @@ class AgentContainer:
         self, mode: str, stdin: dict[str, Any] | None = None, timeout: float = 120
     ) -> dict:
         assert self.container
+        # Returned as is: the harness decides on the raw structure, in memory, and only its
+        # own words are written out. "raw" (text it couldn't read) is shown only on request.
         try:
             proc = self._exec(self.container, mode, stdin, timeout)
         except DockerError as exc:  # a hung exec fails this check, not the whole run
-            return {"error": str(exc)}
+            return {
+                "error": "the docker exec call failed or timed out",
+                "raw": str(exc),
+            }
         try:
             result = parse_result(proc.stdout)
         except ValueError:
             result = None
         if result is None:
-            text = self.docker.out.redact(proc.stdout + proc.stderr)
-            return {"error": tail(text, 10) or "the container exited"}
-        # The one place agent responses enter the harness: redacted here, as data, before
-        # anything is read, cut or printed from them.
-        return self.docker.out.redact.deep(result)
+            return {
+                "error": "the container's answer could not be read",
+                "raw": proc.stdout + proc.stderr,
+            }
+        if not isinstance(result, dict):
+            return {"error": "the container's answer is not a JSON object"}
+        return result
 
     def _exec(
         self, container: str, mode: str, stdin: dict[str, Any] | None, timeout: float
@@ -753,18 +947,26 @@ def execute_body(
 
 def agent_error(response: dict[str, Any]) -> tuple[str | None, str]:
     """(error type, message) from an agent response; (None, "") when it succeeded."""
+    """(error type, message) from an agent response; (None, "") when it succeeded.
+
+    The message is the agent's or the container's own text: used to pick a category and shown
+    only with --show-agent-errors.
+    """
     if "error" in response:
-        return "HarnessError", str(response["error"])
+        return (
+            "HarnessError",
+            f"{response['error']}\n{response.get('raw') or ''}".strip(),
+        )
     body = response.get("json")
     if response.get("status") != 200 or not isinstance(body, dict):
         text = response.get("text") or json.dumps(body)
-        return "HTTPError", f"HTTP {response.get('status')}: {tail(str(text), 10)}"
+        return "HTTPError", f"HTTP {response.get('status')}: {text}"
     if "__mcd_error__" in body:
         return str(body.get("__mcd_error_type__") or "Error"), str(
             body["__mcd_error__"]
         )
-    if body.get("__mcd_result__") != VALIDATE_RESULT:
-        return "UnexpectedResult", f"unexpected response: {json.dumps(body)[:500]}"
+    if "__mcd_result__" not in body:
+        return "UnexpectedResult", json.dumps(body)
     return None, ""
 
 
@@ -812,8 +1014,7 @@ class AgentChecks:
                     "agent.health",
                     "static",
                     FAIL,
-                    "the health response is not the agent's (no version or env):"
-                    f" {json.dumps(health)[:200]}",
+                    "the health response is not the agent's (no version or env)",
                 ),
                 self.out,
             )
@@ -826,10 +1027,11 @@ class AgentChecks:
                     "static",
                     FAIL,
                     f"the agent's HTTP entry point did not answer health: {reason}",
-                    "--- agent log ---\n" + tail(self.agent.logs(), 40),
+                    "run again with --show-agent-errors to see the agent's log",
                 ),
                 self.out,
             )
+            self.out.agent_text("agent log", self.agent.logs())
             return False
         platform_info = health.get("platform_info") or {}
         env = health.get("env") or {}
@@ -993,12 +1195,14 @@ class AgentChecks:
             if error_type == INTEGRATION_NOT_AVAILABLE:
                 refused.append(name)
             else:
-                got = error_type or "success"
+                got = error_class(error_type) or (
+                    "success" if not error_type else "Error"
+                )
                 problems.append(
                     f"{connection_type} ({name}, left out) was not refused with"
                     f" {INTEGRATION_NOT_AVAILABLE} (got {got})"
-                    + (f": {message}" if message else "")
                 )
+                self.out.agent_text(f"agent.refusal {connection_type}", message)
         if problems:
             check = Check(
                 "agent.refusal", "static", FAIL, problems[0], "\n".join(problems[1:])
@@ -1067,22 +1271,24 @@ class AgentChecks:
                 " connection",
             )
         else:
-            hint = ""
-            if error_type == INTEGRATION_NOT_AVAILABLE:
-                hint = (
-                    f" (the image was built without {owner})"
+            category = failure_category(error_type, message)
+            what = CATEGORIES[category]
+            if category == "not_built":
+                what = (
+                    f"the image was built without {owner}"
                     if owner
-                    else " (not a connection type of this agent)"
+                    else "not a connection type of this agent"
                 )
-            first_line = (message.strip().splitlines() or [""])[0]
+            cls = error_class(error_type)
             check = Check(
                 check_id,
                 "connection",
                 FAIL,
-                f"{connection.connection_type}: {error_type}{hint}: {first_line[:300]}",
-                message if message.strip() != first_line[:300] else "",
+                f"{connection_type}: {what}" + (f" ({cls})" if cls else ""),
             )
-            extra["error_type"] = error_type
+            extra["category"] = category
+            extra["error_type"] = cls
+            self.out.agent_text(check_id, message)
         check.extra.update(extra)
         self.results.add(check, self.out)
 
@@ -1136,6 +1342,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="azure only: also start the Azure Functions host (pulls the Azurite storage"
         " emulator image and needs outbound network access)",
+    )
+    parser.add_argument(
+        "--show-agent-errors",
+        action="store_true",
+        help="also print the agent's and drivers' own error text and log, to stderr only,"
+        " redacted best-effort (never in --json). Read it before sharing it",
     )
     parser.add_argument(
         "--verbose",
@@ -1247,9 +1459,16 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
             checks.refusal()
             for connection in connections:
                 checks.connection(connection)
-        if out.verbose:
-            out.debug("--- agent log ---\n" + tail(agent.logs(), 200))
-    except (DockerError, OSError, ValueError, KeyError, TypeError) as exc:
+        if out.show_agent_errors:
+            out.agent_text("agent log", agent.logs())
+    except (
+        DockerError,
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+    ) as exc:
         # Report what ran so far, with this as a failed check, rather than nothing.
         results.add(
             Check(
@@ -1299,7 +1518,13 @@ def main(
     environ: dict[str, str] | None = None,
 ) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    out = Output(Redactor(), stdout or sys.stdout, stderr or sys.stderr, args.verbose)
+    out = Output(
+        Redactor(),
+        stdout or sys.stdout,
+        stderr or sys.stderr,
+        args.verbose,
+        args.show_agent_errors,
+    )
     signal.signal(signal.SIGTERM, _terminate)  # a cancelled CI job
     try:
         results = run(args, out, dict(os.environ) if environ is None else environ)

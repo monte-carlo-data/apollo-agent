@@ -72,6 +72,62 @@ def leak(credentials: dict) -> str:
     )
 
 
+def leaves(value) -> list:
+    if isinstance(value, dict):
+        return [x for v in value.values() for x in leaves(v)]
+    if isinstance(value, list):
+        return [x for v in value for x in leaves(v)]
+    return [value]
+
+
+def echo_forms(value) -> list[str]:
+    """Every way a careless driver might echo a credential (the hostile mode)."""
+    import base64
+    import codecs
+    import urllib.parse
+
+    text = str(value)
+    forms = [
+        text,
+        repr(text),
+        json.dumps(text),
+        json.dumps(text, ensure_ascii=False),
+        urllib.parse.quote(text),
+        urllib.parse.quote(text, safe=""),
+        urllib.parse.quote_plus(text).lower(),
+        base64.b64encode(text.encode()).decode(),
+        base64.b64encode(b"user:" + text.encode()).decode(),
+        "Basic " + base64.b64encode(b"ab:" + text.encode()).decode(),
+        text.encode().hex(),
+        text.upper(),
+        text.lower(),
+    ]
+    for decode in (
+        lambda t: base64.b64decode(t, validate=True).decode(),
+        lambda t: urllib.parse.unquote(t),
+        lambda t: codecs.decode(t, "unicode_escape"),
+        lambda t: json.loads(t),
+    ):
+        try:
+            decoded = decode(text)
+        except Exception:  # noqa: BLE001 - not that encoding
+            continue
+        if isinstance(decoded, str) and decoded != text:
+            forms.append(decoded)
+    return forms
+
+
+def hostile(credentials: dict) -> dict:
+    forms = [f for v in leaves(credentials) for f in echo_forms(v)]
+    numbers = [v for v in leaves(credentials) if isinstance(v, int)]
+    return {
+        "__mcd_error__": "hostile-echo " + " | ".join(forms),
+        "__mcd_error_type__": "OperationalError",
+        "__mcd_stack_trace__": ["hostile-echo " + f for f in forms],
+        "__mcd_details__": {f: numbers for f in forms},
+    }
+
+
 def harness(mode: str, stdin: str) -> None:
     if mode == "info":
         emit(
@@ -84,7 +140,10 @@ def harness(mode: str, stdin: str) -> None:
         )
         return
     if mode == "logs":
-        emit(HARNESS_RESULT, {"log": "agent log: connecting with " + " ".join(SECRETS)})
+        log = "agent log: connecting with " + " ".join(
+            f for secret in SECRETS for f in echo_forms(secret)
+        )
+        emit(HARNESS_RESULT, {"log": log})
         return
     request = json.loads(stdin)
     path = request["path"]
@@ -119,6 +178,8 @@ def harness(mode: str, stdin: str) -> None:
             }
         else:
             body = {"__mcd_result__": {"ok": True}}
+    elif MODE == "hostile":
+        body = hostile(request["body"]["credentials"])
     else:
         credentials = request["body"]["credentials"]
         body = {
