@@ -1,10 +1,19 @@
 """Checks that every file the Dockerfile downloads at build time is checked against a pinned
 SHA-256 before use, so a new or changed download can't land unverified.
 
-What it recognises as a download: a `curl`/`wget` command, a package-manager install
-(`rpm`, `dnf`, `yum`, `apt-get`, `pip`) or `git clone` given a URL, `ADD <url>`, and
-`COPY --from=<image>`. It cannot see downloads made by a program the build runs (for
-example a Python one-liner, or a script copied into the image).
+A regression guard, not a shell parser. Every `curl` or `wget` word in a `RUN`, in any form,
+must be one of the allow-listed uses below or a download in one fixed shape:
+
+    ... && curl -fsSLo <path> <url> && ... && ( <expected lines> | sha256sum -c --strict
+    --quiet - || { echo "ERROR: ..." >&2; exit 1; }) && <first use of <path>> ...
+
+with the download and its check joined to each other and to their neighbours only by `&&`,
+at the top level of the `RUN`, and the check naming the path and its own pinned build
+argument. Anything else that mentions `curl`/`wget` fails, so a download inside `if`/`for`,
+`$(...)`, behind `timeout`/`xargs`, in exec form or after `RUN --mount` fails too.
+It also fails on an install or `git clone` from a URL, `ADD <url>` and `COPY --from=<image>`.
+It cannot see downloads made by other tools (for example a Python one-liner or a copied-in
+script).
 
 Skips in the Docker `tests` image, which has no Dockerfile.
 """
@@ -21,35 +30,36 @@ DOCKERFILE = ROOT / "Dockerfile"
 if not DOCKERFILE.exists():
     pytest.skip("Dockerfile not available", allow_module_level=True)
 
-# Downloads that are not build artifacts: package-repository configuration whose packages
-# the package manager verifies with the repository's signing key.
+# Package-repository configuration, fetched with curl: the package manager verifies the
+# packages it then installs with the repository's signing key. Not pinned (see the doc).
 REPO_CONFIG_URLS = (
     "https://packages.microsoft.com/keys/microsoft.asc",
     "https://packages.microsoft.com/config/rhel/7/prod.repo",
 )
-# Each downloaded file (by the name the check uses) and the build argument with its SHA-256.
+# Other uses of the words curl/wget that download nothing, each with its reason.
+ALLOWED_MENTIONS = (
+    # curl or wget as a package name in an install, removal or purge list
+    re.compile(r"^(?:apt-get|dnf|yum|rpm)\s.*\b(?:install|-e|remove|purge)\b"),
+    re.compile(r"^for p in [\w.+ -]+$"),
+    # asserting the curl binary is (or is not) present
+    re.compile(r"^!? ?command -v (?:curl|wget)$"),
+)
+# Each downloaded file (its full path) and the build argument with its SHA-256.
 EXPECTED_CHECKSUM = {
-    "${ORACLE_IC_ZIP}": "ORACLE_IC_SHA256",
-    "oraclepki.jar": "ORACLE_PKI_SHA256",
-    "osdt_core.jar": "ORACLE_OSDT_CORE_SHA256",
-    "osdt_cert.jar": "ORACLE_OSDT_CERT_SHA256",
+    "/tmp/${ORACLE_IC_ZIP}": "ORACLE_IC_SHA256",
+    "/opt/oracle-pki/lib/oraclepki.jar": "ORACLE_PKI_SHA256",
+    "/opt/oracle-pki/lib/osdt_core.jar": "ORACLE_OSDT_CORE_SHA256",
+    "/opt/oracle-pki/lib/osdt_cert.jar": "ORACLE_OSDT_CERT_SHA256",
 }
 CHECKSUM_ARGS = tuple(sorted(set(EXPECTED_CHECKSUM.values())))
 
-# A check is a subshell: `( <expected lines> | sha256sum -c --strict --quiet -
-# || { echo "ERROR: ..." >&2; exit 1; })`. `--strict` makes an empty or malformed expected
-# value fail instead of only warning, and the handler stops the build.
-CHECK_GROUP = re.compile(r"\(([^()]*\bsha256sum -c\b[^()]*)\)")
-CHECK_FORM = re.compile(
-    r"\| sha256sum -c --strict --quiet - \|\| \{ echo \"ERROR: [^\"]+\" >&2; exit 1; \}$"
+TOOL = re.compile(r"(?<![\w-])(?:curl|wget)(?![\w-])")
+DOWNLOAD = re.compile(r"^curl -fsSLo (\S+) (\S+)$")
+CHECK = re.compile(
+    r"^\((?:cd (\S+) && )?(.*) \| sha256sum -c --strict --quiet - "
+    r"\|\| \{ echo \"ERROR: [^\"]+\" >&2; exit 1; \}\)$"
 )
 URL = r"https?://[^\s\"']+"
-# curl/wget as a command: after env assignments, a wrapper (`env`, `command`, `exec`,
-# `sh -c "...`) or a path such as /usr/bin/.
-FETCH = re.compile(
-    r"(?:\w+=\S*\s+)*(?:(?:env|command|exec)\s+(?:\w+=\S*\s+)*)*"
-    r"(?:(?:\S*/)?(?:ba)?sh\s+-c\s+[\"'])?(?:\S*/)?(?:curl|wget)\b"
-)
 
 
 def _instructions() -> list[str]:
@@ -89,21 +99,41 @@ def _stages() -> list[list[str]]:
     return stages
 
 
-def _commands(run: str) -> list[tuple[int, str]]:
-    """The shell commands of a RUN, each with its offset in `run`."""
-    commands = []
-    start = 0
-    for separator in [*re.finditer(r"&&|\|\||;|\|", run), None]:
-        end = separator.start() if separator else len(run)
+def _runs() -> list[str]:
+    return [i for i in _instructions() if re.match(r"RUN\s", i, re.I)]
+
+
+def _chain(run: str) -> list[tuple[int, int, str, str | None]]:
+    """The top-level commands of a shell-form RUN: (start, end, text, operator after).
+    Operators inside quotes, `( )`, `{ }`, `$( )` and `${ }` don't split."""
+    body_start = len(run) - len(re.sub(r"^RUN\s+", "", run, flags=re.I))
+    elements: list[tuple[int, int, str, str | None]] = []
+    depth, quote, i, start = 0, "", body_start, body_start
+
+    def close(end: int, op: str | None) -> None:
         text = run[start:end]
-        stripped = re.sub(r"^(?:RUN\s+)?[\s({]*", "", text, flags=re.I)
-        commands.append((start + len(text) - len(stripped), stripped.strip()))
-        start = separator.end() if separator else end
-    return commands
+        lead = len(text) - len(text.lstrip())
+        elements.append((start + lead, end, text.strip(), op))
 
-
-def _is_fetch(command: str) -> bool:
-    return bool(FETCH.match(command))
+    while i < len(run):
+        c = run[i]
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c in "({" or run.startswith(("$(", "${"), i):
+            depth += 1
+            i += 1 if c == "$" else 0
+        elif c in ")}":
+            depth -= 1
+        elif depth == 0 and (op := re.match(r"&&|\|\||;|\||&", run[i:])):
+            close(i, op.group(0))
+            i += len(op.group(0))
+            start = i
+            continue
+        i += 1
+    close(len(run), None)
+    return [e for e in elements if e[2]]
 
 
 def _is_repo_config(command: str) -> bool:
@@ -111,71 +141,84 @@ def _is_repo_config(command: str) -> bool:
     return bool(urls) and all(url in REPO_CONFIG_URLS for url in urls)
 
 
-def _runs() -> list[str]:
-    return [i for i in _instructions() if re.match(r"RUN\s", i, re.I)]
+def _unrecognised_mentions(run: str) -> list[str]:
+    """Each command with a curl/wget word that is neither allowed nor a recognised
+    download."""
+    chain = _chain(run)
+    bad = []
+    for match in TOOL.finditer(run):
+        element = next((e for e in chain if e[0] <= match.start() < e[1]), None)
+        if element is None:
+            bad.append(run)
+            continue
+        text, first = element[2], element[0] == match.start()
+        if first and (DOWNLOAD.match(text) or _is_repo_config(text)):
+            continue
+        if any(p.match(text) for p in ALLOWED_MENTIONS):
+            continue
+        bad.append(text)
+    return bad
 
 
-def _artifact_downloads(run: str) -> list[tuple[int, str]]:
+def _downloads(run: str) -> list[int]:
+    """Indexes in `_chain(run)` of the artifact downloads."""
     return [
-        (offset, command)
-        for offset, command in _commands(run)
-        if _is_fetch(command) and not _is_repo_config(command)
+        k
+        for k, (_, _, text, _) in enumerate(_chain(run))
+        if DOWNLOAD.match(text) and not _is_repo_config(text)
     ]
 
 
-def _downloading_runs() -> list[str]:
-    return [run for run in _runs() if _artifact_downloads(run)]
-
-
-def _destination(command: str) -> str | None:
-    match = re.search(
-        r"\s(?:-[a-zA-Z]*[oO]|--output|--output-document)[\s=]+(\S+)", command
-    )
-    return match.group(1).strip("\"'").rsplit("/", 1)[-1] if match else None
-
-
-def _named(name: str) -> str:
-    return rf"(?:^|[\s/\"']){re.escape(name)}(?=[\s\"']|$)"
+def _checked(check: re.Match) -> dict[str, str]:
+    """Path -> build argument named in a check's expected lines."""
+    directory, lines = check.group(1), check.group(2)
+    pairs = re.findall(r"\$\{(\w+)\}\"?\s+\"?([^\s\"']+)", lines)
+    return {
+        (path if path.startswith("/") else f"{directory}/{path}"): variable
+        for variable, path in pairs
+    }
 
 
 def _check_problems(run: str) -> list[str]:
-    """Why each artifact download in `run` is not properly checked (empty when all are)."""
-    groups = [(m.start(), m.end(), m.group(1)) for m in CHECK_GROUP.finditer(run)]
-    problems = []
-    for offset, command in _artifact_downloads(run):
-        name = _destination(command)
-        if name is None:
-            problems.append(f"no output file to check: {command}")
+    """Why `run` has a download that is not properly checked (empty when all are)."""
+    chain = _chain(run)
+    problems = [f"unrecognised curl/wget: {t}" for t in _unrecognised_mentions(run)]
+    for k in _downloads(run):
+        path = DOWNLOAD.match(chain[k][2]).group(1)  # type: ignore[union-attr]
+        name = path.rsplit("/", 1)[-1]
+        if path not in EXPECTED_CHECKSUM:
+            problems.append(f"{path}: not in EXPECTED_CHECKSUM")
             continue
-        if name not in EXPECTED_CHECKSUM:
-            problems.append(f"{name}: not in EXPECTED_CHECKSUM: {command}")
-            continue
-        after = offset + len(command)
-        use = re.compile(_named(name)).search(run, after)
-        group = next((g for g in groups if use and g[0] <= use.start() < g[1]), None)
-        if group is None:
-            problems.append(f"{name}: used before (or without) a SHA-256 check")
-            continue
-        body = group[2].strip()
-        if not CHECK_FORM.search(body):
-            problems.append(
-                f"{name}: check is not `| sha256sum -c --strict ... exit 1; }}`"
-            )
-        variable = re.search(
-            rf"\$\{{(\w+)\}}\"?\s+(?:\S*/)?{re.escape(name)}(?=[\s\"']|$)", body
-        )
-        expected = EXPECTED_CHECKSUM[name]
-        if not variable or variable.group(1) != expected:
-            problems.append(f"{name}: not checked against ${{{expected}}}")
+        if k > 0 and chain[k - 1][3] != "&&":
+            problems.append(f"{path}: download not joined with && to what precedes it")
+        for j in range(k + 1, len(chain)):
+            if chain[j - 1][3] != "&&":
+                problems.append(f"{path}: `{chain[j - 1][3]}` before the check")
+                break
+            check = CHECK.match(chain[j][2])
+            if check and path in _checked(check):
+                variable = _checked(check)[path]
+                if variable != EXPECTED_CHECKSUM[path]:
+                    problems.append(f"{path}: checked against ${{{variable}}}")
+                if chain[j][3] not in ("&&", None):
+                    problems.append(f"{path}: `{chain[j][3]}` after the check")
+                break
+            if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", chain[j][2]):
+                problems.append(f"{path}: used before a SHA-256 check")
+                break
+        else:
+            problems.append(f"{path}: no SHA-256 check after the download")
     return problems
 
 
 def test_downloads_found():
     # The Instant Client zip in system-base, lambda and azure; three jars in oracle-pki-builder.
-    assert sum(len(_artifact_downloads(r)) for r in _runs()) == 6
+    assert sum(len(_downloads(r)) for r in _runs()) == 6
 
 
-@pytest.mark.parametrize("run", _downloading_runs(), ids=lambda r: r[:60])
+@pytest.mark.parametrize(
+    "run", [r for r in _runs() if TOOL.search(r)], ids=lambda r: r[:60]
+)
 def test_download_is_checksummed(run: str):
     problems = _check_problems(run)
     assert not problems, problems
@@ -198,7 +241,7 @@ def test_no_unrecognised_download():
             found.append(instruction)
         if not re.match(r"RUN\s", instruction, re.I):
             continue
-        for _, command in _commands(instruction):
+        for _, _, command, _ in _chain(instruction):
             if re.match(r"(?:\w+=\S*\s+)*git\s+clone\b", command) or (
                 re.match(
                     r"(?:\w+=\S*\s+)*(?:rpm|dnf|yum|microdnf|apt-get|apt|pip3?|python\S*)\s",
@@ -215,6 +258,7 @@ def test_checksum_pinned(arg: str):
     pinned = [i for i in _instructions() if i.startswith(f"ARG {arg}=")]
     assert len(pinned) == 1, f"{arg} must have exactly one default"
     assert re.fullmatch(rf"ARG {arg}=[0-9a-f]{{64}}", pinned[0])
+    assert not [i for i in _instructions() if re.match(rf"ENV\s.*\b{arg}\b", i, re.I)]
 
 
 def test_stages_declare_the_checksum_they_use():
@@ -232,18 +276,23 @@ def test_stages_declare_the_checksum_they_use():
 
 
 # The rules above, on small examples, so a weakened rule shows up here.
-GOOD_JARS = (
-    "RUN curl -fsSLo /x/oraclepki.jar $M/a.jar"
-    " && curl -fsSLo /x/osdt_core.jar $M/b.jar"
-    " && (cd /x && printf '%s  %s\\n' \"${ORACLE_PKI_SHA256}\" oraclepki.jar"
-    ' "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar | sha256sum -c --strict --quiet -'
-    ' || { echo "ERROR: bad jar" >&2; exit 1; })'
+ZIP_CHECK = (
+    '(echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet -'
+    ' || { echo "ERROR: bad zip" >&2; exit 1; })'
 )
 GOOD_ZIP = (
-    "RUN curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP}"
-    ' && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet -'
-    ' || { echo "ERROR: bad zip" >&2; exit 1; })'
-    " && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle"
+    "RUN mkdir -p /opt/oracle"
+    " && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP}"
+    f" && {ZIP_CHECK}"
+    " && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle && rm /tmp/${ORACLE_IC_ZIP}"
+)
+GOOD_JARS = (
+    "RUN M=https://repo1.maven.org/maven2"
+    " && curl -fsSLo /opt/oracle-pki/lib/oraclepki.jar $M/a.jar"
+    " && curl -fsSLo /opt/oracle-pki/lib/osdt_core.jar $M/b.jar"
+    " && (cd /opt/oracle-pki/lib && printf '%s %s\\n'"
+    ' "${ORACLE_PKI_SHA256}" oraclepki.jar "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar'
+    ' | sha256sum -c --strict --quiet - || { echo "ERROR: bad jar" >&2; exit 1; })'
 )
 
 
@@ -253,64 +302,52 @@ def test_rules_accept_a_proper_check(run: str):
 
 
 @pytest.mark.parametrize(
-    "run, problem",
-    [
-        (
-            GOOD_JARS.replace(' "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar', ""),
-            "osdt_core",
-        ),
-        (
-            GOOD_JARS.replace("${ORACLE_OSDT_CORE_SHA256}", ""),
-            "ORACLE_OSDT_CORE_SHA256",
-        ),
-        (
-            GOOD_JARS.replace("ORACLE_OSDT_CORE_SHA256", "ORACLE_PKI_SHA256"),
-            "ORACLE_OSDT_CORE",
-        ),
-        (GOOD_JARS.replace(" --strict", ""), "--strict"),
-        (GOOD_JARS.replace("osdt_core.jar |", "xosdt_core.jar |"), "osdt_core"),
-        (GOOD_ZIP.replace(" exit 1;", " true;"), "exit 1"),
-        (GOOD_ZIP.replace(" --quiet -", " --quiet - || true"), "--strict"),
-        (
-            GOOD_ZIP.replace(
-                " && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle", ""
-            ).replace(
-                "${ORACLE_IC_ZIP} && (",
-                "${ORACLE_IC_ZIP} && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle && (",
-            ),
-            "before",
-        ),
-        (
-            GOOD_ZIP.replace(
-                "curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${", 'curl -o /tmp/y.zip "${'
-            ),
-            "y.zip",
-        ),
-        (
-            GOOD_ZIP + ' && curl -fsSL "https://example.com/x.tgz" -o /tmp/x.tgz',
-            "x.tgz",
-        ),
-        (
-            GOOD_ZIP + " && curl -fsSLo /tmp/extra.bin https://example.com/e",
-            "extra.bin",
-        ),
-    ],
-)
-def test_rules_reject_a_weak_check(run: str, problem: str):
-    problems = _check_problems(run)
-    assert problems and any(problem in p for p in problems), problems
-
-
-@pytest.mark.parametrize(
     "run",
     [
-        "RUN /usr/bin/curl -fsSLo /tmp/x.bin https://example.com/x",
-        'RUN sh -c "curl -fsSLo /tmp/x.bin https://example.com/x"',
-        "RUN env A=1 wget -O /tmp/x.bin https://example.com/x",
+        # the check's result discarded, or the check not in the && chain
+        GOOD_ZIP.replace(ZIP_CHECK, f"{ZIP_CHECK} || true"),
+        GOOD_ZIP.replace(f"{ZIP_CHECK} &&", f"{ZIP_CHECK}; true &&"),
+        GOOD_ZIP.replace(f"{ZIP_CHECK} &&", f"{ZIP_CHECK} ;"),
+        GOOD_ZIP.replace(f"&& {ZIP_CHECK}", f"|| {ZIP_CHECK}"),
+        GOOD_ZIP.replace(ZIP_CHECK, f"{ZIP_CHECK} | cat"),
+        GOOD_ZIP.replace(ZIP_CHECK, f"{ZIP_CHECK} & true"),
+        GOOD_ZIP.replace(ZIP_CHECK, f"if false; then {ZIP_CHECK}; fi"),
+        # the check itself weakened
+        GOOD_ZIP.replace(" --strict", ""),
+        GOOD_ZIP.replace(" exit 1;", " true;"),
+        GOOD_ZIP.replace(" --quiet -", " --quiet - || true"),
+        GOOD_ZIP.replace("ORACLE_IC_SHA256}", "ORACLE_PKI_SHA256}"),
+        GOOD_ZIP.replace(
+            '"${ORACLE_IC_SHA256}  /tmp/', '"${ORACLE_IC_SHA256}  /var/cache/'
+        ),
+        GOOD_JARS.replace("(cd /opt/oracle-pki/lib", "(cd /opt/known-good"),
+        GOOD_JARS.replace(' "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar', ""),
+        GOOD_JARS.replace('"${ORACLE_OSDT_CORE_SHA256}" ', '"" '),
+        GOOD_JARS.replace("ORACLE_OSDT_CORE_SHA256", "ORACLE_PKI_SHA256"),
+        # the file used before the check, or a download with no check
+        GOOD_ZIP.replace(
+            f"&& {ZIP_CHECK} && unzip -q /tmp/${{ORACLE_IC_ZIP}} -d /opt/oracle",
+            f"&& unzip -q /tmp/${{ORACLE_IC_ZIP}} -d /opt/oracle && {ZIP_CHECK}",
+        ),
+        GOOD_ZIP + " && curl -fsSLo /tmp/extra.bin https://example.com/e",
+        # curl/wget in forms the guard doesn't follow
+        GOOD_ZIP + ' && curl -fsSL "https://example.com/x.tgz" -o /tmp/x.tgz',
+        GOOD_ZIP + " && if true; then curl -fsSLo /tmp/x https://example.com/x; fi",
+        GOOD_ZIP
+        + " && for f in a b; do curl -fsSLo /tmp/$f https://example.com/$f; done",
+        GOOD_ZIP + " && X=$(curl -fsSL https://example.com/x)",
+        GOOD_ZIP + " && timeout 60 curl -fsSLo /tmp/x https://example.com/x",
+        GOOD_ZIP + " && echo https://example.com/x | xargs curl -fsSLO",
+        GOOD_ZIP + " && /usr/bin/curl -fsSLo /tmp/x https://example.com/x",
+        GOOD_ZIP + ' && sh -c "curl -fsSLo /tmp/x https://example.com/x"',
+        GOOD_ZIP + " && env A=1 wget -O /tmp/x https://example.com/x",
+        "RUN --mount=type=cache,target=/c curl -fsSLo /tmp/x https://example.com/x",
+        'RUN ["curl", "-fsSLo", "/tmp/x", "https://example.com/x"]',
     ],
 )
-def test_wrapped_fetch_is_a_download(run: str):
-    assert _artifact_downloads(run) and _check_problems(run)
+def test_rules_reject_a_weak_check(run: str):
+    assert run != GOOD_ZIP and run != GOOD_JARS
+    assert _check_problems(run), run
 
 
 def test_heredoc_body_is_scanned(tmp_path, monkeypatch):
@@ -321,12 +358,10 @@ def test_heredoc_body_is_scanned(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(sys.modules[__name__], "DOCKERFILE", dockerfile)
     runs = _runs()
-    assert len(runs) == 2 and _artifact_downloads(runs[0]), runs
+    assert len(runs) == 2 and _check_problems(runs[0]), runs
 
 
 def test_repo_config_exemption_is_exact():
     sneaky = f"RUN curl -fsSLo /tmp/x.rpm {REPO_CONFIG_URLS[0]}/../../x.rpm"
-    assert _artifact_downloads(sneaky)
-    assert not _artifact_downloads(
-        f"RUN curl -fsSL {REPO_CONFIG_URLS[0]} | gpg --dearmor"
-    )
+    assert _check_problems(sneaky)
+    assert not _check_problems(f"RUN curl -fsSL {REPO_CONFIG_URLS[0]} | gpg --dearmor")

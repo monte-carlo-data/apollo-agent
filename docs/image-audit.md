@@ -27,10 +27,17 @@ on it, and compare with what the publisher shows. Maven Central publishes a `.sh
 SHA-256) and a signed `.asc` next to each jar; use them to confirm the file is the
 published one before you hash it.
 
-`tests/test_dockerfile_downloads.py` fails if the `Dockerfile` gains a `curl` or `wget`
-download without such a check, an install or `git clone` from a URL, an `ADD <url>`, or a
-`COPY --from=<image>`. It cannot see a download made by a program the build runs, such as
-a Python one-liner.
+`tests/test_dockerfile_downloads.py` guards this. Every `curl` or `wget` in a `RUN` must
+either be a download of the form `curl -fsSLo <file> <url>` followed, in the same `&&`
+chain and before the file is used, by a `sha256sum -c --strict` check of that file against
+its own pinned build argument that stops the build on a mismatch; or be one of a few
+listed uses that download no artifact (installing or removing the `curl` package, checking
+whether the binary is there, fetching the two Microsoft repository files listed below). Any other
+`curl` or `wget`, in any form, fails the test. It also fails on an install or `git clone`
+from a URL, `ADD <url>`, and `COPY --from=<image>`. It is a check on the `Dockerfile` text,
+not a shell parser, and cannot see downloads made by other tools, such as a Python
+one-liner, a script copied into the image, or a package manager pointed at a new
+repository.
 
 ### Everything else
 
