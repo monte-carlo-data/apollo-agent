@@ -136,6 +136,7 @@ def harness(mode: str, stdin: str) -> None:
                 "selection": ",".join(SELECTION),
                 "core": ["http", "storage"],
                 "integrations": {k: v[0] for k, v in INTEGRATIONS.items()},
+                **json.loads(os.environ.get("FAKE_DOCKER_INFO", "{}")),
             },
         )
         return
@@ -160,6 +161,7 @@ def harness(mode: str, stdin: str) -> None:
             "env": {"MCD_INTEGRATIONS": ",".join(SELECTION)},
             "warnings": [],
         }
+        body.update(json.loads(os.environ.get("FAKE_DOCKER_HEALTH", "{}")))
         if MODE == "health-empty":
             body = {}
     elif path.split("/")[-2] not in SERVED:
@@ -182,6 +184,8 @@ def harness(mode: str, stdin: str) -> None:
             }
         else:
             body = {"__mcd_result__": {"ok": True}}
+    elif "FAKE_DOCKER_RESULT" in os.environ:
+        body = {"__mcd_result__": json.loads(os.environ["FAKE_DOCKER_RESULT"])}
     elif MODE == "hostile":
         body = hostile(request["body"]["credentials"])
     elif MODE == "error-type-echo":  # an agent-chosen error type carrying the secret

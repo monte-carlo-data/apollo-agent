@@ -36,6 +36,7 @@ import base64
 import contextlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -143,8 +144,15 @@ EXPECTED_RESULTS: dict[str, Callable[[Any], bool]] = {
 
 
 def expected_result(connection_type: str) -> Callable[[Any], bool]:
-    return EXPECTED_RESULTS.get(
-        connection_type, lambda result: result == VALIDATE_RESULT
+    return EXPECTED_RESULTS.get(connection_type, is_validate_result)
+
+
+def is_validate_result(result: Any) -> bool:
+    """The no-op's answer, {"ok": true}: `is True`, so 1 or 1.0 is not taken for it."""
+    return (
+        isinstance(result, dict)
+        and result.keys() == VALIDATE_RESULT.keys()
+        and result["ok"] is True
     )
 
 
@@ -200,10 +208,18 @@ NON_SECRET_KEYS = frozenset(
 NON_SECRET_KEY_SUFFIXES = ("timeout", "seconds", "retries", "interval", "idle")
 
 
+# The longest line a check prints, and writes to --json as its summary or a detail line.
+LINE_LIMIT = 300
+# The most items of a list the agent reported (warnings, integration names) that are kept.
+LIST_LIMIT = 100
+
+
 def one_line(text: Any, limit: int | None = None) -> str:
     """Printable, single-line text: a value the agent reported can't forge an output line
     (newlines) or break the output's encoding (lone surrogates)."""
-    line = "".join(c if c.isprintable() else "?" for c in str(text))
+    line = "".join(
+        c if c.isprintable() else " " if c == "\t" else "?" for c in str(text)
+    )
     if limit is not None and len(line) > limit:
         line = line[: limit - 3] + "..."
     return line
@@ -211,10 +227,12 @@ def one_line(text: Any, limit: int | None = None) -> str:
 
 def fact(value: Any) -> Any:
     """A value reported by the agent's health answer, made safe to print (None kept)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)  # NaN and Infinity are not JSON
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, list):
-        return [fact(v) for v in value]
+        return [fact(v) for v in value[:LIST_LIMIT]]
     if isinstance(value, dict):
         return {one_line(k, 80): fact(v) for k, v in value.items()}
     return one_line(value, 120)
@@ -737,8 +755,14 @@ class Check:
             "summary": self.summary,
         }
         if self.details:
-            data["details"] = self.details
+            data["details"] = "\n".join(
+                one_line(line, LINE_LIMIT) for line in self.details.splitlines()[:40]
+            )
         data.update(self.extra)
+        for key, value in self.extra.items():
+            if isinstance(value, list):  # integration names, from the agent
+                data[key] = [one_line(v, 80) for v in value[:LIST_LIMIT]]
+        data["summary"] = one_line(self.summary, LINE_LIMIT)
         return data
 
 
@@ -754,11 +778,12 @@ class Results:
         # Only the harness's words and parsed facts: never through the redactor, which would
         # rewrite them when a secret equals one of them.
         out.print(
-            f"{check.status.upper():4}  {one_line(f'{check.id}: {check.summary}')}"
+            f"{check.status.upper():4}"
+            f"  {one_line(f'{check.id}: {check.summary}', LINE_LIMIT)}"
         )
         if check.details and (check.status in (FAIL, WARN) or out.verbose):
             for line in check.details.splitlines()[:40]:
-                out.print(f"        {one_line(line)}")
+                out.print(f"        {one_line(line, LINE_LIMIT)}")
 
     @property
     def failed(self) -> bool:
@@ -1068,6 +1093,40 @@ def agent_error(
     return None, ""
 
 
+def _strings(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def health_shape_problem(health: dict[str, Any]) -> str | None:
+    """What in the health answer the selection check can't read, if anything."""
+    platform_info = health.get("platform_info")
+    if platform_info is not None and not isinstance(platform_info, dict):
+        return "platform_info is not an object"
+    if not isinstance(health["env"].get(SELECTION_ENV), (str, type(None))):
+        return f"env.{SELECTION_ENV} is not a string"
+    reported = (platform_info or {}).get("custom_build_integrations")
+    if reported is not None and not _strings(reported):
+        return "custom_build_integrations is not a list of names"
+    warnings = health.get("warnings")
+    if warnings is not None and not _strings(warnings):
+        return "warnings is not a list of strings"
+    return None
+
+
+def manifest_shape_problem(info: dict[str, Any]) -> str | None:
+    """What in the image's manifest the harness can't read, if anything."""
+    integrations = info.get("integrations")
+    if integrations is not None and not (
+        isinstance(integrations, dict)
+        and all(isinstance(k, str) and _strings(v) for k, v in integrations.items())
+    ):
+        return "integrations is not a map of names to connection types"
+    core = info.get("core")
+    if core is not None and not _strings(core):
+        return "core is not a list of names"
+    return None
+
+
 def parse_names(value: str) -> list[str] | None:
     """Sorted canonical names of an MCD_INTEGRATIONS value; None means every integration."""
     names = sorted({n.strip().lower() for n in value.split(",") if n.strip()})
@@ -1096,6 +1155,7 @@ class AgentChecks:
         self.integrations: dict[str, list[str]] = {}
         self.core: list[str] = []
         self.manifest_read = False
+        self.selection_read = False
         self.connection_ids: set[str] = set()
 
     def server(self, startup_timeout: float) -> bool:
@@ -1131,8 +1191,10 @@ class AgentChecks:
             )
             self.out.agent_text("agent log", self.agent.logs())
             return False
-        platform_info = health.get("platform_info") or {}
-        env = health.get("env") or {}
+        platform_info = health.get("platform_info")
+        if not isinstance(platform_info, dict):
+            platform_info = {}
+        env = health["env"]
         self.results.agent.update(
             fact(
                 {
@@ -1159,17 +1221,34 @@ class AgentChecks:
             self.out,
         )
         error = self._load_info()
-        if error:
-            self.results.add(Check("agent.selection", "static", FAIL, error), self.out)
+        if error is not None:  # "" when _load_info reported it
+            if error:
+                self.results.add(
+                    Check("agent.selection", "static", FAIL, error), self.out
+                )
+            return True
+        problem = health_shape_problem(health)
+        if problem:
+            self._unexpected("agent.selection", f"the health answer's {problem}")
             return True
         self._check_selection(env.get(SELECTION_ENV), platform_info, health)
         return True
 
+    def _unexpected(self, check_id: str, summary: str) -> None:
+        """An answer of the wrong shape: that check fails, the run goes on."""
+        check = Check(check_id, "static", FAIL, summary)
+        check.extra.update(category="other", error_type="UnexpectedResult")
+        self.results.add(check, self.out)
+
     def _load_info(self) -> str | None:
-        """Read the image's manifest; the error, if it can't."""
+        """Read the image's manifest; the error, if it can't ("" when already reported)."""
         info = self.agent.call("info", timeout=60)
         if "error" in info:
             return f"could not read the image's integration manifest: {info['error']}"
+        problem = manifest_shape_problem(info)
+        if problem:
+            self._unexpected("agent.selection", f"the image's manifest: {problem}")
+            return ""
         self.integrations = info.get("integrations") or {}
         self.core = info.get("core") or []
         self.manifest_read = True
@@ -1178,7 +1257,9 @@ class AgentChecks:
     def _check_selection(
         self, raw: str | None, platform_info: dict[str, Any], health: dict[str, Any]
     ) -> None:
-        self.selection = None if raw is None else parse_names(raw)
+        self.selection_read = True
+        names = None if raw is None else parse_names(raw)
+        self.selection = None if names is None else [one_line(n, 80) for n in names]
         label = (
             "every integration" if self.selection is None else ", ".join(self.selection)
         )
@@ -1255,6 +1336,17 @@ class AgentChecks:
                     "static",
                     SKIP,
                     "the image's integration manifest could not be read",
+                ),
+                self.out,
+            )
+            return
+        if not self.selection_read:
+            self.results.add(
+                Check(
+                    "agent.refusal",
+                    "static",
+                    SKIP,
+                    "the image's selection could not be read",
                 ),
                 self.out,
             )
@@ -1591,7 +1683,7 @@ def summarize(results: Results, out: Output) -> None:
 
 def write_json(path: str, results: Results, out: Output) -> bool:
     # Redacted as data (Results.to_json), never by replacing text in the serialised JSON.
-    text = json.dumps(results.to_json(), indent=2) + "\n"
+    text = json.dumps(results.to_json(), indent=2, allow_nan=False) + "\n"
     try:
         Path(path).write_text(text, encoding="utf-8")
     except OSError as exc:

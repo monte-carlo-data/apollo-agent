@@ -330,7 +330,10 @@ have: put the credentials themselves in the connections file to test the connect
 - `checks[].id`: `image.<check>` (contract checks), `agent.health`, `agent.selection`,
   `agent.refusal` (one request per integration the image left out), `connection.<name>`
   (`connection.<name>.<n>` when two names would be alike once redacted), and `harness` when the
-  harness itself failed.
+  harness itself failed. A health answer or manifest of an unexpected shape (warnings that aren't
+  a list of strings, a selection that isn't a string) fails `agent.selection` with category
+  `other`, and the run goes on. Numbers that JSON can't hold (NaN, Infinity) are written as
+  strings, and long summaries, detail lines and lists are shortened.
 
 ## Agent versions
 

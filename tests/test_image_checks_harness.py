@@ -1,5 +1,6 @@
 """scripts/harness/check_agent_image.py, the customer test harness (stage 1). No Docker needed:
-the end-to-end tests run it against tests/fake_docker_harness.py in place of the docker CLI."""
+the end-to-end tests run it against tests/fake_docker_harness.py in place of the docker CLI.
+"""
 
 import importlib.util
 import base64
@@ -1106,3 +1107,118 @@ def test_old_python_gets_one_clear_line_before_any_check(monkeypatch):
         "error: check_agent_image.py needs Python 3.11 or newer (this is 3.9.6):"
         " run it with a newer python3\n"
     )
+
+
+def _health_run(tmp_path, health=None, info=None, result=None):
+    env = {"FAKE_DOCKER_HEALTH": json.dumps(health or {})}
+    if info is not None:
+        env["FAKE_DOCKER_INFO"] = json.dumps(info)
+    if result is not None:
+        env["FAKE_DOCKER_RESULT"] = json.dumps(result)
+    return _run_one(tmp_path, [pg_entry({"$env": "PG_PASSWORD"})], "", env=env)
+
+
+@pytest.mark.parametrize(
+    "health, info",
+    [
+        ({"warnings": 5}, None),
+        ({"warnings": [{"a": 1}, None]}, None),
+        ({"env": {"MCD_INTEGRATIONS": 5}}, None),
+        ({"env": {"MCD_INTEGRATIONS": ["postgres"]}}, None),
+        ({"platform_info": "x"}, None),
+        (
+            {"platform_info": {"custom_build": True, "custom_build_integrations": 5}},
+            None,
+        ),
+        (
+            {"platform_info": {"custom_build": True, "custom_build_integrations": [1]}},
+            None,
+        ),
+        ({}, {"integrations": ["postgres"]}),
+        ({}, {"integrations": {"postgres": "postgres"}}),
+        ({}, {"core": 5}),
+    ],
+)
+def test_unexpected_answer_shapes_fail_one_check_and_the_run_goes_on(
+    tmp_path, health, info
+):
+    proc, data = _health_run(tmp_path, health, info)
+    ids = {c["id"]: c for c in data["checks"]}
+    assert "harness" not in ids, proc.stdout
+    selection = ids["agent.selection"]
+    assert selection["status"] == "fail", proc.stdout
+    assert selection["category"] == "other"
+    assert "TypeError" not in proc.stdout
+    assert "connection.orders" in ids
+    assert proc.returncode == 1
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "-Infinity", "1e999"])
+def test_non_finite_numbers_are_written_as_valid_json(tmp_path, value):
+    proc, _ = _run_one(
+        tmp_path,
+        [pg_entry({"$env": "PG_PASSWORD"})],
+        "",
+        env={
+            "FAKE_DOCKER_HEALTH_VERSION": value,
+            "FAKE_DOCKER_HEALTH": '{"build": ' + value + "}",
+        },
+    )
+    text = (tmp_path / "w" / "r.json").read_text()
+
+    def strict(constant):
+        raise ValueError(constant)
+
+    data = json.loads(text, parse_constant=strict)
+    assert data["agent"]["version"] == data["agent"]["build"]
+    assert isinstance(data["agent"]["version"], str)
+
+
+def test_selection_and_warnings_are_shortened_in_both_outputs(tmp_path):
+    long_names = ",".join(f"name{i}" + "x" * 1000 for i in range(50))
+    proc, data = _health_run(
+        tmp_path,
+        {
+            "env": {"MCD_INTEGRATIONS": long_names},
+            "platform_info": {},
+            "warnings": ["w\x1b[2K" + "y" * 100_000, "z\nPASS  forged"],
+        },
+    )
+    assert max(len(line) for line in proc.stdout.splitlines()) < 1000
+    assert not any(l.startswith("PASS  forged") for l in proc.stdout.splitlines())
+    text = (tmp_path / "w" / "r.json").read_text()
+    assert len(text) < 100_000
+    selection = next(c for c in data["checks"] if c["id"] == "agent.selection")
+    for value in [selection["summary"], selection.get("details", "")]:
+        assert all(c.isprintable() or c == "\n" for c in value)
+    assert all(len(n) <= 80 for n in selection["integrations"])
+
+
+def test_bigquery_error_next_to_a_project_list_is_not_a_pass(tmp_path):
+    proc, data = _bq_run(
+        tmp_path, {"kind": "bigquery#projectList", "error": {"code": 403}}
+    )
+    [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
+    assert conn["status"] == "fail", proc.stdout
+
+
+def test_check_lines_are_one_line_whatever_the_manifest_names(tmp_path):
+    name = "evil\nPASS  connection.forged: postgres: connected"
+    info = {"integrations": {"postgres": ["postgres"], name: ["evil-type"]}}
+    proc, _ = _health_run(tmp_path, info=info)
+    assert not any(
+        l.startswith("PASS  connection.forged") for l in proc.stdout.splitlines()
+    ), proc.stdout
+
+
+@pytest.mark.parametrize("result", [{"ok": 1}, {"ok": 1.0}, {"ok": "true"}])
+def test_ok_must_be_true_itself(tmp_path, result):
+    proc, data = _health_run(tmp_path, result=result)
+    [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
+    assert conn["status"] == "fail", proc.stdout
+
+
+def test_ok_true_passes(tmp_path):
+    proc, data = _health_run(tmp_path, result={"ok": True})
+    [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
+    assert conn["status"] == "pass", proc.stdout
