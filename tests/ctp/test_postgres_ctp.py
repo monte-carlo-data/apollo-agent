@@ -204,6 +204,26 @@ class TestPostgresCredentialsSchema(TestCase):
             "password", str(self._errors({**_PASSWORD_CONNECT_ARGS, "password": ""}))
         )
 
+    def test_missing_password_error_shape(self):
+        # Pins the oneof_schema error a password connection without a password gets
+        # (the same shape as Redshift): one entry per auth mode, the password variant
+        # naming the missing password. Flattening the schema would change it.
+        no_password = {
+            k: v for k, v in _PASSWORD_CONNECT_ARGS.items() if k != "password"
+        }
+        self.assertEqual(
+            {
+                "connect_args": [
+                    "none or more than one rule validate",
+                    {
+                        "oneof definition 0": [{"password": ["required field"]}],
+                        "oneof definition 1": [{"auth_type": ["required field"]}],
+                    },
+                ]
+            },
+            self._errors(no_password),
+        )
+
     def test_password_auth_with_null_or_other_auth_type(self):
         for auth_type in (None, "", "password"):
             self.assertEqual(
