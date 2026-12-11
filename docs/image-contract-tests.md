@@ -86,7 +86,11 @@ four targets on the branch.
 
 ## Running locally
 
-Needs Docker. Images are built for `linux/amd64` (emulated on Apple Silicon, so slower).
+Needs Docker and Python 3.11 or newer (`check_image.py` stops with one line on an older one).
+Images are built for `linux/amd64` (emulated on Apple Silicon, so slower). Each build gets a tag
+of its own (`apollo-check:<target>-<time>-<pid>`, printed at the end), so runs sharing a Docker
+daemon don't overwrite each other; `make image-check TARGET=lambda IMAGE=<tag>` checks an
+existing image without building. Only values on make's command line count, not exported ones.
 
 ```bash
 make image-check TARGET=lambda
