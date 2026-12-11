@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -491,3 +492,236 @@ def test_probe_build_info(tmp_path):
 def test_probe_build_info_without_manifest(tmp_path):
     result = _probe({"mode": "build-info"}, cwd=tmp_path)
     assert result["integrations"] is None and result["marker"] == {"exists": False}
+
+
+# -- modules a left-out integration shares with a selected one (pyarrow) --------------------
+
+
+def _shipped(selection):
+    sr = check_image.load_select_requirements()
+    assert sr is not None
+    lock = sr.parse_lock(LOCK.read_text())
+    return {p.name for p in sr.select(lock, selection)}
+
+
+def test_selection_packages_are_the_locked_subset():
+    shipped = check_image.selection_packages(["databricks"])
+    assert shipped == _shipped(["databricks"])
+    assert "pyarrow" in shipped and "snowflake-connector-python" not in shipped
+
+
+def test_a_left_out_module_shipped_by_the_selection_is_not_a_failure(capsys):
+    """databricks installs pyarrow, which provides dremio's pyarrow.flight."""
+    imports = {
+        "imports": [{"name": "databricks.sql", "ok": True}],
+        "probes": [],
+        "absent": [
+            {
+                "name": "pyarrow.flight",
+                "ok": False,
+                "error": "installed at /var/task/pyarrow/flight.py",
+                "providers": ["pyarrow"],
+            },
+            {
+                "name": "pyodbc",
+                "ok": False,
+                "error": "installed at /var/task/pyodbc.so",
+                "providers": ["pyodbc"],
+            },
+        ],
+    }
+    checker = FakeChecker(
+        _info("databricks", {"exists": True, "content": "databricks"}), imports
+    )
+    checker.check_imports()
+    headlines = [f.headline for f in checker.report.failures]
+    assert headlines == [
+        "pyodbc (sql-server) is not absent although MCD_INTEGRATIONS=databricks leaves"
+        " sql-server out in the lambda image"
+    ]
+    assert "1 shipped by the selection's packages" in capsys.readouterr().out
+
+
+def test_a_shared_module_that_does_not_import_fails():
+    imports = {
+        "imports": [],
+        "probes": [],
+        "absent": [
+            {
+                "name": "pyarrow.flight",
+                "ok": False,
+                "error": "installed at /var/task/pyarrow/flight.py",
+                "providers": ["pyarrow"],
+                "import_error": "ImportError: libarrow_flight.so",
+            }
+        ],
+    }
+    checker = FakeChecker(
+        _info("databricks", {"exists": True, "content": "databricks"}), imports
+    )
+    checker.check_imports()
+    assert [f.headline for f in checker.report.failures] == [
+        "pyarrow.flight import failed in the lambda image"
+    ]
+
+
+def test_without_the_lock_every_installed_left_out_module_fails():
+    item = {
+        "name": "pyarrow.flight",
+        "ok": False,
+        "error": "x",
+        "providers": ["pyarrow"],
+    }
+    assert check_image.judge_absent(item, None) == "present"
+    assert check_image.judge_absent(item, {"pyarrow"}) == "shipped"
+    assert check_image.judge_absent({**item, "providers": []}, {"pyarrow"}) == "present"
+    assert check_image.judge_absent({"name": "m", "ok": True}, {"pyarrow"}) == "absent"
+
+
+def _installed_driver_providers():
+    """Manifest import module -> its distributions, in this environment (all installed)."""
+    providers = {}
+    for modules in INTEGRATIONS.values():
+        for module in modules:
+            spec, error = in_image._locate(module)
+            if spec is None or error:
+                return None
+            providers[module] = in_image._providers(spec)
+    return providers
+
+
+SELECTIONS = [[name] for name in INTEGRATIONS] + [
+    ["databricks", "dremio"],
+    ["salesforce-data-cloud", "snowflake"],
+    ["postgres", "mysql", "sql-server"],
+]
+
+
+@pytest.mark.parametrize("selection", SELECTIONS, ids=",".join)
+def test_no_left_out_module_from_the_selection_packages_counts_as_present(selection):
+    """For each selection, a left-out integration's driver module provided by a package of the
+    selection's locked subset is accepted; one from any other package is not. Needs every
+    driver installed (run-linter's full venv)."""
+    providers = _installed_driver_providers()
+    if providers is None:
+        pytest.skip("the agent's drivers are not installed here")
+    shipped = _shipped(selection)
+    plan = check_image.import_plan(selection, INTEGRATIONS, ())
+    for module in plan.absent:
+        item = {
+            "name": module,
+            "ok": False,
+            "error": "x",
+            "providers": providers[module],
+        }
+        expected = (
+            "shipped"
+            if providers[module]
+            and all(check_image.normalize(p) in shipped for p in providers[module])
+            else "present"
+        )
+        assert check_image.judge_absent(item, shipped) == expected, module
+    if "databricks" in selection and "dremio" not in selection:
+        item = {
+            "name": "pyarrow.flight",
+            "ok": False,
+            "error": "x",
+            "providers": providers["pyarrow.flight"],
+        }
+        assert check_image.judge_absent(item, shipped) == "shipped"
+
+
+def _make_dry_run(*args, env_value=None):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("MCD_INTEGRATIONS", "MAKEFLAGS")
+    }
+    if env_value is not None:
+        env["MCD_INTEGRATIONS"] = env_value
+    result = subprocess.run(
+        ["make", "-n", *args],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return re.findall(r'MCD_INTEGRATIONS="([^"]*)"', result.stdout)
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+def test_make_image_checks_ignore_an_exported_selection():
+    """MCD_INTEGRATIONS exported in the shell (the agent's run-time variable) leaves the full
+    checks full; only make's command line selects."""
+    assert _make_dry_run("image-check") == ["all"]
+    assert _make_dry_run("image-check", env_value="snowflake") == ["all"]
+    assert _make_dry_run("image-checks", env_value="snowflake") == ["all"] * 4
+    assert _make_dry_run(
+        "image-check", "MCD_INTEGRATIONS=postgres", env_value="snowflake"
+    ) == ["postgres"]
+
+
+# -- the marker round trip (scripts/select_integrations.py -> apollo/agent/custom_build.py) --
+
+MARKER_ROUND_TRIP = [[name] for name in KNOWN] + [
+    KNOWN,
+    ["Snowflake", " postgres ", "snowflake"],
+    ["looker-git", "looker"],
+]
+
+
+@pytest.mark.parametrize("value", MARKER_ROUND_TRIP, ids=lambda v: ",".join(v)[:60])
+def test_the_agent_reads_the_marker_as_the_built_selection(
+    value, tmp_path, monkeypatch
+):
+    """The marker the build writes is read back by the agent as the same integrations, with no
+    problem reported. Needs the agent's dependencies (run-linter's full venv)."""
+    custom_build = pytest.importorskip("apollo.agent.custom_build")
+    names = select_integrations.canonical_selection(",".join(value), KNOWN)
+    select_integrations.write_outputs(names, ROOT / "requirements.txt", tmp_path)
+    marker = tmp_path / select_integrations.MARKER_DIR / select_integrations.MARKER_NAME
+    monkeypatch.setattr(custom_build, "CUSTOM_BUILD_MARKER_PATH", marker)
+    build = custom_build.get_custom_build()
+    assert build == custom_build.CustomBuild(integrations=tuple(names))
+
+
+def test_a_full_build_has_no_marker_for_the_agent(tmp_path, monkeypatch):
+    custom_build = pytest.importorskip("apollo.agent.custom_build")
+    select_integrations.write_outputs(None, ROOT / "requirements.txt", tmp_path)
+    marker = tmp_path / select_integrations.MARKER_DIR / select_integrations.MARKER_NAME
+    monkeypatch.setattr(custom_build, "CUSTOM_BUILD_MARKER_PATH", marker)
+    assert custom_build.get_custom_build() is None
+
+
+def test_an_unreadable_lock_falls_back_to_the_strict_check(monkeypatch):
+    module = check_image.load_select_requirements()
+    if module is None:
+        pytest.skip("select_requirements.py needs tomllib")
+
+    def broken(_text):
+        raise ValueError("bad lock line")
+
+    monkeypatch.setattr(module, "parse_lock", broken)
+    monkeypatch.setattr(check_image, "load_select_requirements", lambda: module)
+    assert check_image.selection_packages(["databricks"]) is None
+
+
+def test_providers_skip_distributions_without_a_name(tmp_path, monkeypatch):
+    module_file = tmp_path / "mod.py"
+    module_file.write_text("")
+
+    class Dist:
+        def __init__(self, name):
+            self.metadata = {"Name": name}
+            self.files = ["mod.py"]
+
+        def locate_file(self, file):
+            return tmp_path / file
+
+    monkeypatch.setattr(in_image, "_FILE_OWNERS", None)
+    monkeypatch.setattr(
+        in_image.importlib.metadata, "distributions", lambda: [Dist(None), Dist("pkg")]
+    )
+    spec = importlib.util.spec_from_file_location("mod", module_file)
+    assert in_image._providers(spec) == ["pkg"]

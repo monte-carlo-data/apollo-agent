@@ -47,6 +47,33 @@ A refused connection type, or one whose driver is not installed, fails with:
 Without a selection and with every driver installed, as in the images published today, this
 error does not occur.
 
+## Custom images and remote upgrades
+
+An image built with only some integrations (a custom image) has a marker file baked in, next to
+the `version` file: `apollo/agent/custom_build`. It holds one line, the integrations the image was
+built with, in the same syntax as `MCD_INTEGRATIONS` (for example `snowflake,bigquery`). An image
+built with every integration has no marker file. The image build writes the file; the agent only
+reads it.
+
+The marker, not an environment variable, decides that an image is custom: deployment templates set
+environment variables at run time, so they cannot undo what the image was built as. When the
+marker is present:
+
+- Every request to `POST /api/v1/upgrade` (with or without an image, parameter-only updates and
+  restarts) is refused, whatever `MCD_AGENT_IS_REMOTE_UPGRADABLE` says, because an upgrade would
+  replace the image with a full one. Error type: `RemoteUpgradeNotSupportedError`. To upgrade,
+  build a new custom image from the new agent version and redeploy it.
+- The health response adds `platform_info.custom_build: true` and
+  `platform_info.custom_build_integrations` (the sorted integration names from the marker), and
+  reports `env.MCD_AGENT_IS_REMOTE_UPGRADABLE` as `"false"`. When the variable is set to
+  `true`, the health `warnings` say it is ignored.
+
+A marker that cannot be read, is empty, lists `all` or lists unknown names still makes the image
+custom (refusing an upgrade by mistake is visible and fixed by a rebuild; upgrading a custom image
+by mistake silently replaces it). The problem is reported in the health `warnings`.
+
+Without the marker nothing changes: upgrades and health behave as before.
+
 ## Adding an integration
 
 Add its factory method to `_CLIENT_FACTORY_MAPPING` with the client imported inside the method,
