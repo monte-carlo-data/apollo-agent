@@ -211,7 +211,7 @@ def one_line(text: Any, limit: int | None = None) -> str:
 
 def fact(value: Any) -> Any:
     """A value reported by the agent's health answer, made safe to print (None kept)."""
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, list):
         return [fact(v) for v in value]
