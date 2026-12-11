@@ -20,6 +20,20 @@ parameters:
     description: Connection types to validate on the Layer 3 test agents, csv; "all" = every type with a test connection
     type: string
     default: ""
+  slim_nightly:
+    # Not set by the setup: a scheduled pipeline (or a manual trigger) sets it, and it passes on
+    # to this config like layer3_enabled. Keep the default equal to the setup's (a test compares).
+    description: Run only the slim-nightly workflow (every extra, slim images of every target) instead of build-and-deploy
+    type: boolean
+    default: false
+  slim_extras_integrations:
+    description: Integrations slim-extras checks in build-and-deploy, csv (empty = every one); set by the setup
+    type: string
+    default: ""
+  slim_extras_parallelism:
+    description: Nodes of slim-extras in build-and-deploy (at most the number of integrations it checks); set by the setup
+    type: integer
+    default: 4
 
 orbs:
   aws-cli: circleci/aws-cli@4.1.3
@@ -218,6 +232,9 @@ jobs:
             . .venv/bin/activate
             pip install --no-cache-dir --upgrade pip
             pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt -r requirements-cloudrun.txt -r requirements-lambda.txt -r requirements-azure.txt
+            # tests/test_packages.py reads setup.py's find_packages. A Python 3.13 venv has no
+            # setuptools, and pip-compile leaves it out of the requirements files: pinned here.
+            pip install --no-cache-dir "setuptools==84.2.1"
       - run:
           name: 'Run black / pyright'
           command: |
@@ -228,11 +245,14 @@ jobs:
       # to their distributions), and the requirements/ files the Docker test images don't copy.
       # test_image_checks_selection.py also runs in the bare venv below; here its tests that
       # need every driver installed run too.
+      # tests/test_packages.py: every code directory under apollo/ ships in the pip package
+      # (needs setup.py, which the Docker test images don't copy, and setuptools).
       - run:
-          name: Run requirements layout tests
+          name: Run requirements layout and package tests
           command: |
             . .venv/bin/activate
-            MCD_REQUIRE_ALL_DRIVERS=1 python -m pytest -p no:cacheprovider tests/test_requirements.py tests/test_image_checks_selection.py
+            MCD_REQUIRE_ALL_DRIVERS=1 python -m pytest -p no:cacheprovider tests/test_requirements.py \
+              tests/test_image_checks_selection.py tests/test_packages.py
       # The `tests` Docker stages don't copy scripts/ or the .in files, so the CI scripts' tests
       # run here, in a bare venv with only pytest (+ boto3 for scripts/layer3/agent_lease.py):
       # the other scripts must work with the stdlib alone.
@@ -406,6 +426,8 @@ jobs:
   # Branch builds: build one shipped image locally (never pushed) and run the contract
   # checks on it. Only added to the pipeline for packaging changes, for the targets the
   # impact map selects (see .circleci/config.yml and scripts/image_checks/pipeline_setup.py).
+  # With `integrations` set, a slim image (docs/slim-builds-ci.md): the build argument
+  # MCD_INTEGRATIONS selects what it ships, and the checks read the selection from the image.
   image-check:
     machine:
       image: ubuntu-2204:current
@@ -414,20 +436,76 @@ jobs:
         description: Dockerfile stage to build and check
         type: enum
         enum: ["generic", "cloudrun", "lambda", "azure"]
+      integrations:
+        description: MCD_INTEGRATIONS build argument; "all" builds the full image
+        type: string
+        default: all
     steps:
       - checkout
       - run:
-          name: Build << parameters.target >> image
+          name: Build << parameters.target >> image (MCD_INTEGRATIONS=<< parameters.integrations >>)
           command: |
             started=$SECONDS
             docker build --target << parameters.target >> \
               --build-arg code_version=0.0.0-ci --build-arg build_number=<< pipeline.number >> \
+              --build-arg MCD_INTEGRATIONS="<< parameters.integrations >>" \
               --tag apollo-check:<< parameters.target >> .
             echo "build took $((SECONDS - started))s"
+      - run:
+          name: The image ships the selection it was built with
+          command: |
+            built=$(docker image inspect apollo-check:<< parameters.target >> \
+              --format '{{range .Config.Env}}{{println .}}{{end}}' \
+              | sed -n 's/^MCD_INTEGRATIONS=//p')
+            if [ "$built" != "<< parameters.integrations >>" ]; then
+              echo "slim-check image: apollo-check:<< parameters.target >> has MCD_INTEGRATIONS='$built', built with '<< parameters.integrations >>'"
+              exit 1
+            fi
+            echo "MCD_INTEGRATIONS=$built"
       - image-contract-checks:
           image: apollo-check:<< parameters.target >>
           target: << parameters.target >>
           version: 0.0.0-ci,<< pipeline.number >>
+
+  # Slim builds (docs/slim-builds-ci.md). Plain venvs, no Docker build, no secrets. Every
+  # failure prints one `slim-check <integration or core>: ...` line, repeated at the end.
+  # Core only (mcd-agent without extras): no integration driver is installed, every entry point
+  # imports, the agent serves requests with every driver blocked. Every build; build-ok needs it.
+  slim-core:
+    docker:
+      - image: cimg/python:3.13
+    steps:
+      - checkout
+      - run:
+          name: Core-only install starts without any integration driver
+          command: scripts/slim_checks/run.sh core
+
+  # Core plus one extra at a time, for every integration in the manifest, split across the
+  # nodes: the integration's driver and client modules import, and its unit tests pass.
+  slim-extras:
+    docker:
+      - image: cimg/python:3.13
+    parallelism: << parameters.parallelism >>
+    parameters:
+      parallelism:
+        type: integer
+        default: 4
+      integrations:
+        description: Integrations to check, csv (empty = every one in the manifest)
+        type: string
+        default: ""
+    steps:
+      - checkout
+      # The images install the system libraries drivers load at import (Dockerfile); pyodbc
+      # needs unixODBC's libodbc. Other system libraries are covered by the slim image checks.
+      - run:
+          name: Install unixODBC (pyodbc loads libodbc at import)
+          command: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends unixodbc
+      - run:
+          name: Core + one extra at a time (this node's share of the manifest)
+          command: |
+            scripts/slim_checks/run.sh extras --only "<< parameters.integrations >>" \
+              --shard "$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"
 
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
   # its connections through Monte Carlo. Only on org feature branches with a packaging change,
@@ -1085,8 +1163,39 @@ workflows:
   version: 2
 
   build-and-deploy:
+    # A scheduled slim-nightly pipeline runs only the slim-nightly workflow below.
+    when:
+      not: << pipeline.parameters.slim_nightly >>
     jobs:
       - run-linter
+      # Slim builds (docs/slim-builds-ci.md). The setup keeps slim-extras and the slim image check
+      # on a feature branch that changes what slim installs depend on, slim-extras for the
+      # integrations whose client code or tests a branch changes, and every integration's
+      # slim-extras on main and in the merge queue.
+      - slim-core
+      # slim:begin extras
+      - slim-extras:
+          parallelism: << pipeline.parameters.slim_extras_parallelism >>
+          integrations: << pipeline.parameters.slim_extras_integrations >>
+          filters:
+            branches:
+              ignore:
+                - dev
+      # slim:end extras
+      # slim:begin image
+      # Oracle (Instant Client) and SQL Server (ODBC) need the most from the image, and two
+      # integrations at once exercise the selection's merge: one build covers all three.
+      - image-check:
+          name: slim-image-check-generic
+          target: generic
+          integrations: oracle,sql-server
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+      # slim:end image
       - run-test-docker:
           # run for all tags and branches, we need to add this so the job is available for the prod build jobs
           filters:
@@ -2050,6 +2159,9 @@ workflows:
             - run-linter
             - run-test-docker
             - run-test-docker-azure
+            - slim-core
+            - slim-extras  # slim:extras
+            - slim-image-check-generic  # slim:image
             - image-check-generic  # image-check:generic
             - image-check-cloudrun  # image-check:cloudrun
             - image-check-lambda  # image-check:lambda
@@ -2064,3 +2176,28 @@ workflows:
               ignore:
                 - dev
                 - main
+
+  # Nightly slim coverage (docs/slim-builds-ci.md): a scheduled pipeline on main with
+  # slim_nightly=true. Every extra, and one slim image per shipped target: one integration, two
+  # integrations, Oracle, SQL Server (ODBC). Nothing here needs a context or a secret.
+  slim-nightly:
+    when: << pipeline.parameters.slim_nightly >>
+    jobs:
+      - slim-core
+      - slim-extras
+      - image-check:
+          name: slim-image-check-lambda-snowflake
+          target: lambda
+          integrations: snowflake
+      - image-check:
+          name: slim-image-check-cloudrun-databricks-postgres
+          target: cloudrun
+          integrations: databricks,postgres
+      - image-check:
+          name: slim-image-check-generic-oracle
+          target: generic
+          integrations: oracle
+      - image-check:
+          name: slim-image-check-azure-sql-server
+          target: azure
+          integrations: sql-server
