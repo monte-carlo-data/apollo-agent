@@ -31,7 +31,9 @@ Rules, checked by `tests/test_requirements.py`:
   never uses (DataFrame APIs, test extras), are listed with a reason in the test, and so are the
   optional packages a driver uses without declaring them (pyarrow converts nanosecond values with
   pandas, so `dremio.in` lists pandas).
-- Each selection is dependency-closed: every dependency of a selected package is selected.
+- Each selection is dependency-closed: every dependency of a selected package (and of the extras
+  it asks for) is selected. Checked for the platform the tests run on (CI: Python 3.13, x86_64);
+  elsewhere `pip check` after the install below catches a gap.
 - What `apollo/agent` imports is listed in `core.in` itself, not left to another core package's
   dependencies.
 
