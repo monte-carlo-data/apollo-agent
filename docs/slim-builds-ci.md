@@ -90,8 +90,10 @@ When it runs, and for which integrations:
 - the integrations a feature branch's client code or tests belong to, when it changes files
   under `apollo/integrations/` or `tests/` and nothing above (Markdown files never count) (`slim_check.py affected`: a
   client module or a helper named after an integration, or a test file, maps to its
-  integration; shared code such as `apollo/integrations/db/base_db_proxy_client.py`, the proxy
-  client factory or a test helper maps to all of them);
+  integration; shared code such as `apollo/integrations/db/base_db_proxy_client.py`, core code
+  such as the storage readers in `apollo/integrations/s3/`, a client module that agent code
+  outside `apollo/integrations/` imports (the AWS secrets and KMS clients, for example), the
+  CTP defaults, the proxy client factory or a test helper maps to all of them);
 - every integration in the merge queue and on every merge to `main`.
 
 `build-ok` requires it when it runs, so it gates the merge queue.
@@ -173,7 +175,9 @@ test jobs. On a branch they finish before those do; in the merge queue `build-ok
 
 ## Running locally
 
-Plain venvs under `/tmp/slim-venvs` (override with `SLIM_VENVS`), no Docker. CI runs them on
+Plain venvs under `/tmp/slim-venvs` (override with `SLIM_VENVS`), no Docker. The wheel is built
+from a copy of the checkout without `build/` and `*.egg-info`, so a stale local build cannot hide
+a missing package. CI runs them on
 Linux with Python 3.13; some drivers only ship Linux wheels, so run them in a container on other
 systems:
 

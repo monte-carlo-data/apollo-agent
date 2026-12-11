@@ -420,3 +420,17 @@ def test_e2e_client_change_runs_extras_for_its_integration(repo):
     parameters = json.loads((repo / "parameters.json").read_text())
     assert parameters["slim_extras_integrations"] == "snowflake"
     assert parameters["slim_extras_parallelism"] == 1
+
+
+# -- tests/test_packages.py runs (and cannot skip) in run-linter -------------------------------
+
+
+def test_run_linter_runs_the_package_test_with_pinned_setuptools():
+    job = CONTINUE.read_text().split("\n  run-linter:\n", 1)[1].split("\n\n", 1)[0]
+    install = job.split("name: Install dependencies", 1)[1].split("- run:", 1)[0]
+    assert re.search(
+        r"pip install --no-cache-dir \"?setuptools==\d+(\.\d+)*\"?\n", install
+    )
+    assert "tests/test_packages.py" in job
+    text = (ROOT / "tests" / "test_packages.py").read_text()
+    assert "importorskip" not in text and "\nimport setuptools  # noqa: E402\n" in text

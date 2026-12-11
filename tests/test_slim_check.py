@@ -431,6 +431,19 @@ def test_static_client_modules_match_the_factory():
         ),
         (["apollo/integrations/db/base_db_proxy_client.py"], None),
         (["apollo/agent/proxy_client_factory.py"], None),
+        # Core storage: no integration's client lives in these packages.
+        (["apollo/integrations/s3/s3_reader_writer.py"], None),
+        (["apollo/integrations/s3/s3_base_reader_writer.py"], None),
+        (["apollo/integrations/s3_compatible/s3_compatible_reader_writer.py"], None),
+        # Imported by agent code outside apollo/integrations/ (apollo/agent, apollo/credentials).
+        (["apollo/integrations/aws/asm_proxy_client.py"], None),
+        (["apollo/integrations/aws/kms_proxy_client.py"], None),
+        (["apollo/integrations/db/clickhouse_proxy_client.py"], None),
+        (["apollo/integrations/db/salesforce_data_cloud_proxy_client.py"], None),
+        # The CTP registry loads every default.
+        (["apollo/integrations/ctp/defaults/bigquery.py"], None),
+        # Still narrowed: a client nothing outside the integrations imports.
+        (["apollo/integrations/aws/glue_proxy_client.py"], {"aws-services"}),
         (["tests/conftest.py"], None),
         (["apollo/integrations/ctp/registry.py"], None),
     ],
@@ -561,3 +574,36 @@ def test_run_sh_extra_records_the_check_failures_of_its_venv(tmp_path):
     )
     failures = [l[2:] for l in proc.stdout.splitlines() if l.startswith("F:")]
     assert failures == ["slim-check alpha: alpha.client needs module x"], proc.stdout
+
+
+@pytest.mark.parametrize("with_git", [True, False])
+def test_run_sh_builds_the_wheel_from_a_clean_copy(tmp_path, with_git):
+    # A stale build/ or egg-info in the checkout must not reach the wheel (setuptools reuses
+    # build/lib, which would hide a package that lost its __init__.py).
+    root = tmp_path / "checkout"
+    _write(root / "setup.py", "")
+    _write(root / "apollo" / "x.py", "")
+    _write(root / "build" / "lib" / "apollo" / "stale.py", "")
+    _write(root / "mcd_agent.egg-info" / "SOURCES.txt", "")
+    _write(root / ".gitignore", "build/\n*.egg-info/\n")
+    if with_git:
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(
+            ["git", "-C", str(root), "add", "setup.py", ".gitignore"], check=True
+        )
+    fake = _write(
+        tmp_path / "fake-python",
+        "#!/bin/sh\n"
+        'pwd > "$SLIM_VENVS/cwd"\n'
+        'find . -mindepth 1 | sort > "$SLIM_VENVS/listing"\n'
+        'touch "$SLIM_VENVS/wheel/mcd_agent-0.0.0-py3-none-any.whl"\n',
+    )
+    fake.chmod(0o755)
+    venvs = tmp_path / "venvs"
+    venvs.mkdir()
+    proc = _bash(f'ROOT="{root}"; build_wheel', SLIM_VENVS=str(venvs), PYTHON=str(fake))
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert Path((venvs / "cwd").read_text().strip()).resolve() != root.resolve()
+    listing = (venvs / "listing").read_text().split()
+    assert "./setup.py" in listing and "./apollo/x.py" in listing  # untracked files too
+    assert not [f for f in listing if f.startswith(("./build", "./mcd_agent.egg-info"))]
