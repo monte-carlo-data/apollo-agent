@@ -1,0 +1,8 @@
+# Integration `salesforce-data-cloud` (connection types: salesforce-data-cloud). Extra: mcd-agent[salesforce-data-cloud].
+# pyarrow, numpy and pandas come with salesforce-cdp-connector; their floors are repeated from
+# dremio.in and databricks.in so this file stands alone.
+
+salesforce-cdp-connector==1.0.19  # For Salesforce Data Cloud integration (YET-615: dataspace= support)
+pyarrow==26.0.1  # CVE-2026-25087 (Python bindings unaffected per GHSA-rgxp-2hwp-jwgg, but Trivy/Scout flag <23.0.1); CVE-2026-111497 (bundled Brotli decoder, fixed 26.0.1)
+numpy>=2.1.0  # numpy 2 required for Python 3.13: cp313 wheels first shipped in 2.1.0. The old "numpy.dtype size changed" ABI risk (https://github.com/numpy/numpy/issues/26710) is moot once every native dep is built against numpy 2.
+pandas>=2.3.3  # lowest release with a cp314 wheel (azure image, YET-2254); transitive

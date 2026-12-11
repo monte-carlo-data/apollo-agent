@@ -154,22 +154,76 @@ from deploying what it wants to the test agent, which the run role's limits boun
 
 `ci_steps.py validate` runs `mc_check.py validate` on the connection types that are both in
 `layer3_connection_types` and in the context's connection id map. Requested types with
-no test connection are printed as manual-checklist items and do not fail the job. If none of
-the requested types has a test connection, nothing is validated and the job passes.
+no test connection are printed as manual-checklist items and do not fail the job.
+
+If none of the requested types has a test connection (or no type was requested), every
+test connection in the map is validated instead, so a run never passes without validating
+anything:
+
+```
+no test connection on this agent (manual checklist): athena, glue
+none of the requested connection types has a test connection here; validating every test connection instead: postgres, snowflake, sql-server
+```
+
+The requested types stay on the manual checklist: the fallback does not cover them. The
+rest of the gate is the same as for any run (outcomes, retries, expected warnings and
+stale notices). `mc_check.py` only gets types that have a test connection, so its summary
+counts the connections it validated and `NOT_COVERED` is 0 in CI; the types with no test
+connection are the ones on the manual-checklist line. Only when the map itself is empty
+is nothing validated, and the job passes.
 
 | outcome per connection | job |
 |---|---|
 | PASS | passes |
-| WARN (optional access missing, e.g. BigQuery or Databricks today) | **passes** (default) |
+| EXPECTED (every warning is on the [expected-warnings list](#expected-warnings)) | passes |
+| WARN (at least one warning that is not on the list) | **passes** (default) |
 | FAIL | fails, after retries |
 | every connection BACKEND or SKIP (nothing validated) | fails, after retries |
+| no requested type has a test connection | every test connection is validated; the rows above apply |
+| the agent has no test connection at all | passes, nothing validated |
 
 Validation can fail for a couple of minutes right after a change to the agent (seen after
 applies that touched its secret-read policy). So a FAIL is retried: 3 runs, 90 s apart (`validate_attempts`, `validate_retry_wait` on `layer3-run`).
 Only the last run counts.
 
 To make WARN fail the job too, set `fail_on_warn: true` on `layer3-run-aws` in the
-`build-and-deploy` workflow of `.circleci/continue_config.yml`.
+`build-and-deploy` workflow of `.circleci/continue_config.yml`. EXPECTED still passes then.
+
+### Expected warnings
+
+Some validations warn on every run by design: the test identity deliberately has no access
+to some objects, or the test data has nothing for the validation to read. They are listed in
+`scripts/layer3/expected_warnings.toml`, so that a new warning stands out in the log:
+
+```
+databricks-metastore-sql-warehouse: WARN
+  - validate_some_new_check: WARN
+  - validate_query_log_table_access: EXPECTED
+bigquery: EXPECTED
+  - validate_external_table_access: EXPECTED
+summary: FAIL=0 PASS=3 EXPECTED=1 WARN=1 SKIP=0 BACKEND=0 NOT_COVERED=0
+```
+
+- A listed validation that warns prints as `EXPECTED`. A connection whose only warnings are
+  listed ones ends `EXPECTED`; one with any other warning ends `WARN`, with the new
+  warnings first. The summary counts the two apart.
+- The list never hides a failure: a listed validation that fails is a `FAIL`, and the
+  connection fails the gate as before.
+- A listed validation that passes prints `stale expected warning: <type> <validation>
+  passed; remove it from expected_warnings.toml`. The gate does not fail on it. There is no
+  notice for a connection that was not validated in the run or whose run ended BACKEND or
+  SKIP.
+- The report has, per connection, `expected_warnings` (the listed validations that warned;
+  they are also in `failed_validations`) and `stale_expected_warnings`.
+
+To add an entry, add the validation's name to the `[[expected]]` block of its connection
+type (the REST v2 type, as in `layer3_connection_types`), or add a block with
+`connection_type`, `reason` and `validations`. Keep the reason generic: no names of our
+environments, this repository is public. Add one only for a warning that is there by
+design; a warning that should go away is fixed on the test connection instead. To remove
+an entry, delete the name (and the block when it was the last one). A file that does not
+parse, or a block without one of the three keys, fails the step with exit code 2;
+`tests/test_mc_check.py` checks the checked-in file.
 
 Health fails the job if the agent doesn't report the branch's version, build and image
 digest within `health_timeout` (600 s; `layer3-run` parameter).
@@ -292,6 +346,7 @@ push` prints the digest.
 | `scripts/image_checks/pipeline_setup.py` | which platforms and connection types run |
 | `scripts/layer3/ci_steps.py` | OIDC role assumption, quiet docker runs with redaction, release mirror and digest check, image digest records, connection ids file, Lambda image update by digest, the gate |
 | `scripts/layer3/agent_lease.py`, `scripts/layer3/mc_check.py` | lease and Monte Carlo checks ([README](../scripts/layer3/README.md)) |
+| `scripts/layer3/expected_warnings.toml` | [warnings expected on every run](#expected-warnings), per connection type |
 
 Tests (`tests/test_layer3_*.py`, `tests/test_agent_lease.py`, `tests/test_mc_check.py`) run
 in `run-linter` with a bare Python (pytest + boto3).

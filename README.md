@@ -412,10 +412,10 @@ aws lambda invoke --profile <aws_profile> --function-name <lambda_arn> --cli-bin
 ## Fixing Vulnerabilities and Verifying Library Upgrades
 
 ### 1. Updating Vulnerable Dependencies
-If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package in `requirements.in` to the latest secure version. For example, to update `teradatasql`:
+If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package to the latest secure version in the file under `requirements/` that lists it: `requirements/core.in` or the file of the integration that needs it (`requirements.in` only includes them; see [docs/requirements.md](docs/requirements.md)). For example, to update `teradatasql`:
 
 ```shell
-# Edit requirements.in and set the desired version, e.g.:
+# Edit requirements/teradata.in and set the desired version, e.g.:
 teradatasql==20.0.0.30
 
 # Recompile the locks, requirements.txt first (the others are constrained by it).

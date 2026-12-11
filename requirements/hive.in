@@ -1,0 +1,6 @@
+# Integration `hive` (connection types: hive). Extra: mcd-agent[hive].
+# thrift is shared with databricks.in (same pin).
+
+impyla==0.24.0  # 0.22.0 and 0.23.0 hard-pin thrift==0.16.0; 0.24.0 is the first release to relax that to thrift>=0.23.0. `Connection.cursor(close_finished_queries=...)`, which hive_proxy_client depends on, is unchanged
+thrift>=0.25.0  # CVE-2026-66055, CVE-2026-66858, CVE-2026-85087, CVE-2026-85494, CVE-2026-94634, CVE-2026-94636, CVE-2026-94654 (fixed in 0.25.0; earlier floors cleared 13 more). databricks-sql-connector 4.8.0 caps thrift <0.26.0, so a 0.26 bump needs a connector bump too. Pinned directly so a connector that relaxes its floor can't drag us back
+bitarray>=3.7.2  # lowest release with a cp314 wheel (azure image, YET-2254); transitive via impyla

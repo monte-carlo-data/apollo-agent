@@ -1,0 +1,7 @@
+# Integration `salesforce-crm` (connection types: salesforce-crm). Extra: mcd-agent[salesforce-crm].
+# platformdirs is shared with snowflake.in (same pin).
+
+simple-salesforce==1.12.11
+zeep>=4.3.3  # GHSA-4cc2-g9w2-fhf6 (SSRF via WSDL/XSD parsing); transitive via simple-salesforce
+lxml>=6.2.1  # CVE-2026-41066 (XXE), VULN-2846; 6.2.1 completes the GHSA-59qx-3jjv-x996 fix
+platformdirs>=4.14.8  # VULN-2083, VULN-2858 (AIKIDO-2026-777134); transitive via snowflake-connector-python/zeep

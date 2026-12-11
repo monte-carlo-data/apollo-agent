@@ -1,0 +1,2 @@
+# Integration `fivetran` (connection types: fivetran). Extra: mcd-agent[fivetran].
+# Runs on core packages only; the file exists so the extra does.

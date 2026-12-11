@@ -7,14 +7,15 @@ from datetime import datetime
 from typing import List, Optional, Dict
 
 from apollo.common.agent.env_vars import CLIENT_CACHE_EXPIRATION_SECONDS_ENV_VAR
+from apollo.agent.integrations import (
+    check_connection_type_allowed,
+    filter_allowed_connection_types,
+    missing_driver_error,
+)
 from apollo.common.agent.models import AgentError
 from apollo.common.agent.serde import decode_dictionary
 from apollo.integrations.base_proxy_client import BaseProxyClient
 from apollo.integrations.ctp.registry import CtpRegistry
-from apollo.integrations.db.salesforce_data_cloud_proxy_client import (
-    SalesforceDataCloudProxyClient,
-    SalesforceDataCloudCredentials,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -312,6 +313,12 @@ def _get_proxy_client_salesforce_data_cloud(
     raw_credentials: dict | None,
     platform: str = "",
 ) -> BaseProxyClient:
+    # import driver modules only when needed
+    from apollo.integrations.db.salesforce_data_cloud_proxy_client import (
+        SalesforceDataCloudCredentials,
+        SalesforceDataCloudProxyClient,
+    )
+
     _ATTR_CONNECT_ARGS = "connect_args"
     if not raw_credentials or _ATTR_CONNECT_ARGS not in raw_credentials:
         raise ValueError(
@@ -498,8 +505,11 @@ _CLIENT_FACTORY_MAPPING = {
 
 
 def get_native_connection_types() -> list[str]:
-    """Return a sorted list of all native (built-in) connection type identifiers."""
-    return sorted(_CLIENT_FACTORY_MAPPING.keys())
+    """
+    Return a sorted list of the native (built-in) connection type identifiers this agent serves:
+    all of them, or the ones its integration selection (MCD_INTEGRATIONS) allows.
+    """
+    return filter_allowed_connection_types(sorted(_CLIENT_FACTORY_MAPPING.keys()))
 
 
 class ProxyClientFactory:
@@ -569,6 +579,27 @@ class ProxyClientFactory:
 
     @classmethod
     def _create_proxy_client(
+        cls,
+        connection_type: str,
+        credentials: Optional[Dict],
+        platform: str,
+        ctp_config: Optional[Dict] = None,
+    ) -> BaseProxyClient:
+        # Refuse integrations this agent was not built with before any client code runs.
+        check_connection_type_allowed(connection_type)
+        try:
+            return cls._build_proxy_client(
+                connection_type, credentials, platform, ctp_config=ctp_config
+            )
+        except ModuleNotFoundError as exc:
+            # A driver that is not installed: report the integration, not the module.
+            error = missing_driver_error(connection_type, exc)
+            if error:
+                raise error from exc
+            raise
+
+    @classmethod
+    def _build_proxy_client(
         cls,
         connection_type: str,
         credentials: Optional[Dict],

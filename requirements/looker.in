@@ -1,0 +1,3 @@
+# Integration `looker` (connection types: looker). Extra: mcd-agent[looker].
+
+looker-sdk==24.2.0

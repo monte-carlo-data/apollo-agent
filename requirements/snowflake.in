@@ -1,0 +1,7 @@
+# Integration `snowflake` (connection types: snowflake). Extra: mcd-agent[snowflake].
+
+snowflake-connector-python>=4.8.1,<5  # 3.x capped cffi<2.0.0 which blocks cryptography>=46; >=4.7.1 for AIKIDO-2026-572073; >=4.7.3 for CVE-2026-86597; >=4.8.1 lifts the filelock<4 cap; 5.x is a new major
+pyOpenSSL>=26.3.0  # CVE-2026-27459 (buffer overflow); >=26.3.0 to allow cryptography>=49 (26.2.0 capped cryptography<49)
+filelock>=4.2.1  # CVE-2026-22701, CVE-2025-68146; CVE-2026-112907..112940 (fix 4.2.1); transitive via snowflake-connector-python
+tomlkit>=0.15.1  # AIKIDO-2026-525182; transitive via snowflake-connector-python
+platformdirs>=4.14.8  # VULN-2083, VULN-2858 (AIKIDO-2026-777134); transitive via snowflake-connector-python/zeep

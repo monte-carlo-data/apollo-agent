@@ -405,6 +405,9 @@ def report(tmp_path):
     return json.loads((tmp_path / "report.json").read_text())
 
 
+NO_EXPECTED = {"expected_warnings": [], "stale_expected_warnings": []}
+
+
 def accepted(run_id):
     return (202, run_payload("running", run_id=run_id), {"Retry-After": "3"})
 
@@ -463,30 +466,35 @@ def test_validate_classifies_and_writes_report(fake, clock, tmp_path, outputs, c
             "connection_id": "conn-pg",
             "outcome": "PASS",
             "failed_validations": [],
+            **NO_EXPECTED,
         },
         {
             "connection_type": "athena",
             "connection_id": "conn-at",
             "outcome": "FAIL",
             "failed_validations": [{"name": "query"}],
+            **NO_EXPECTED,
         },
         {
             "connection_type": "glue",
             "connection_id": "conn-gl",
             "outcome": "WARN",
             "failed_validations": [{"name": "perm"}],
+            **NO_EXPECTED,
         },
         {
             "connection_type": "sql-server",
             "connection_id": "conn-ss",
             "outcome": "SKIP",
             "failed_validations": [],
+            **NO_EXPECTED,
         },
         {
             "connection_type": "snowflake",
             "connection_id": None,
             "outcome": "NOT_COVERED",
             "failed_validations": [],
+            **NO_EXPECTED,
         },
     ]
     out = capsys.readouterr()
@@ -499,7 +507,10 @@ def test_validate_classifies_and_writes_report(fake, clock, tmp_path, outputs, c
     assert "denied" not in everything and "slow" not in everything
     assert "athena: FAIL\n  - query: FAIL\n" in out.out
     assert "glue: WARN\n  - perm: WARN\n" in out.out
-    assert "summary: FAIL=1 PASS=1 WARN=1 SKIP=1 BACKEND=0 NOT_COVERED=1" in out.out
+    assert (
+        "summary: FAIL=1 PASS=1 EXPECTED=0 WARN=1 SKIP=1 BACKEND=0 NOT_COVERED=1"
+        in out.out
+    )
     post = next(c for c in fake.calls if c[0] == "POST")
     assert post[2]["Authorization"] == "Bearer key-id:key-token"
     assert "x-mcd-id" not in post[2]
@@ -662,6 +673,7 @@ def test_validate_plain_map_file(fake, clock, tmp_path):
                 "connection_id": None,
                 "outcome": "NOT_COVERED",
                 "failed_validations": [],
+                **NO_EXPECTED,
             }
         ],
     }
@@ -778,3 +790,305 @@ def test_validate_terraform_output_without_value_is_usage_error(
     args = validate_args(terraform_outputs, tmp_path, "postgres")
     args[2] = f"{terraform_outputs}:connection_ids"
     assert mc.main(args) == 2
+
+
+# ------------------------------------------------------------------ expected warnings
+
+EXPECTED_LIST = """
+[[expected]]
+connection_type = "glue"
+reason = "the test identity has no access to these tables"
+validations = ["listed_a", "listed_b"]
+"""
+
+
+def warned(name):
+    return validation(name, warnings=[issue("no access")])
+
+
+def run_glue(
+    fake, tmp_path, outputs, *validations, types="glue", expected=EXPECTED_LIST
+):
+    """Validate the glue connection against a run with these validations."""
+    listed = tmp_path / "expected.toml"
+    listed.write_text(expected)
+    fake.add("POST", "/api/v2/connections/conn-gl/validate", accepted("r-gl"))
+    fake.add("GET", "/api/v2/validations/r-gl", completed_with(*validations))
+    args = validate_args(outputs, tmp_path, types, "--expected-warnings", str(listed))
+    return mc.main(args)
+
+
+def test_only_expected_warnings_is_expected(fake, clock, tmp_path, outputs, capsys):
+    rc = run_glue(
+        fake,
+        tmp_path,
+        outputs,
+        validation("ok"),
+        warned("listed_a"),
+        warned("listed_b"),
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "glue: EXPECTED\n  - listed_a: EXPECTED\n  - listed_b: EXPECTED\n" in out
+    assert "WARN\n" not in out and "stale" not in out
+    assert (
+        "summary: FAIL=0 PASS=0 EXPECTED=1 WARN=0 SKIP=0 BACKEND=0 NOT_COVERED=0" in out
+    )
+    assert report(tmp_path)["results"] == [
+        {
+            "connection_type": "glue",
+            "connection_id": "conn-gl",
+            "outcome": "EXPECTED",
+            "failed_validations": [{"name": "listed_a"}, {"name": "listed_b"}],
+            "expected_warnings": ["listed_a", "listed_b"],
+            "stale_expected_warnings": [],
+        }
+    ]
+
+
+def test_an_unexpected_warning_keeps_the_connection_warn(
+    fake, clock, tmp_path, outputs, capsys
+):
+    rc = run_glue(
+        fake, tmp_path, outputs, warned("listed_a"), warned("new"), warned("listed_b")
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    # The new warning is printed first.
+    assert (
+        "glue: WARN\n  - new: WARN\n  - listed_a: EXPECTED\n  - listed_b: EXPECTED\n"
+        in out
+    )
+    assert (
+        "summary: FAIL=0 PASS=0 EXPECTED=0 WARN=1 SKIP=0 BACKEND=0 NOT_COVERED=0" in out
+    )
+    (result,) = report(tmp_path)["results"]
+    assert result["outcome"] == "WARN"
+    assert result["failed_validations"] == [
+        {"name": "new"},
+        {"name": "listed_a"},
+        {"name": "listed_b"},
+    ]
+    assert result["expected_warnings"] == ["listed_a", "listed_b"]
+
+
+def test_a_listed_validation_that_fails_is_a_fail(
+    fake, clock, tmp_path, outputs, capsys
+):
+    failed = validation(
+        "listed_a", passed=False, status="failed", errors=[issue("denied")]
+    )
+    assert run_glue(fake, tmp_path, outputs, failed, warned("listed_b")) == 1
+    out = capsys.readouterr().out
+    assert "glue: FAIL\n  - listed_a: FAIL\n" in out
+    assert "EXPECTED=0" in out and "stale" not in out
+    (result,) = report(tmp_path)["results"]
+    assert result["outcome"] == "FAIL"
+    assert result["expected_warnings"] == []
+
+
+def test_a_listed_validation_that_passes_gets_a_stale_notice(
+    fake, clock, tmp_path, outputs, capsys
+):
+    rc = run_glue(fake, tmp_path, outputs, validation("listed_a"), warned("listed_b"))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "glue: EXPECTED\n  - listed_b: EXPECTED\n" in out
+    (notice,) = [l for l in out.splitlines() if l.startswith("stale expected warning")]
+    assert notice == (
+        "stale expected warning: glue listed_a passed; remove it from expected.toml"
+    )
+    (result,) = report(tmp_path)["results"]
+    assert result["expected_warnings"] == ["listed_b"]
+    assert result["stale_expected_warnings"] == ["listed_a"]
+
+
+def test_stale_notice_when_every_listed_validation_passes(
+    fake, clock, tmp_path, outputs, capsys
+):
+    rc = run_glue(fake, tmp_path, outputs, validation("listed_a"), validation("other"))
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "glue: PASS\n" in out
+    # listed_b is not in the run: only a validation that passed is called stale.
+    assert out.count("stale expected warning") == 1 and "listed_a passed" in out
+    assert report(tmp_path)["results"][0]["outcome"] == "PASS"
+
+
+@pytest.mark.parametrize(
+    "response, outcome",
+    [
+        (mc.HttpError(503), "BACKEND"),
+        (completed_with(validation("listed_a", status="skipped", passed=None)), "SKIP"),
+    ],
+)
+def test_no_stale_notice_for_backend_skip_or_types_not_validated(
+    fake, clock, tmp_path, outputs, capsys, response, outcome
+):
+    listed = tmp_path / "expected.toml"
+    listed.write_text(EXPECTED_LIST + EXPECTED_LIST.replace("glue", "snowflake"))
+    if isinstance(response, Exception):
+        fake.add("POST", "/api/v2/connections/conn-gl/validate", response)
+    else:
+        fake.add("POST", "/api/v2/connections/conn-gl/validate", accepted("r-gl"))
+        fake.add("GET", "/api/v2/validations/r-gl", response)
+    # snowflake has no test connection (NOT_COVERED); athena is listed nowhere and is
+    # not requested.
+    args = validate_args(outputs, tmp_path, "glue,snowflake")
+    assert mc.main([*args, "--expected-warnings", str(listed)]) == 7
+    assert "stale" not in capsys.readouterr().out
+    results = report(tmp_path)["results"]
+    assert [r["outcome"] for r in results] == [outcome, "NOT_COVERED"]
+    assert all(r["stale_expected_warnings"] == [] for r in results)
+
+
+def test_gate_fallback_counts_and_expected_warnings(
+    fake, clock, tmp_path, outputs, capsys
+):
+    # ci_steps.py validate with a request the agent covers nothing of: mc_check.py gets
+    # every mapped type, so all of them count as validated and none as NOT_COVERED.
+    steps_spec = importlib.util.spec_from_file_location(
+        "layer3_ci_steps_for_mc_check", SCRIPT.with_name("ci_steps.py")
+    )
+    steps = importlib.util.module_from_spec(steps_spec)
+    sys.modules[steps_spec.name] = steps
+    steps_spec.loader.exec_module(steps)
+
+    connections = tmp_path / "connections.json"
+    ids = {"glue": "conn-gl", "athena": "conn-at"}
+    connections.write_text(json.dumps({"platform": "aws", "connection_ids": ids}))
+    listed = tmp_path / "expected.toml"
+    listed.write_text(EXPECTED_LIST + EXPECTED_LIST.replace("glue", "snowflake"))
+    fake.add("POST", "/api/v2/connections/conn-gl/validate", accepted("r-gl"))
+    fake.add(
+        "GET",
+        "/api/v2/validations/r-gl",
+        completed_with(validation("listed_a"), warned("listed_b")),
+    )
+    fake.add("POST", "/api/v2/connections/conn-at/validate", accepted("r-at"))
+    fake.add("GET", "/api/v2/validations/r-at", completed_with(validation("ok")))
+    codes = []
+
+    def runner(command):
+        codes.append(mc.main([*command[2:], "--expected-warnings", str(listed)]))
+        return codes[-1]
+
+    args = steps.parse_args(
+        [
+            "validate",
+            "--connections",
+            str(connections),
+            "--requested",
+            "snowflake,postgres",
+            "--report",
+            str(tmp_path / "report.json"),
+            "--fail-on-warn",
+        ]
+    )
+    assert steps.validate(args, runner, clock.sleep) == 0
+    assert codes == [0]
+    assert capsys.readouterr().out.splitlines() == [
+        "no test connection on this agent (manual checklist): snowflake, postgres",
+        "none of the requested connection types has a test connection here; "
+        "validating every test connection instead: athena, glue",
+        "athena: PASS",
+        "glue: EXPECTED",
+        "  - listed_b: EXPECTED",
+        # Stale notices are for validated connections only: none for snowflake.
+        "stale expected warning: glue listed_a passed; remove it from expected.toml",
+        "summary: FAIL=0 PASS=1 EXPECTED=1 WARN=0 SKIP=0 BACKEND=0 NOT_COVERED=0",
+        "gate: PASS",
+    ]
+    results = report(tmp_path)["results"]
+    assert [(r["connection_type"], r["outcome"]) for r in results] == [
+        ("athena", "PASS"),
+        ("glue", "EXPECTED"),
+    ]
+
+
+def test_a_connection_type_with_no_entries_is_unchanged(
+    fake, clock, tmp_path, outputs, capsys
+):
+    # The names are listed, but for another connection type.
+    rc = run_glue(
+        fake,
+        tmp_path,
+        outputs,
+        warned("listed_a"),
+        validation("listed_b"),
+        expected=EXPECTED_LIST.replace("glue", "athena"),
+    )
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "glue: WARN\n  - listed_a: WARN\n" in out
+    assert "EXPECTED=0 WARN=1" in out and "stale" not in out
+    assert report(tmp_path)["results"][0]["expected_warnings"] == []
+
+
+def test_expected_counts_as_validated(fake, clock, tmp_path, outputs, capsys):
+    # Exit 7 is "nothing validated"; an EXPECTED connection was validated.
+    rc = run_glue(fake, tmp_path, outputs, warned("listed_a"), types="glue,snowflake")
+    assert rc == 0
+    assert "nothing validated" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not toml [",
+        "expected = 1",
+        'expected = ["glue"]',
+        '[[expected]]\nconnection_type = "glue"\nvalidations = ["a"]',
+        '[[expected]]\nconnection_type = "glue"\nreason = "r"\nvalidations = []',
+        '[[expected]]\nconnection_type = "glue"\nreason = "r"\nvalidations = "a"',
+        '[[expected]]\nconnection_type = "glue"\nreason = " "\nvalidations = ["a"]',
+        '[[expected]]\nconnection_type = 1\nreason = "r"\nvalidations = ["a"]',
+    ],
+)
+def test_malformed_expected_warnings_exit_2(fake, tmp_path, outputs, capsys, text):
+    assert run_glue(fake, tmp_path, outputs, expected=text) == 2
+    assert "expected.toml" in capsys.readouterr().err
+    assert [c for c in fake.calls if c[0] == "POST"] == []
+
+
+def test_missing_expected_warnings_file_exit_2(fake, tmp_path, outputs):
+    args = validate_args(outputs, tmp_path, "glue")
+    assert mc.main([*args, "--expected-warnings", str(tmp_path / "none.toml")]) == 2
+
+
+def test_blocks_of_one_connection_type_are_merged(tmp_path):
+    listed = tmp_path / "expected.toml"
+    listed.write_text(
+        EXPECTED_LIST
+        + '[[expected]]\nconnection_type = "glue"\nreason = "r2"\nvalidations = ["c"]'
+    )
+    assert mc.load_expected_warnings(listed) == {
+        "glue": {
+            "listed_a": "the test identity has no access to these tables",
+            "listed_b": "the test identity has no access to these tables",
+            "c": "r2",
+        }
+    }
+
+
+def test_checked_in_expected_warnings_are_well_formed():
+    assert mc.DEFAULT_EXPECTED_WARNINGS.parent == SCRIPT.parent
+    expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
+    assert expected, "the list is empty: remove the feature or add an entry"
+    kebab = mc.re.compile(r"[a-z0-9]+(-[a-z0-9]+)*")
+    for connection_type, validations in expected.items():
+        assert kebab.fullmatch(connection_type), connection_type
+        for name, reason in validations.items():
+            assert mc.re.fullmatch(r"validate_[a-z0-9_]+", name), name
+            assert reason == reason.strip() and len(reason) >= 10, name
+    # No validation is listed twice for a connection type.
+    blocks = mc.tomllib.loads(mc.DEFAULT_EXPECTED_WARNINGS.read_text())["expected"]
+    listed = [(b["connection_type"], name) for b in blocks for name in b["validations"]]
+    assert len(listed) == len(set(listed))
+
+
+def test_checked_in_expected_warnings_content():
+    expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
+    assert set(expected) == {"databricks-metastore-sql-warehouse", "bigquery"}
+    assert len(expected["databricks-metastore-sql-warehouse"]) == 8
+    assert list(expected["bigquery"]) == ["validate_external_table_access"]

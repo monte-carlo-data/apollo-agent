@@ -62,6 +62,8 @@ def _never_called():
     [
         "requirements.txt",
         "requirements-lambda.in",
+        "requirements/core.in",
+        "requirements/snowflake.in",
         "requirements-dev.txt",
         "Dockerfile",
         ".dockerignore",

@@ -1,0 +1,10 @@
+# Integration `databricks` (connection types: databricks, databricks-rest). Extra: mcd-agent[databricks].
+
+databricks-sql-connector==4.8.0  # requires thrift>=0.24.0, which is what clears the thrift CVEs below; 4.2.5 held us at thrift 0.16.0 to match impyla's old pin. Default backend is still Thrift — the SEA/Rust kernel added in 4.3.0 is opt-in per connection (use_kernel=True) and we don't set it. 4.4.0 also raised the floor to Python 3.10 (we're on 3.13+) and started reporting cursor.rowcount for DML instead of a hardcoded -1. 4.2.6–4.7.x reject duplicate column names when concatenating Arrow results (databricks-sql-python#989); 4.8.0 fixes it, so don't go below 4.8.0
+databricks-sdk==0.39.0
+oauthlib>=4.0.0  # CVE-2026-118669 (YET-3479); transitive via databricks-sql-connector
+thrift>=0.25.0  # CVE-2026-66055, CVE-2026-66858, CVE-2026-85087, CVE-2026-85494, CVE-2026-94634, CVE-2026-94636, CVE-2026-94654 (fixed in 0.25.0; earlier floors cleared 13 more). databricks-sql-connector 4.8.0 caps thrift <0.26.0, so a 0.26 bump needs a connector bump too. Pinned directly so a connector that relaxes its floor can't drag us back
+numpy>=2.1.0  # numpy 2 required for Python 3.13: cp313 wheels first shipped in 2.1.0. The old "numpy.dtype size changed" ABI risk (https://github.com/numpy/numpy/issues/26710) is moot once every native dep is built against numpy 2.
+pandas>=2.3.3  # lowest release with a cp314 wheel (azure image, YET-2254); transitive
+lz4>=4.4.3  # lowest release with a cp313 wheel (no compiler in the image); transitive
+pyarrow==26.0.1  # optional for databricks-sql-connector, which fetches Arrow results when it is installed, as in the full image; same pin as dremio.in
