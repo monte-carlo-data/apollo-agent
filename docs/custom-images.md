@@ -8,15 +8,19 @@ argument.
 ## Before you build
 
 - **Source.** Clone the agent repository and check out the version you want to run. Agent
-  version `X.Y.Z` is built from the git tag `vX.Y.Z`:
+  version `X.Y.Z` is built from the git tag `vX.Y.Z`. Only versions whose checkout contains
+  this file (`docs/custom-images.md`) take `MCD_INTEGRATIONS`: an older one ignores the
+  argument (Docker only warns about an unused build argument) and builds a full image.
 
   ```shell
   git clone https://github.com/monte-carlo-data/apollo-agent.git
   cd apollo-agent
-  git checkout v1.15.7
+  git checkout v<version>
+  test -f docs/custom-images.md  # selections supported
   ```
 
-- **Docker** with BuildKit (the default builder since Docker 23). Images are `linux/amd64`. On
+- **Docker.** BuildKit (the default builder since Docker 23) builds only the stages a target
+  needs; the legacy builder works but builds every stage. Images are `linux/amd64`. On
   an ARM machine (Apple Silicon, Graviton) Docker emulates amd64, and a build takes several
   times longer than on an amd64 host: expect tens of minutes for a first, uncached build.
 - **Python 3.11 or newer** on the build host, only to list the integration names and to run
