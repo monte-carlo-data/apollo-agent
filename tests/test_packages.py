@@ -10,6 +10,7 @@ Dockerfile copies with the rest of apollo/; it has no __init__.py, so find_packa
 """
 
 import ast
+import fnmatch
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,9 @@ def _find_packages_call() -> ast.Call:
 def shipped_packages() -> set[str]:
     """The packages setup.py lists: its find_packages call, with its own arguments."""
     call = _find_packages_call()
+    assert (
+        not call.args
+    ), "setup.py passes find_packages positional arguments; update this test"
     kwargs = {k.arg: ast.literal_eval(k.value) for k in call.keywords if k.arg}
     assert (
         kwargs.pop("where") == "apollo"
@@ -58,13 +62,24 @@ def code_directories() -> list[str]:
     return sorted(names)
 
 
+def _left_out_on_purpose(name: str) -> bool:
+    """apollo/interfaces/, and what setup.py's own exclude patterns leave out."""
+    relative = name.removeprefix("apollo.")
+    if relative.split(".")[0] in NOT_PACKAGED:
+        return True
+    keywords = _find_packages_call().keywords
+    exclude = {k.arg: ast.literal_eval(k.value) for k in keywords if k.arg}.get(
+        "exclude", []
+    )
+    return any(fnmatch.fnmatchcase(relative, pattern) for pattern in exclude)
+
+
 def test_every_code_directory_is_a_shipped_package():
     shipped = shipped_packages()
     missing = [
         name
         for name in code_directories()
-        if name.split(".")[1:2] not in ([n] for n in NOT_PACKAGED)
-        and name not in shipped
+        if not _left_out_on_purpose(name) and name not in shipped
     ]
     assert (
         not missing
