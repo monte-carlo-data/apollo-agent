@@ -566,6 +566,24 @@ def _named_after(stem: str, own: Ownership) -> str | None:
     return own.names[max(matches, key=len)] if matches else None
 
 
+def _imports_of(path: Path, root: Path) -> set[str]:
+    """Modules (and ``module.name`` candidates) a file imports, relative imports resolved."""
+    package = list(
+        path.relative_to(root).parts[:-1]
+    )  # the file's package, as dotted parts
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(), str(path))):
+        if isinstance(node, ast.ImportFrom):
+            # `from ..integrations.aws import kms_proxy_client`: relative to the package.
+            base = package[: len(package) - node.level + 1] if node.level else []
+            module = ".".join(base + ([node.module] if node.module else []))
+            found.add(module)
+            found.update(f"{module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Import):
+            found.update(alias.name for alias in node.names)
+    return found
+
+
 def _agent_imports(root: Path) -> set[str]:
     """The apollo.integrations modules that agent code outside apollo/integrations/ imports
     (apollo/agent/, apollo/credentials/, apollo/common/; not apollo/interfaces/, nor the proxy
@@ -580,17 +598,24 @@ def _agent_imports(root: Path) -> set[str]:
             continue
         if path == root / "apollo" / "agent" / "proxy_client_factory.py":
             continue  # loads each client lazily for its own connection type
-        package = list(relative[:-1])  # the file's package, as dotted parts
-        for node in ast.walk(ast.parse(path.read_text(), str(path))):
-            if isinstance(node, ast.ImportFrom):
-                # `from ..integrations.aws import kms_proxy_client`: relative to the package.
-                base = package[: len(package) - node.level + 1] if node.level else []
-                module = ".".join(base + ([node.module] if node.module else []))
-                found.add(module)
-                found.update(f"{module}.{alias.name}" for alias in node.names)
-            elif isinstance(node, ast.Import):
-                found.update(alias.name for alias in node.names)
+        found |= _imports_of(path, root)
     return {m for m in found if m.startswith("apollo.integrations.")}
+
+
+def _shared_helper(module: str, root: Path, agent_imports: set[str]) -> bool:
+    """A helper module (not a client) that code outside its own package imports, or that a
+    module agent code imports uses (aws/aws_utils.py, aws/base_aws_proxy_client.py,
+    db/sql_server_kerberos_env.py, powerbi/msal_auth.py)."""
+    package = module.rsplit(".", 1)[0] + "."
+    for path in (root / "apollo").rglob("*.py"):
+        if "__pycache__" in path.parts:
+            continue
+        importer = ".".join(path.relative_to(root).with_suffix("").parts)
+        if importer == module or module not in _imports_of(path, root):
+            continue
+        if not importer.startswith(package) or importer in agent_imports:
+            return True
+    return False
 
 
 def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] | None:
@@ -618,9 +643,13 @@ def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] 
             owners = {o for m, o in own.modules.items() if m.startswith(package)}
             if path.startswith("apollo/integrations/ctp/defaults/"):
                 return None  # the CTP registry loads every default
-            if path.endswith(".py") and module in _agent_imports(root):
+            agent_imports = _agent_imports(root) if path.endswith(".py") else set()
+            if module in agent_imports:
                 return None  # also imported by agent code (apollo/agent/, apollo/credentials/)
             owner = _owned_by(module, own.modules) if path.endswith(".py") else None
+            if owner is None and path.endswith(".py"):
+                if _shared_helper(module, root, agent_imports):
+                    return None
             if owner is None and owners and path.endswith(".py"):
                 # Named after an integration, in a package of integration clients (core
                 # storage, apollo/integrations/s3/, is in none: no name match there).

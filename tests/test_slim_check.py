@@ -413,7 +413,6 @@ def test_static_client_modules_match_the_factory():
     [
         (["apollo/integrations/snowflake/snowflake_proxy_client.py"], {"snowflake"}),
         (["apollo/integrations/db/oracle_client_config.py"], {"oracle"}),
-        (["apollo/integrations/db/sql_server_kerberos_env.py"], {"sql-server"}),
         (["tests/test_snowflake_client.py"], {"snowflake"}),
         (["tests/ctp/test_fivetran_ctp.py"], {"fivetran"}),
         (["tests/test_http_client.py", "apollo/interfaces/generic/main.py"], set()),
@@ -442,6 +441,11 @@ def test_static_client_modules_match_the_factory():
         (["apollo/integrations/db/salesforce_data_cloud_proxy_client.py"], None),
         # The CTP registry loads every default.
         (["apollo/integrations/ctp/defaults/bigquery.py"], None),
+        # Shared helpers another package (or a client agent code imports) uses.
+        (["apollo/integrations/aws/aws_utils.py"], None),
+        (["apollo/integrations/aws/base_aws_proxy_client.py"], None),
+        (["apollo/integrations/db/sql_server_kerberos_env.py"], None),
+        (["apollo/integrations/powerbi/msal_auth.py"], None),
         # Still narrowed: a client nothing outside the integrations imports.
         (["apollo/integrations/aws/glue_proxy_client.py"], {"aws-services"}),
         (["tests/conftest.py"], None),
