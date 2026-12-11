@@ -11,6 +11,7 @@ else on stdout (log lines from imported modules) is ignored by the caller.
 import concurrent.futures
 import glob
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -89,6 +90,20 @@ def _locate(module: str) -> tuple[Any, str | None]:
         return None, _error_text(exc)
 
 
+def _providers(spec: Any) -> list[str]:
+    """The distributions whose installed files include ``spec``'s module file."""
+    if not spec.origin or not os.path.exists(spec.origin):
+        return []
+    target = os.path.realpath(spec.origin)
+    names = set()
+    for dist in importlib.metadata.distributions():
+        for file in dist.files or ():
+            if os.path.realpath(str(dist.locate_file(file))) == target:
+                names.add(dist.metadata["Name"])
+                break
+    return sorted(names)
+
+
 def _import(module: str) -> dict[str, Any]:
     try:
         importlib.import_module(module)
@@ -116,9 +131,18 @@ def run_imports(request: dict[str, Any]) -> dict[str, Any]:
         elif spec is None:
             absent.append({"name": module, "ok": True})
         else:
-            absent.append(
-                {"name": module, "ok": False, "error": f"installed at {spec.origin}"}
-            )
+            # Present. The caller decides whether a selected integration's package ships it
+            # (pyarrow.flight with pyarrow); then it must also import.
+            item = {
+                "name": module,
+                "ok": False,
+                "error": f"installed at {spec.origin}",
+                "providers": _providers(spec),
+            }
+            imported = _import(module)
+            if not imported["ok"]:
+                item["import_error"] = imported["error"]
+            absent.append(item)
     probes = []
     for name in request.get("probes", []):
         try:
