@@ -37,8 +37,12 @@ for).
 Slim builds (YET-4029, docs/slim-builds-ci.md): ``slim-core`` runs on every build and has no
 marker. The ``slim-extras`` matrix (core plus one extra at a time) and the slim image check are
 kept on a feature branch that changes a file slim installs depend on (SLIM_PATTERNS: packaging,
-setup.py, the integration manifest, the slim checks, the CI config; both when the diff fails),
-and ``slim-extras`` also on ``main``. Markers, per job:
+setup.py, the integration manifest, the slim checks, the CI config; both when the diff fails).
+A feature branch that changes only integration client code or tests gets ``slim-extras`` for
+the integrations they belong to (``slim_check.py affected``; every one for shared code). On
+``main`` and in the merge queue ``slim-extras`` checks every integration. The pipeline
+parameters ``slim_extras_integrations`` (csv, empty = all) and ``slim_extras_parallelism`` say
+which, and on how many nodes. Markers, per job:
     # slim:begin <job>   ... lines ...   # slim:end <job>
     <a single line>  # slim:<job>
 with <job> in SLIM_JOBS.
@@ -47,6 +51,7 @@ with <job> in SLIM_JOBS.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -82,10 +87,16 @@ SLIM_PATTERNS = PACKAGING_PATTERNS + (
     re.compile(r"^setup\.py$"),
     re.compile(r"^apollo/integrations/integrations\.toml$"),
     re.compile(r"^scripts/slim_checks/"),
-    re.compile(r"^scripts/image_checks/(check_image|in_image)\.py$"),
+    re.compile(r"^scripts/image_checks/(check_image|in_image|pipeline_setup)\.py$"),
     re.compile(r"^\.circleci/"),
+    re.compile(r"^tests/test_(slim_check|image_checks_slim)\.py$"),
 )
 SLIM_JOBS: tuple[str, ...] = ("extras", "image")
+SLIM_CHECK = (
+    Path(__file__).resolve().parents[2] / "scripts" / "slim_checks" / "slim_check.py"
+)
+# Nodes of slim-extras: at most this many, and no more than the integrations it checks.
+SLIM_EXTRAS_NODES = 4
 IMPACT_MAP_TIMEOUT = 300
 PLATFORMS: tuple[str, ...] = ("aws", "gcp", "azure")
 ALL_CONNECTION_TYPES = "all"
@@ -135,21 +146,85 @@ def is_slim_file(path: str) -> bool:
 class Slim:
     jobs: list[str]
     reason: str
+    # The integrations slim-extras checks; None for every one in the manifest.
+    integrations: list[str] | None = None
+
+    def parameters(self) -> dict[str, str | int]:
+        """Only when slim-extras checks a subset: the continuation's defaults (every
+        integration, SLIM_EXTRAS_NODES nodes) cover the rest."""
+        if not self.integrations:
+            return {}
+        return {
+            "slim_extras_integrations": ",".join(self.integrations),
+            "slim_extras_parallelism": min(SLIM_EXTRAS_NODES, len(self.integrations)),
+        }
 
 
-def select_slim(kind: str, branch: str | None, changed_files: list[str] | None) -> Slim:
-    """Which of SLIM_JOBS run (slim-core always runs and is not selected here)."""
+# changed files -> the integrations whose extra they can break, None for all of them.
+Affected = Callable[[list[str]], "set[str] | None"]
+
+
+def _shown(files: list[str]) -> str:
+    return ", ".join(files[:5]) + (" ..." if len(files) > 5 else "")
+
+
+def select_slim(
+    kind: str,
+    branch: str | None,
+    changed_files: list[str] | None,
+    affected: Affected | None = None,
+) -> Slim:
+    """Which of SLIM_JOBS run, and for which integrations slim-extras does (slim-core always
+    runs and is not selected here)."""
     if kind == "protected" and branch == MAIN_BRANCH:
         return Slim(["extras"], "main: every merge runs the extras matrix")
+    if kind == "protected" and branch and branch.startswith(QUEUE_PREFIX):
+        return Slim(["extras"], "merge queue: every entry runs the extras matrix")
     if kind != "branch":
         return Slim([], f"{kind} build")
     if changed_files is None:
         return Slim(list(SLIM_JOBS), "could not list the changed files (fail-open)")
     slim_files = [f for f in changed_files if is_slim_file(f)]
-    if not slim_files:
+    if slim_files:
+        return Slim(list(SLIM_JOBS), f"changed: {_shown(slim_files)}")
+    code = [
+        f for f in changed_files if f.startswith(("apollo/integrations/", "tests/"))
+    ]
+    if not code:
         return Slim([], "nothing slim installs depend on changed")
-    shown = ", ".join(slim_files[:5]) + (" ..." if len(slim_files) > 5 else "")
-    return Slim(list(SLIM_JOBS), f"changed: {shown}")
+    try:
+        names = (affected or affected_integrations)(code)
+    except Exception as exc:  # the setup must not fail; check them all instead
+        return Slim(
+            ["extras"],
+            f"could not map {_shown(code)} to integrations ({exc}); all (fail-open)",
+        )
+    if names is None:
+        return Slim(
+            ["extras"], f"changed shared integration code or tests: {_shown(code)}"
+        )
+    if not names:
+        return Slim([], "nothing slim installs depend on changed")
+    ordered = sorted(names)
+    return Slim(
+        ["extras"], f"changed client code or tests of: {', '.join(ordered)}", ordered
+    )
+
+
+def affected_integrations(changed: list[str]) -> set[str] | None:
+    """scripts/slim_checks/slim_check.py's ``affected``: what the slim-extras job itself runs,
+    so the setup and the job agree on which test files belong to which integration."""
+    spec = importlib.util.spec_from_file_location("slim_check", SLIM_CHECK)
+    if not spec or not spec.loader:
+        raise ImportError(f"cannot load {SLIM_CHECK}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("slim_check", module)
+    spec.loader.exec_module(module)
+    integrations = module.load_manifest()
+    own = module.ownership(
+        integrations, module.client_modules(), module.core_connection_types()
+    )
+    return module.affected(changed, own)
 
 
 def pipeline_kind(branch: str | None, tag: str | None) -> str:
@@ -509,11 +584,21 @@ def main(argv: list[str] | None = None) -> int:
     log(
         f"slim jobs: slim-core, {', '.join(slim.jobs) or 'nothing else'} ({slim.reason})"
     )
+    if "extras" in slim.jobs:
+        log(
+            "slim-extras: "
+            + (
+                ", ".join(slim.integrations)
+                if slim.integrations
+                else "every integration"
+            )
+        )
     args.out.write_text(
         render(template, selection.targets, layer3.platforms, slim.jobs)
     )
     if args.parameters_out:
-        args.parameters_out.write_text(json.dumps(layer3.parameters()) + "\n")
+        parameters = {**layer3.parameters(), **slim.parameters()}
+        args.parameters_out.write_text(json.dumps(parameters) + "\n")
     return 0
 
 

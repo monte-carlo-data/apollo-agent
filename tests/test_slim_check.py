@@ -4,6 +4,9 @@ Run by the slim-core CI job in a core-only venv (no driver installed), with --no
 """
 
 import importlib.util
+import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -81,6 +84,7 @@ def test_core_reports_an_installed_driver_as_a_leak(tmp_path, monkeypatch, capsy
     _write(tmp_path / "slim_fake_alpha_driver.py", "")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(slim_check, "ENTRY_POINTS", ())
+    monkeypatch.setattr(slim_check, "check_installed_package", lambda *a: [])
     failures = slim_check.check_core(FAKES)
     assert failures == [
         "slim-check core: driver module slim_fake_alpha_driver (integration alpha) is "
@@ -102,8 +106,71 @@ def test_parent_package_failing_to_load_counts_as_installed(tmp_path, monkeypatc
 
 def test_core_passes_when_no_driver_is_installed(monkeypatch, capsys):
     monkeypatch.setattr(slim_check, "ENTRY_POINTS", ())
+    monkeypatch.setattr(slim_check, "check_installed_package", lambda *a: [])
     assert slim_check.check_core(FAKES) == []
     assert "slim-check core: ok" in capsys.readouterr().out
+
+
+def _completed(returncode, stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
+
+
+@pytest.mark.parametrize(
+    "result, failure",
+    [
+        (
+            _completed(
+                1, stderr="Traceback...\nModuleNotFoundError: No module named 'apollo'"
+            ),
+            "slim-check core: the installed package does not load apollo.agent.agent: "
+            "ModuleNotFoundError: No module named 'apollo'",
+        ),
+        (
+            _completed(
+                0,
+                json.dumps(
+                    {
+                        "agent": str(ROOT / "apollo/agent/agent.py"),
+                        "manifest": "/x",
+                        "names": 3,
+                    }
+                ),
+            ),
+            f"slim-check core: the agent loaded from the checkout "
+            f"({ROOT / 'apollo/agent/agent.py'}), not the installed package",
+        ),
+        (
+            _completed(
+                0,
+                json.dumps(
+                    {"agent": "/site/a.py", "manifest": "/site/m.toml", "names": 0}
+                ),
+            ),
+            "slim-check core: the installed package's manifest lists no integration",
+        ),
+        (
+            _completed(
+                0,
+                json.dumps(
+                    {"agent": "/site/a.py", "manifest": "/site/m.toml", "names": 3}
+                ),
+            ),
+            None,
+        ),
+    ],
+)
+def test_installed_package_check(monkeypatch, result, failure):
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(kwargs)
+        return result
+
+    monkeypatch.setattr(slim_check.subprocess, "run", run)
+    assert slim_check.check_installed_package() == ([failure] if failure else [])
+    # Run from outside the checkout, without PYTHONPATH.
+    assert ROOT not in Path(calls[0]["cwd"]).resolve().parents
+    assert "PYTHONPATH" not in calls[0]["env"]
 
 
 def test_entry_point_importing_a_driver_names_the_integration(tmp_path, monkeypatch):
@@ -138,6 +205,23 @@ def test_extra_reports_the_module_its_extra_does_not_install(tmp_path, monkeypat
     assert failures == [
         "slim-check alpha: slim_fake_alpha_driver needs module slim_fake_missing_dep, which "
         "mcd-agent[alpha] does not install (add its package to requirements/alpha.in)"
+    ]
+
+
+def test_extra_names_an_agent_module_the_package_does_not_ship(monkeypatch):
+    def missing(name):
+        raise ModuleNotFoundError(
+            f"No module named {name!r}", name="apollo.slim_fake_pkg"
+        )
+
+    monkeypatch.setattr(slim_check.importlib, "import_module", missing)
+    failures = slim_check.check_extra(
+        FAKES[2], FAKES, {"gamma": ["apollo.slim_fake_pkg.client"]}
+    )
+    assert failures == [
+        "slim-check gamma: apollo.slim_fake_pkg.client needs module apollo.slim_fake_pkg, "
+        "which the installed mcd-agent package does not ship (a directory without "
+        "__init__.py is not a package to setup.py's find_packages)"
     ]
 
 
@@ -185,50 +269,236 @@ def test_extra_with_a_connection_type_the_factory_lacks():
     ]
 
 
-def test_test_files_are_those_referencing_only_this_integration(tmp_path):
-    clients = {
-        "alpha": ["apollo.integrations.db.alpha_client"],
-        "beta": ["apollo.integrations.beta.client"],
-        "beta-two": ["apollo.integrations.beta.client"],
-        "gamma": ["apollo.integrations.gamma.client"],
-    }
+FAKE_CLIENTS = {
+    "alpha": ["apollo.integrations.db.alpha_client", "apollo.integrations.http.client"],
+    "beta": ["apollo.integrations.beta.client"],
+    "beta-two": ["apollo.integrations.beta.client"],
+    "gamma": ["apollo.integrations.gamma.client"],
+    "http": ["apollo.integrations.http.client"],
+}
+FAKE_OWN = slim_check.ownership(FAKES, FAKE_CLIENTS, ("http",))
+
+
+def test_test_files_are_those_tied_to_only_this_integration(tmp_path):
     _write(
-        tmp_path / "test_alpha.py",
+        tmp_path / "test_alpha_thing.py",
         "from apollo.integrations.db.alpha_client import AlphaClient\n",
     )
     _write(
-        tmp_path / "test_alpha_from.py",
-        "from apollo.integrations.db import alpha_client\n",
+        tmp_path / "test_from.py", "from apollo.integrations.db import alpha_client\n"
     )
     _write(
         tmp_path / "test_mixed.py",
         "import apollo.integrations.db.alpha_client\nimport apollo.integrations.beta.client\n",
     )
-    _write(
-        tmp_path / "sub" / "test_beta.py", "import apollo.integrations.beta.client\n"
-    )
+    _write(tmp_path / "sub" / "test_two.py", "import apollo.integrations.beta.client\n")
     _write(tmp_path / "test_core.py", "from apollo.agent import agent\n")
+    _write(tmp_path / "test_patch.py", "X = 'slim_fake_alpha_driver.connect'\n")
     _write(
-        tmp_path / "test_alpha_patch.py",
-        "from unittest.mock import patch\n@patch('slim_fake_alpha_driver.connect')\ndef f(): ...\n",
-    )
-    _write(
-        tmp_path / "test_gamma_patch.py",
+        tmp_path / "test_target.py",
         'TARGET = "apollo.integrations.gamma.client.Thing"\n',
+    )
+    # Named after beta-two, importing nothing of it: its dedicated file all the same.
+    _write(tmp_path / "test_beta_two_ctp.py", "from apollo.agent import agent\n")
+    # Core's http client is no integration's, though alpha's factory method imports it.
+    _write(tmp_path / "test_http.py", "import apollo.integrations.http.client\n")
+    # An unused driver import of another integration ties a file to it too.
+    _write(
+        tmp_path / "test_gamma_client.py",
+        "import slim_fake_alpha_driver  # noqa\nimport apollo.integrations.gamma.client\n",
+    )
+    # A driver import plus an agent module named after another integration: tied to both.
+    _write(
+        tmp_path / "test_transforms.py",
+        "import slim_fake_alpha_driver\n"
+        "from apollo.integrations.ctp.transforms.resolve_beta_two_auth import f\n",
     )
     _write(tmp_path / "helper.py", "import apollo.integrations.db.alpha_client\n")
 
     def names(integration):
-        files = slim_check.test_files(integration, FAKES, clients, tmp_path)
+        files = slim_check.test_files(integration, FAKE_OWN, tmp_path)
         return [p.relative_to(tmp_path).as_posix() for p in files]
 
-    assert names(FAKES[0]) == [
-        "test_alpha.py",
-        "test_alpha_from.py",
-        "test_alpha_patch.py",
+    assert names(FAKES[0]) == ["test_alpha_thing.py", "test_from.py"]
+    assert names(FAKES[1]) == ["sub/test_two.py", "test_beta_two_ctp.py"]
+    assert names(FAKES[2]) == ["test_target.py"]
+
+
+@pytest.mark.parametrize(
+    "stem, owner",
+    [
+        ("test_alpha", "alpha"),
+        ("test_alpha_client", "alpha"),
+        ("test_beta_two_proxy_client", "beta"),
+        ("test_gam", None),  # not a whole name
+        ("test_bet", None),
+        ("test_core", None),
+    ],
+)
+def test_dedicated_owner(stem, owner):
+    assert slim_check.dedicated_owner(Path(f"{stem}.py"), FAKE_OWN) == owner
+
+
+# -- the real repository --------------------------------------------------------------------
+
+REAL = slim_check.load_manifest()
+REAL_OWN = slim_check.ownership(
+    REAL, slim_check.client_modules(), slim_check.core_connection_types()
+)
+
+
+@pytest.mark.parametrize("integration", REAL, ids=lambda i: i.name)
+def test_every_integration_selects_its_dedicated_test_files(integration):
+    selected = slim_check.test_files(integration, REAL_OWN)
+    dedicated = slim_check.dedicated_files(integration, REAL_OWN)
+    missing = [p.name for p in dedicated if p not in selected]
+    assert not missing, (
+        f"{integration.name}: test files named after it are not selected, because they also "
+        f"reference another integration: {missing}"
+    )
+    if integration.name not in slim_check.NO_UNIT_TESTS:
+        assert selected, (
+            f"{integration.name} selects no unit test; name one after it or list it in "
+            "NO_UNIT_TESTS with why"
+        )
+
+
+def test_no_unit_tests_entries_are_still_needed():
+    by_name = {i.name: i for i in REAL}
+    for name, why in slim_check.NO_UNIT_TESTS.items():
+        assert name in by_name, f"NO_UNIT_TESTS lists {name}, not in the manifest"
+        assert why.strip(), f"NO_UNIT_TESTS[{name!r}] says no why"
+        assert not slim_check.test_files(
+            by_name[name], REAL_OWN
+        ), f"{name} selects unit tests now; drop it from NO_UNIT_TESTS"
+
+
+def test_static_client_modules_match_the_factory():
+    try:
+        from apollo.agent import proxy_client_factory
+    except (
+        ImportError
+    ) as exc:  # pragma: no cover - only without the agent's dependencies
+        pytest.skip(f"the agent does not import here: {exc}")
+    static = slim_check.client_modules()
+    assert set(static) == set(proxy_client_factory._CLIENT_FACTORY_MAPPING)
+    for connection_type, modules in static.items():
+        assert (
+            modules
+        ), f"{connection_type}: no apollo.integrations import in its factory method"
+
+
+@pytest.mark.parametrize(
+    "changed, expected",
+    [
+        (["apollo/integrations/snowflake/snowflake_proxy_client.py"], {"snowflake"}),
+        (["apollo/integrations/db/oracle_client_config.py"], {"oracle"}),
+        (["apollo/integrations/db/sql_server_kerberos_env.py"], {"sql-server"}),
+        (["tests/test_snowflake_client.py"], {"snowflake"}),
+        (["tests/ctp/test_fivetran_ctp.py"], {"fivetran"}),
+        (["tests/test_http_client.py", "apollo/agent/agent.py", "docs/x.md"], set()),
+        (["tests/test_deleted_file.py"], set()),
+        (
+            [
+                "apollo/integrations/snowflake/snowflake_proxy_client.py",
+                "tests/test_snowflake_client.py",
+                "apollo/integrations/db/oracle_client_config.py",
+            ],
+            {"snowflake", "oracle"},
+        ),
+        (["apollo/integrations/db/base_db_proxy_client.py"], None),
+        (["apollo/agent/proxy_client_factory.py"], None),
+        (["tests/conftest.py"], None),
+        (["apollo/integrations/ctp/registry.py"], None),
+    ],
+)
+def test_affected(changed, expected):
+    assert slim_check.affected(changed, REAL_OWN) == expected
+
+
+def test_cli_fails_an_integration_without_tests(monkeypatch, capsys):
+    monkeypatch.setattr(slim_check, "test_files", lambda *a, **k: [])
+    assert slim_check.main(["tests", "snowflake"]) == 1
+    assert capsys.readouterr().out.startswith(
+        "slim-check snowflake: no unit test file is tied to this integration alone"
+    )
+    monkeypatch.setitem(slim_check.NO_UNIT_TESTS, "snowflake", "because")
+    assert slim_check.main(["tests", "snowflake"]) == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_cli_names_only_and_empty_share(capsys):
+    assert slim_check.main(["names", "--only", "postgres,snowflake"]) == 0
+    order = [i.name for i in REAL if i.name in ("postgres", "snowflake")]
+    assert capsys.readouterr().out.split() == order
+    assert slim_check.main(["names", "--only", "snowflake", "--shard", "1/2"]) == 1
+    assert slim_check.main(["names", "--only", "nope"]) == 2
+
+
+def test_cli_fails_on_an_empty_manifest(tmp_path, monkeypatch, capsys):
+    empty = _write(tmp_path / "empty.toml", "[core]\nconnection_types = []\n")
+    monkeypatch.setattr(slim_check, "MANIFEST", empty)
+    assert slim_check.main(["names"]) == 1
+    assert "lists no integration" in capsys.readouterr().err
+
+
+# -- run.sh ---------------------------------------------------------------------------------
+
+RUN_SH = ROOT / "scripts" / "slim_checks" / "run.sh"
+
+
+def _bash(script: str, **env: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-c", f'source "{RUN_SH}"\n{script}'],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHON": sys.executable, **env},
+    )
+
+
+def test_run_sh_records_failure_lines_but_not_the_ok_summary():
+    proc = _bash(
+        """
+        fake() { printf '%s\n' "$@"; return "$STATUS"; }
+        STATUS=1 check fake x 'slim-check a: a.client needs module b: ok, not ok' 'other'
+        STATUS=0 check fake x 'slim-check a: ok (2 modules import with mcd-agent[a])'
+        STATUS=3 check fake x 'no slim line'
+        STATUS=0 check fake x 'slim-check core: driver module m (integration a) is installed'
+        printf 'F:%s\n' "${FAILURES[@]}"
+        """
+    )
+    failures = [l[2:] for l in proc.stdout.splitlines() if l.startswith("F:")]
+    assert failures == [
+        "slim-check a: a.client needs module b: ok, not ok",
+        "slim-check: x no slim line exited 3 (see above)",
+        "slim-check core: driver module m (integration a) is installed",
     ]
-    assert names(FAKES[1]) == ["sub/test_beta.py"]
-    assert names(FAKES[2]) == ["test_gamma_patch.py"]
+
+
+def test_run_sh_fails_when_there_is_nothing_to_check(tmp_path):
+    empty = _write(tmp_path / "empty.toml", "[core]\nconnection_types = []\n")
+    proc = _bash(
+        'main extras --shard 0/4; echo "status=$?"', SLIM_CHECK_MANIFEST=str(empty)
+    )
+    assert "slim-check: no integration to check" in proc.stdout
+    assert proc.stdout.rstrip().endswith("status=1")
+
+
+def test_run_sh_fails_a_node_with_no_share():
+    proc = _bash('main extras --only snowflake --shard 1/2; echo "status=$?"')
+    assert "no integration for this node" in proc.stderr
+    assert proc.stdout.rstrip().endswith("status=1")
+
+
+@pytest.mark.parametrize("nodes", [1, 2, 4])
+def test_run_sh_shards_cover_every_integration_once(nodes):
+    names: list[str] = []
+    for node in range(nodes):
+        proc = _bash(f"extra_names --shard {node}/{nodes}")
+        assert proc.returncode == 0, proc.stderr
+        names += proc.stdout.split()
+    assert sorted(names) == sorted(i.name for i in REAL)
+    assert len(names) == len(REAL) == len(set(names))
 
 
 def test_cli_rejects_an_unknown_integration(capsys):
@@ -240,3 +510,31 @@ def test_cli_prints_a_shard(capsys):
     assert slim_check.main(["names", "--shard", "0/1"]) == 0
     printed = capsys.readouterr().out.split()
     assert printed == [i.name for i in slim_check.load_manifest()]
+
+
+def test_run_sh_extra_records_the_check_failures_of_its_venv(tmp_path):
+    # Stand-ins for pip and the venv's python: `extra` fails with one line, `tests` lists none.
+    fake_python = (
+        "#!/bin/sh\n"
+        'case "$2" in\n'
+        "  extra) echo 'slim-check alpha: alpha.client needs module x'; exit 1 ;;\n"
+        "  tests) exit 0 ;;\n"
+        "esac\n"
+    )
+    proc = _bash(
+        f"""
+        build_wheel() {{ WHEEL=fake.whl; }}
+        new_venv() {{
+          mkdir -p "$VENVS/$1/bin"
+          printf '#!/bin/sh\\nexit 0\\n' > "$VENVS/$1/bin/pip"
+          cat > "$VENVS/$1/bin/python" <<'PY'
+{fake_python}PY
+          chmod +x "$VENVS/$1/bin/pip" "$VENVS/$1/bin/python"
+        }}
+        run_extra alpha
+        printf 'F:%s\\n' "${{FAILURES[@]}}"
+        """,
+        SLIM_VENVS=str(tmp_path),
+    )
+    failures = [l[2:] for l in proc.stdout.splitlines() if l.startswith("F:")]
+    assert failures == ["slim-check alpha: alpha.client needs module x"], proc.stdout

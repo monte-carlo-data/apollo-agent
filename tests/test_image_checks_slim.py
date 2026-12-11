@@ -5,6 +5,7 @@ Runs in run-linter's bare venv (stdlib + pytest): no YAML parser, the configs ar
 """
 
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -49,6 +50,9 @@ BOTH = ["extras", "image"]
         "scripts/slim_checks/slim_check.py",
         "scripts/slim_checks/run.sh",
         "scripts/image_checks/check_image.py",
+        "scripts/image_checks/pipeline_setup.py",
+        "tests/test_slim_check.py",
+        "tests/test_image_checks_slim.py",
         ".circleci/continue_config.yml",
     ],
 )
@@ -56,21 +60,71 @@ def test_slim_relevant_change_runs_both(path):
     slim = setup.select_slim("branch", "feature", ["apollo/agent/agent.py", path])
     assert slim.jobs == BOTH
     assert path in slim.reason
+    assert slim.integrations is None
 
 
 @pytest.mark.parametrize(
     "path",
     [
         "apollo/agent/agent.py",
-        "apollo/integrations/snowflake/snowflake_proxy_client.py",
-        "tests/test_slim_check.py",
         "docs/slim-builds-ci.md",
         "scripts/impact_map.py",
+        "tests/test_http_client.py",  # core's http client: no integration's
     ],
 )
 def test_other_changes_run_only_slim_core(path):
     slim = setup.select_slim("branch", "feature", [path])
     assert slim.jobs == []
+
+
+@pytest.mark.parametrize(
+    "changed, integrations",
+    [
+        (["apollo/integrations/snowflake/snowflake_proxy_client.py"], ["snowflake"]),
+        (
+            [
+                "tests/test_snowflake_client.py",
+                "apollo/integrations/db/oracle_client_config.py",
+                "apollo/agent/agent.py",
+            ],
+            ["oracle", "snowflake"],
+        ),
+        (["apollo/integrations/db/base_db_proxy_client.py"], None),
+        (["tests/conftest.py"], None),
+    ],
+)
+def test_client_code_or_test_change_runs_extras_for_its_integrations(
+    changed, integrations
+):
+    slim = setup.select_slim("branch", "feature", changed)
+    assert slim.jobs == ["extras"]
+    assert slim.integrations == integrations
+    assert slim.parameters() == (
+        {
+            "slim_extras_integrations": ",".join(integrations),
+            "slim_extras_parallelism": min(4, len(integrations)),
+        }
+        if integrations
+        else {}
+    )
+
+
+def test_a_mapping_failure_runs_every_extra():
+    def broken(_changed):
+        raise RuntimeError("boom")
+
+    slim = setup.select_slim("branch", "feature", ["tests/test_x.py"], broken)
+    assert slim.jobs == ["extras"] and slim.integrations is None
+    assert "fail-open" in slim.reason and "boom" in slim.reason
+
+
+def test_no_parameters_when_every_integration_is_checked():
+    # The continuation's defaults: every integration, on SLIM_EXTRAS_NODES nodes.
+    assert setup.Slim(["extras"], "x").parameters() == {}
+    names = [f"n{i}" for i in range(6)]
+    assert (
+        setup.Slim(["extras"], "x", names).parameters()["slim_extras_parallelism"] == 4
+    )
 
 
 def test_unknown_diff_fails_open():
@@ -80,14 +134,19 @@ def test_unknown_diff_fails_open():
 
 
 def test_main_runs_the_extras_matrix_on_every_merge():
-    assert setup.select_slim("protected", "main", None).jobs == ["extras"]
+    slim = setup.select_slim("protected", "main", None)
+    assert slim.jobs == ["extras"] and slim.integrations is None
+
+
+def test_merge_queue_runs_every_extra():
+    slim = setup.select_slim("protected", "gh-readonly-queue/main/pr-1-abc", None)
+    assert slim.jobs == ["extras"] and slim.integrations is None
 
 
 @pytest.mark.parametrize(
     "kind, branch",
     [
         ("protected", "dev"),
-        ("protected", "gh-readonly-queue/main/pr-1-abc"),
         ("tag", None),
     ],
 )
@@ -222,14 +281,47 @@ def _parameter_default(config: Path, name: str) -> str:
         rf"^  {name}:[ \t]*(?:#.*)?\n((?:(?: {{3,}}.*)?\n)+)", parameters.group(1), re.M
     )
     assert block, f"{config.name} does not declare {name}"
-    default = re.search(r"^    default:[ \t]*(true|false)[ \t]*$", block.group(1), re.M)
-    assert default, f"{config.name}: {name} has no boolean default"
+    default = re.search(r"^    default:[ \t]*(.*?)[ \t]*$", block.group(1), re.M)
+    assert default, f"{config.name}: {name} has no default"
     return default.group(1)
 
 
 def test_slim_nightly_is_off_by_default_in_both_configs():
     assert _parameter_default(SETUP, "slim_nightly") == "false"
     assert _parameter_default(CONTINUE, "slim_nightly") == "false"
+
+
+def test_slim_extras_parameters_default_to_every_integration_on_four_nodes():
+    assert _parameter_default(CONTINUE, "slim_extras_integrations") == '""'
+    assert _parameter_default(CONTINUE, "slim_extras_parallelism") == "4"
+    assert _parameter_default(CONTINUE, "slim_extras_parallelism") == str(
+        setup.SLIM_EXTRAS_NODES
+    )
+
+
+def test_build_and_deploy_slim_extras_takes_the_setup_parameters_and_runs_in_the_queue():
+    text = CONTINUE.read_text()
+    block = re.search(r"# slim:begin extras\n(.*?)# slim:end extras", text, re.S)
+    assert block
+    assert (
+        "parallelism: << pipeline.parameters.slim_extras_parallelism >>"
+        in block.group(1)
+    )
+    assert (
+        "integrations: << pipeline.parameters.slim_extras_integrations >>"
+        in block.group(1)
+    )
+    assert "gh-readonly-queue" not in block.group(1)
+    job = text.split("\n  slim-extras:\n", 1)[1].split("\n\n", 1)[0]
+    assert '--only "<< parameters.integrations >>"' in job
+
+
+def test_image_check_asserts_the_selection_it_ships():
+    job = CONTINUE.read_text().split("\n  image-check:\n", 1)[1].split("\n\n", 1)[0]
+    assert '"$built" != "<< parameters.integrations >>"' in job
+    assert job.index("The image ships the selection") < job.index(
+        "image-contract-checks"
+    )
 
 
 def test_workflows_switch_on_slim_nightly():
@@ -287,6 +379,8 @@ def _run_setup(repo, branch):
             "template.yml",
             "--out",
             "out.yml",
+            "--parameters-out",
+            "parameters.json",
         ],
         cwd=repo,
         env=env,
@@ -313,3 +407,14 @@ def test_e2e_manifest_change_runs_the_matrix_and_the_slim_image(repo):
     assert "- slim-extras  # slim:extras" in out
     assert "- slim-image-check-generic  # slim:image" in out
     assert "slim jobs: slim-core, extras, image (changed: " in log
+
+
+def test_e2e_client_change_runs_extras_for_its_integration(repo):
+    _commit(repo, "apollo/integrations/snowflake/snowflake_proxy_client.py", "x = 1\n")
+    out, log = _run_setup(repo, "feature")
+    assert "- slim-extras  # slim:extras" in out
+    assert "slim-image-check" not in out
+    assert "slim-extras: snowflake" in log
+    parameters = json.loads((repo / "parameters.json").read_text())
+    assert parameters["slim_extras_integrations"] == "snowflake"
+    assert parameters["slim_extras_parallelism"] == 1

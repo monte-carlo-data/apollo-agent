@@ -10,11 +10,15 @@ Run from the repository root, in a virtual environment that holds only what is b
     python scripts/slim_checks/slim_check.py extra <name>
         In a core + one extra install (`pip install ".[<name>]" -c requirements.txt`): the
         integration's manifest `imports` and its client modules import (no connection is made).
-    python scripts/slim_checks/slim_check.py names [--shard <index>/<total>]
-        The manifest's integration names, one per line; with --shard, this node's share.
+    python scripts/slim_checks/slim_check.py names [--only <a,b>] [--shard <index>/<total>]
+        The manifest's integration names (or the --only subset), one per line; with --shard,
+        this node's share. An empty share is an error.
     python scripts/slim_checks/slim_check.py tests <name>
-        The test files of one integration: those that reference its client or driver modules
-        and no other integration's.
+        The test files of one integration (see test_files); none is an error unless the
+        integration is in NO_UNIT_TESTS.
+    python scripts/slim_checks/slim_check.py affected <changed file>...
+        The integrations whose extra a change can break, comma-separated; `all` when it cannot
+        be narrowed down; nothing when no integration is affected. Used by the CI setup.
 
 Every failure is one line: `slim-check <integration or core>: <what is missing or leaking>`.
 Exit code 1 when a check fails, 2 on bad arguments (an unknown integration name).
@@ -29,18 +33,29 @@ import argparse
 import ast
 import importlib
 import importlib.util
-import inspect
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-MANIFEST = ROOT / "apollo" / "integrations" / "integrations.toml"
+MANIFEST = Path(
+    os.environ.get(
+        "SLIM_CHECK_MANIFEST", ROOT / "apollo" / "integrations" / "integrations.toml"
+    )
+)
+FACTORY = ROOT / "apollo" / "agent" / "proxy_client_factory.py"
 TESTS = ROOT / "tests"
+ALL = "all"
+
+# Integrations with no unit test of their own, and why. Every other integration must select at
+# least one test file; tests/test_slim_check.py keeps this list honest.
+NO_UNIT_TESTS: dict[str, str] = {}
 
 # Entry points of the shipped images. The Cloud Run one needs Google credentials at import
 # time, so it is not imported here (tests/test_core_starts_alone.py skips it for the same reason).
@@ -69,7 +84,6 @@ except BaseException as exc:
 """
 # Top-level namespace packages that core libraries and drivers share.
 SHARED_NAMESPACES = frozenset({"google", "azure"})
-_CLIENT_IMPORT = re.compile(r"from (apollo\.integrations\.[\w.]+) import")
 _SHARED_LIBRARY = re.compile(r"([\w.+-]+\.so[\w.]*): cannot open shared object file")
 _SHARD = re.compile(r"^(\d+)/(\d+)$")
 
@@ -81,8 +95,8 @@ class Integration:
     imports: tuple[str, ...]
 
 
-def load_manifest(path: Path = MANIFEST) -> list[Integration]:
-    data = tomllib.loads(path.read_text())
+def load_manifest(path: Path | None = None) -> list[Integration]:
+    data = tomllib.loads((path or MANIFEST).read_text())
     return [
         Integration(
             name,
@@ -91,6 +105,11 @@ def load_manifest(path: Path = MANIFEST) -> list[Integration]:
         )
         for name, table in data.get("integrations", {}).items()
     ]
+
+
+def core_connection_types(path: Path | None = None) -> tuple[str, ...]:
+    data = tomllib.loads((path or MANIFEST).read_text())
+    return tuple(data.get("core", {}).get("connection_types", []))
 
 
 def fail(scope: str, message: str) -> str:
@@ -161,14 +180,60 @@ def check_core(
                         f"package belongs in requirements/{integration.name}.in only",
                     )
                 )
+    failures.extend(check_installed_package(python))
     for entry_point in ENTRY_POINTS:
         failures.extend(check_entry_point(entry_point, integrations, python))
     if not failures:
         print(
-            f"slim-check core: ok ({len(ENTRY_POINTS)} entry points import, none of "
+            f"slim-check core: ok (the installed agent and its manifest load, "
+            f"{len(ENTRY_POINTS)} entry points import, none of "
             f"{sum(len(i.imports) for i in integrations)} driver modules installed)"
         )
     return failures
+
+
+_LOAD_INSTALLED = """
+import json, tomllib
+from apollo.agent import agent, integrations
+print(json.dumps({"agent": agent.__file__, "manifest": str(integrations.MANIFEST_PATH),
+                  "names": len(tomllib.loads(integrations.MANIFEST_PATH.read_text())["integrations"])}))
+"""
+
+
+def check_installed_package(python: str = sys.executable) -> list[str]:
+    """The agent and its manifest load from the installed package, not the checkout: run from
+    a directory outside the repository. (The entry points live in apollo.interfaces, which the
+    package does not ship; check_entry_point imports them from the checkout.)"""
+    with tempfile.TemporaryDirectory() as outside:
+        proc = subprocess.run(
+            [python, "-c", _LOAD_INSTALLED],
+            cwd=outside,
+            env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+    if proc.returncode != 0:
+        tail = (proc.stderr.strip().splitlines() or ["(no output)"])[-1]
+        return [
+            fail(
+                "core",
+                f"the installed package does not load apollo.agent.agent: {tail}",
+            )
+        ]
+    loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+    for what in ("agent", "manifest"):
+        path = Path(loaded[what]).resolve()
+        if ROOT in path.parents:
+            return [
+                fail(
+                    "core",
+                    f"the {what} loaded from the checkout ({path}), not the installed package",
+                )
+            ]
+    if not loaded["names"]:
+        return [fail("core", "the installed package's manifest lists no integration")]
+    return []
 
 
 def check_entry_point(
@@ -206,6 +271,21 @@ def check_entry_point(
     ]
 
 
+def _from_checkout(scope: str, module: str) -> list[str]:
+    """A failure when ``module`` (an apollo one) was imported from the checkout rather than
+    from the installed package: the check would not see what the wheel leaves out."""
+    path = getattr(sys.modules.get(module), "__file__", None)
+    if module.startswith("apollo.") and path and ROOT in Path(path).resolve().parents:
+        return [
+            fail(
+                scope,
+                f"{module} was imported from the checkout ({ROOT}), not from the installed "
+                "package; run this check from outside the repository",
+            )
+        ]
+    return []
+
+
 def _last_json_line(text: str) -> dict | None:
     for line in reversed(text.strip().splitlines()):
         try:
@@ -220,15 +300,50 @@ def _last_json_line(text: str) -> dict | None:
 # --- extra ----------------------------------------------------------------------------------
 
 
-def client_modules() -> dict[str, list[str]]:
-    """Connection type -> the client modules its factory method imports (lazily)."""
-    sys.path.insert(0, str(ROOT))
-    from apollo.agent.proxy_client_factory import _CLIENT_FACTORY_MAPPING
+def client_modules(factory: Path = FACTORY) -> dict[str, list[str]]:
+    """Connection type -> the client modules its factory method imports (lazily).
 
-    return {
-        connection_type: _CLIENT_IMPORT.findall(inspect.getsource(factory))
-        for connection_type, factory in _CLIENT_FACTORY_MAPPING.items()
+    Read from the factory's source (no import), so it works without the agent's dependencies:
+    the keys of ``_CLIENT_FACTORY_MAPPING`` and the ``from apollo.integrations... import``
+    statements in the function each key maps to."""
+    tree = ast.parse(factory.read_text(), str(factory))
+    functions = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
+    mapping: ast.Dict | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        named = any(
+            isinstance(t, ast.Name) and t.id == "_CLIENT_FACTORY_MAPPING"
+            for t in targets
+        )
+        if named and isinstance(node.value, ast.Dict):
+            mapping = node.value
+    if mapping is None:
+        raise ValueError(f"no _CLIENT_FACTORY_MAPPING dict in {factory}")
+    result: dict[str, list[str]] = {}
+    for key, value in zip(mapping.keys, mapping.values):
+        if not (isinstance(key, ast.Constant) and isinstance(key.value, str)):
+            continue
+        modules: list[str] = []
+        function = functions.get(value.id) if isinstance(value, ast.Name) else None
+        for node in ast.walk(function) if function else ():
+            if (
+                isinstance(node, ast.ImportFrom)
+                and node.module
+                and node.module.startswith("apollo.integrations.")
+                and node.module not in modules
+            ):
+                modules.append(node.module)
+        result[key.value] = modules
+    return result
 
 
 def check_extra(
@@ -254,6 +369,16 @@ def check_extra(
             importlib.import_module(module)
         except ModuleNotFoundError as exc:
             owner = owner_of_module(exc.name or "", integrations)
+            if (exc.name or "").startswith("apollo."):
+                failures.append(
+                    fail(
+                        scope,
+                        f"{module} needs module {exc.name}, which the installed mcd-agent "
+                        f"package does not ship (a directory without __init__.py is not a "
+                        f"package to setup.py's find_packages)",
+                    )
+                )
+                continue
             if owner and owner.name != integration.name:
                 hint = f"the driver of integration {owner.name}; import it lazily or add it"
             else:
@@ -280,20 +405,64 @@ def check_extra(
             failures.append(
                 fail(scope, f"{module} does not import: {type(exc).__name__}: {exc}")
             )
+        else:
+            failures.extend(_from_checkout(scope, module))
     if not failures:
         print(f"slim-check {scope}: ok ({len(modules)} modules import with {extra})")
     return failures
 
 
-# --- tests ----------------------------------------------------------------------------------
+# --- tests and ownership ---------------------------------------------------------------------
 
 
-_DOTTED = re.compile(r"^[A-Za-z_]\w*(\.[A-Za-z_]\w*)+$")
+@dataclass(frozen=True)
+class Ownership:
+    """Which integration a module or a test file name belongs to."""
+
+    modules: dict[str, str]  # module (client or driver), prefix-matched -> integration
+    names: dict[
+        str, str
+    ]  # connection type or integration name, with "_" -> integration
+
+
+def ownership(
+    integrations: list[Integration],
+    clients: dict[str, list[str]],
+    core_types: tuple[str, ...] = (),
+) -> Ownership:
+    """Client modules of core connection types (http, storage) belong to no integration, even
+    when an integration's factory method imports them too (fivetran uses the http client).
+    """
+    core_modules = {m for t in core_types for m in clients.get(t, [])}
+    modules: dict[str, str] = {}
+    names: dict[str, str] = {}
+    for integration in integrations:
+        for module in integration.imports:
+            modules.setdefault(module, integration.name)
+        for connection_type in integration.connection_types:
+            for module in clients.get(connection_type, []):
+                if module not in core_modules:
+                    modules.setdefault(module, integration.name)
+        for name in (integration.name, *integration.connection_types):
+            names.setdefault(name.replace("-", "_"), integration.name)
+    return Ownership(modules, names)
+
+
+def _owned_by(name: str, prefixes: dict[str, str]) -> str | None:
+    for prefix, owner in prefixes.items():
+        if name == prefix or name.startswith(prefix + "."):
+            return owner
+    return None
+
+
+_DOTTED = re.compile(r"^apollo(\.[A-Za-z_]\w*)+$")
+_TEST_SUFFIXES = ("_proxy_client", "_client", "_ctp")
 
 
 def referenced_names(path: Path) -> set[str]:
     """Modules a test file imports (with ``from package import name`` candidates) and the
-    dotted names in its strings (``patch("clickhouse_connect.dbapi.connect")``)."""
+    ``apollo.*`` dotted names in its strings (patch targets such as
+    ``"apollo.integrations.db.hive_proxy_client.dbapi.connect"``)."""
     found: set[str] = set()
     for node in ast.walk(ast.parse(path.read_text(), str(path))):
         if isinstance(node, ast.Import):
@@ -310,36 +479,119 @@ def referenced_names(path: Path) -> set[str]:
     return found
 
 
-def _owned_by(name: str, prefixes: dict[str, str]) -> str | None:
-    for prefix, owner in prefixes.items():
-        if name == prefix or name.startswith(prefix + "."):
-            return owner
-    return None
+def dedicated_owner(path: Path, own: Ownership) -> str | None:
+    """The integration a test file is named after: ``test_<name>[_client|_proxy_client|_ctp].py``
+    with <name> a connection type or integration name (``-`` as ``_``), or the start of exactly
+    one integration's names (``test_msk_client.py``, ``test_starburst_client.py``)."""
+    stem = path.stem.removeprefix("test_")
+    for suffix in _TEST_SUFFIXES:
+        if stem.endswith(suffix):
+            stem = stem.removesuffix(suffix)
+            break
+    if stem in own.names:
+        return own.names[stem]
+    owners = {o for n, o in own.names.items() if n.startswith(stem + "_")}
+    return owners.pop() if len(owners) == 1 else None
+
+
+def _named_in(module: str, own: Ownership) -> set[str]:
+    """Integrations named, as whole ``_``-separated words, in the last part of an agent
+    module no integration owns (``ctp.transforms.resolve_databricks_oauth`` -> databricks).
+    """
+    words = module.rsplit(".", 1)[-1].split("_")
+    found: set[str] = set()
+    for name, owner in own.names.items():
+        parts = name.split("_")
+        if any(words[i : i + len(parts)] == parts for i in range(len(words))):
+            found.add(owner)
+    return found
+
+
+def file_owners(path: Path, own: Ownership) -> set[str]:
+    """Integrations a test file is tied to: the owners of the modules it references, those
+    named in the agent modules it references that no integration owns, and the one it is
+    named after."""
+    owners: set[str] = set()
+    for name in referenced_names(path):
+        owner = _owned_by(name, own.modules)
+        if owner:
+            owners.add(owner)
+        elif name.startswith("apollo.integrations."):
+            owners.update(_named_in(name, own))
+    dedicated = dedicated_owner(path, own)
+    if dedicated:
+        owners.add(dedicated)
+    return owners
+
+
+def test_paths(tests_dir: Path = TESTS) -> list[Path]:
+    return sorted(tests_dir.rglob("test_*.py"))
 
 
 def test_files(
-    integration: Integration,
-    integrations: list[Integration],
-    clients: dict[str, list[str]],
-    tests_dir: Path = TESTS,
+    integration: Integration, own: Ownership, tests_dir: Path = TESTS
 ) -> list[Path]:
-    """Test files that reference (import, or name in a string such as a patch target) a client
-    module or driver module of ``integration`` and of no other integration, so they collect in
-    a venv with only core and that integration's extra."""
-    owners_by_prefix: dict[str, str] = {}
-    for other in integrations:
-        for module in other.imports:
-            owners_by_prefix.setdefault(module, other.name)
-        for connection_type in other.connection_types:
-            for module in clients.get(connection_type, []):
-                owners_by_prefix.setdefault(module, other.name)
-    selected: list[Path] = []
-    for path in sorted(tests_dir.rglob("test_*.py")):
-        owners = {_owned_by(n, owners_by_prefix) for n in referenced_names(path)}
-        owners.discard(None)
-        if owners == {integration.name}:
-            selected.append(path)
-    return selected
+    """The test files of ``integration``: named after it, or referencing its client or driver
+    modules, and tied to no other integration, so they collect in a venv with only core and
+    that integration's extra."""
+    return [
+        p for p in test_paths(tests_dir) if file_owners(p, own) == {integration.name}
+    ]
+
+
+def dedicated_files(
+    integration: Integration, own: Ownership, tests_dir: Path = TESTS
+) -> list[Path]:
+    return [
+        p for p in test_paths(tests_dir) if dedicated_owner(p, own) == integration.name
+    ]
+
+
+# --- affected integrations (CI setup) -----------------------------------------------------------
+
+
+def _named_after(stem: str, own: Ownership) -> str | None:
+    """The integration a helper module is named after (``oracle_client_config``,
+    ``sql_server_kerberos_env``): the longest integration or connection type name it starts
+    with."""
+    matches = [n for n in own.names if stem == n or stem.startswith(n + "_")]
+    return own.names[max(matches, key=len)] if matches else None
+
+
+def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] | None:
+    """Integrations whose extra a change to ``changed`` (repository paths) can break; None for
+    all of them. Only client code and tests are narrowed down here; the CI setup decides on
+    packaging and CI files itself.
+
+    - a module under apollo/integrations/: its owner; else the one owner of the client modules
+      in its package (apollo/integrations/databricks/); shared code (apollo/integrations/db/
+      base classes) -> all;
+    - a test file: its owners (file_owners); a test helper or fixture -> all;
+    - apollo/agent/proxy_client_factory.py -> all; anything else: none."""
+    result: set[str] = set()
+    for path in changed:
+        if path == "apollo/agent/proxy_client_factory.py":
+            return None
+        if path.startswith("apollo/integrations/"):
+            module = path.removesuffix(".py").replace("/", ".")
+            owner = _owned_by(module, own.modules) if path.endswith(".py") else None
+            if owner is None and path.endswith(".py"):
+                owner = _named_after(Path(path).stem, own)
+            if owner is None:
+                package = path.rsplit("/", 1)[0].replace("/", ".") + "."
+                owners = {o for m, o in own.modules.items() if m.startswith(package)}
+                if len(owners) != 1:
+                    return None
+                owner = owners.pop()
+            result.add(owner)
+        elif path.startswith("tests/"):
+            file = root / path
+            name = Path(path).name
+            if not (name.startswith("test_") and name.endswith(".py")):
+                return None
+            if file.is_file():  # a deleted test file affects nothing
+                result.update(file_owners(file, own))
+    return result
 
 
 # --- cli ------------------------------------------------------------------------------------
@@ -354,22 +606,30 @@ def main(argv: list[str] | None = None) -> int:
     extra = sub.add_parser("extra", help="check a core + one extra install")
     extra.add_argument("name")
     names = sub.add_parser("names", help="print the manifest's integration names")
+    names.add_argument("--only", default="", help="comma-separated subset (empty: all)")
     names.add_argument("--shard", help="<index>/<total>: this node's share")
     tests = sub.add_parser("tests", help="print the test files of one integration")
     tests.add_argument("name")
+    changed = sub.add_parser("affected", help="integrations a change can break")
+    changed.add_argument("files", nargs="*")
     args = parser.parse_args(argv)
 
     integrations = load_manifest()
     by_name = {i.name: i for i in integrations}
+    if not by_name:
+        print(
+            f"slim-check: the manifest {MANIFEST} lists no integration", file=sys.stderr
+        )
+        return 1
     if args.command == "names":
-        try:
-            print("\n".join(shard(list(by_name), args.shard)))
-        except ValueError as exc:
-            print(f"slim-check: {exc}", file=sys.stderr)
-            return 2
-        return 0
+        return _print_names(list(by_name), args.only, args.shard)
     if args.command == "core":
         return 1 if check_core(integrations) else 0
+    own = ownership(integrations, client_modules(), core_connection_types())
+    if args.command == "affected":
+        result = affected(args.files, own)
+        print(ALL if result is None else ",".join(n for n in by_name if n in result))
+        return 0
     if args.name not in by_name:
         print(
             f"slim-check: unknown integration {args.name!r}; the manifest has: "
@@ -377,11 +637,43 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
-    clients = client_modules()
     if args.command == "extra":
-        return 1 if check_extra(by_name[args.name], integrations, clients) else 0
-    for path in test_files(by_name[args.name], integrations, clients):
+        return (
+            1 if check_extra(by_name[args.name], integrations, client_modules()) else 0
+        )
+    files = test_files(by_name[args.name], own)
+    if not files and args.name not in NO_UNIT_TESTS:
+        fail(
+            args.name,
+            "no unit test file is tied to this integration alone (name a test file after it, "
+            "or list it in NO_UNIT_TESTS in scripts/slim_checks/slim_check.py with why)",
+        )
+        return 1
+    for path in files:
         print(path.relative_to(ROOT))
+    return 0
+
+
+def _print_names(known: list[str], only: str, spec: str | None) -> int:
+    wanted = [n.strip() for n in only.split(",") if n.strip()] if only else []
+    unknown = [n for n in wanted if n not in known]
+    if unknown:
+        print(f"slim-check: unknown integration(s) {unknown}", file=sys.stderr)
+        return 2
+    selected = [n for n in known if n in wanted] if wanted else known
+    try:
+        share = shard(selected, spec)
+    except ValueError as exc:
+        print(f"slim-check: {exc}", file=sys.stderr)
+        return 2
+    if not share:
+        print(
+            f"slim-check: no integration for this node ({len(selected)} selected, shard "
+            f"{spec}); lower the job's parallelism",
+            file=sys.stderr,
+        )
+        return 1
+    print("\n".join(share))
     return 0
 
 
