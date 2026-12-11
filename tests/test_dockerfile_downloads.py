@@ -10,6 +10,7 @@ Skips in the Docker `tests` image, which has no Dockerfile.
 """
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -43,22 +44,39 @@ CHECK_FORM = re.compile(
     r"\| sha256sum -c --strict --quiet - \|\| \{ echo \"ERROR: [^\"]+\" >&2; exit 1; \}$"
 )
 URL = r"https?://[^\s\"']+"
+# curl/wget as a command: after env assignments, a wrapper (`env`, `command`, `exec`,
+# `sh -c "...`) or a path such as /usr/bin/.
+FETCH = re.compile(
+    r"(?:\w+=\S*\s+)*(?:(?:env|command|exec)\s+(?:\w+=\S*\s+)*)*"
+    r"(?:(?:\S*/)?(?:ba)?sh\s+-c\s+[\"'])?(?:\S*/)?(?:curl|wget)\b"
+)
 
 
 def _instructions() -> list[str]:
     """Dockerfile instructions, each on one line: comments dropped, continuations joined,
-    whitespace collapsed."""
-    lines = [
-        line
-        for line in DOCKERFILE.read_text().splitlines()
-        if not line.lstrip().startswith("#")
-    ]
-    joined = re.split(r"(?<!\\)\n", "\n".join(lines))
-    return [
-        re.sub(r"\s+", " ", re.sub(r"\\\n", " ", i)).strip()
-        for i in joined
-        if i.strip()
-    ]
+    heredoc bodies folded in as `;`-separated commands, whitespace collapsed."""
+    instructions: list[str] = []
+    parts: list[str] = []
+    heredoc = None
+    for line in DOCKERFILE.read_text().splitlines():
+        if heredoc is not None:
+            if line.strip() != heredoc:
+                parts.append(f"; {line}")
+                continue
+            heredoc = None
+        elif line.lstrip().startswith("#"):
+            continue
+        else:
+            parts.append(line.rstrip().removesuffix("\\"))
+            if match := re.search(r"(?<!<)<<-?(?!<)[\"']?([A-Za-z_]\w*)", line):
+                heredoc = match.group(1)
+                continue
+            if line.rstrip().endswith("\\"):
+                continue
+        if text := re.sub(r"\s+", " ", " ".join(parts)).strip():
+            instructions.append(text)
+        parts = []
+    return instructions
 
 
 def _stages() -> list[list[str]]:
@@ -85,7 +103,7 @@ def _commands(run: str) -> list[tuple[int, str]]:
 
 
 def _is_fetch(command: str) -> bool:
-    return bool(re.match(r"(?:\w+=\S*\s+)*(?:curl|wget)\b", command))
+    return bool(FETCH.match(command))
 
 
 def _is_repo_config(command: str) -> bool:
@@ -281,6 +299,29 @@ def test_rules_accept_a_proper_check(run: str):
 def test_rules_reject_a_weak_check(run: str, problem: str):
     problems = _check_problems(run)
     assert problems and any(problem in p for p in problems), problems
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        "RUN /usr/bin/curl -fsSLo /tmp/x.bin https://example.com/x",
+        'RUN sh -c "curl -fsSLo /tmp/x.bin https://example.com/x"',
+        "RUN env A=1 wget -O /tmp/x.bin https://example.com/x",
+    ],
+)
+def test_wrapped_fetch_is_a_download(run: str):
+    assert _artifact_downloads(run) and _check_problems(run)
+
+
+def test_heredoc_body_is_scanned(tmp_path, monkeypatch):
+    dockerfile = tmp_path / "Dockerfile"
+    dockerfile.write_text(
+        "FROM scratch AS s\nRUN <<EOF\nset -e\n"
+        "curl -fsSLo /tmp/x.tgz https://example.com/x.tgz\nEOF\nRUN true\n"
+    )
+    monkeypatch.setattr(sys.modules[__name__], "DOCKERFILE", dockerfile)
+    runs = _runs()
+    assert len(runs) == 2 and _artifact_downloads(runs[0]), runs
 
 
 def test_repo_config_exemption_is_exact():
