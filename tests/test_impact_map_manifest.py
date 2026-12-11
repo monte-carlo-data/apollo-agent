@@ -30,14 +30,16 @@ _spec.loader.exec_module(impact_map)
 
 MANIFEST = impact_map.Manifest.load(MANIFEST_PATH)
 SHIPPED_STAGES = impact_map.ALL_TARGETS
-IN_FILES = sorted(ROOT.glob("requirements*.in"))
+IN_FILES = sorted(ROOT.glob("requirements*.in")) + sorted(
+    ROOT.glob("requirements/*.in")
+)
 
 
 def _in_packages(path: Path) -> set[str]:
     return set(impact_map.parse_requirements_in(path.read_text()))
 
 
-@pytest.mark.parametrize("in_file", IN_FILES, ids=lambda p: p.name)
+@pytest.mark.parametrize("in_file", IN_FILES, ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_in_package_is_in_the_manifest(in_file: Path):
     missing = sorted(_in_packages(in_file) - MANIFEST.packages.keys())
     assert not missing, _missing_entries_message(in_file, missing)
@@ -134,7 +136,8 @@ def test_every_requirements_txt_is_mapped():
     on_disk = {p.name for p in ROOT.glob("requirements*.txt")}
     assert on_disk == set(MANIFEST.requirements_files)
     for in_file in IN_FILES:
-        assert in_file.with_suffix(".txt").name in MANIFEST.requirements_files
+        compiled = impact_map.ImpactMap._compiled_file(str(in_file.relative_to(ROOT)))
+        assert compiled in MANIFEST.requirements_files
 
 
 def test_fail_open_paths_are_packaging_paths():

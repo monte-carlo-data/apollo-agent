@@ -1,0 +1,3 @@
+# Integration `dremio` (connection types: dremio). Extra: mcd-agent[dremio].
+
+pyarrow==26.0.1  # CVE-2026-25087 (Python bindings unaffected per GHSA-rgxp-2hwp-jwgg, but Trivy/Scout flag <23.0.1); CVE-2026-111497 (bundled Brotli decoder, fixed 26.0.1)

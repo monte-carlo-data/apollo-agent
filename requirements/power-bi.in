@@ -1,0 +1,2 @@
+# Integration `power-bi` (connection types: power-bi). Extra: mcd-agent[power-bi].
+# Runs on core packages only; the file exists so the extra does.

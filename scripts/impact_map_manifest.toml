@@ -1,8 +1,8 @@
 # Impact-map manifest, read by scripts/impact_map.py. How to maintain it: docs/impact-map.md.
 #
-# tests/test_impact_map_manifest.py checks that every package in a requirements*.in file has
-# an entry under [packages], that every requirements*.txt is mapped to the image targets the
-# Dockerfile installs it into, and that every connection type used here is in
+# tests/test_impact_map_manifest.py checks that every package in a requirements*.in or
+# requirements/*.in file has an entry under [packages], that every requirements*.txt is mapped to
+# the image targets the Dockerfile installs it into, and that every connection type used here is in
 # [connection_types].
 
 # Files whose change counts as a packaging change. Any other change (e.g. apollo/ code)
@@ -175,7 +175,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 #                    connection type for each of these areas the type supports
 #   manual           extra manual checks, [{ area = "...", reason = "..." }]
 [packages]
-# --- requirements.in
+# --- requirements/core.in and requirements/<integration>.in (all compiled into requirements.txt)
 agent-base = { scope = "runtime", imports = [] }  # provides apollo.common, imported everywhere
 azure-identity = { scope = "direct", imports = ["azure.identity"] }
 azure-core = { scope = "transitive", imports = ["azure.core"] }
@@ -214,6 +214,7 @@ msal = { scope = "direct", connection_types = ["power-bi"] }
 numpy = { scope = "transitive" }
 oracledb = { scope = "direct", connection_types = ["oracle"], areas = ["metadata_collection", "monitors"], manual = [{ area = "other", reason = "Oracle runs in thin and thick mode: validate a thick-mode Oracle connection (with TLS) on the AWS and Azure test agents and a thin-mode one on the GCP test agent" }] }
 orjson = { scope = "transitive" }
+tzlocal = { scope = "transitive" }  # optional for clickhouse-connect (local time zone); listed in clickhouse.in so a ClickHouse-only selection has it
 presto-python-client = { scope = "direct", imports = ["prestodb"], connection_types = ["presto"], areas = ["monitors"] }
 trino = { scope = "direct", connection_types = ["starburst-galaxy", "starburst-enterprise"], areas = ["metadata_collection", "monitors"] }
 protobuf = { scope = "transitive", imports = ["google.protobuf"] }

@@ -1,0 +1,3 @@
+# Integration `gcp-dataform` (connection types: gcp-dataform). Extra: mcd-agent[gcp-dataform].
+
+google-cloud-dataform==0.6.2

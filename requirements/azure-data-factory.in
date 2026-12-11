@@ -1,0 +1,2 @@
+# Integration `azure-data-factory` (connection types: azure-data-factory). Extra: mcd-agent[azure-data-factory].
+# Runs on core packages only; the file exists so the extra does.

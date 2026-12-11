@@ -1,0 +1,2 @@
+# Integration `informatica` (connection types: informatica, informatica-v2). Extra: mcd-agent[informatica].
+# Runs on core packages only; the file exists so the extra does.
