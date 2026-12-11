@@ -200,12 +200,15 @@ def run_harness(
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "PG_PASSWORD": SECRET,
         "FAKE_DOCKER_PLATFORM": platform,
-        "FAKE_DOCKER_SECRETS": json.dumps(secrets or [SECRET]),
+        "FAKE_DOCKER_WATCHED": json.dumps(secrets or [SECRET]),
         "FAKE_DOCKER_CALLS": str(calls),
         "FAKE_DOCKER_MODE": mode,
         **({"FAKE_DOCKER_SELECTION": selection} if selection else {}),
         **(env or {}),
     }
+    # Linux refuses an environment string over 128 KiB (MAX_ARG_STRLEN); macOS has no such
+    # limit, so check here that a test stays within it.
+    assert all(len(f"{k}={v}") < 128 * 1024 for k, v in full_env.items())
     proc = subprocess.run(
         [sys.executable, str(HARNESS), *args],
         cwd=tmp_path,
@@ -1175,19 +1178,19 @@ def test_non_finite_numbers_are_written_as_valid_json(tmp_path, value):
 
 
 def test_selection_and_warnings_are_shortened_in_both_outputs(tmp_path):
-    long_names = ",".join(f"name{i}" + "x" * 1000 for i in range(50))
+    long_names = ",".join(f"name{i}" + "x" * 1000 for i in range(10))
     proc, data = _health_run(
         tmp_path,
         {
             "env": {"MCD_INTEGRATIONS": long_names},
             "platform_info": {},
-            "warnings": ["w\x1b[2K" + "y" * 100_000, "z\nPASS  forged"],
+            "warnings": ["w\x1b[2K" + "y" * 20_000, "z\nPASS  forged"],
         },
     )
     assert max(len(line) for line in proc.stdout.splitlines()) < 1000
     assert not any(l.startswith("PASS  forged") for l in proc.stdout.splitlines())
     text = (tmp_path / "w" / "r.json").read_text()
-    assert len(text) < 100_000
+    assert len(text) < 15_000
     selection = next(c for c in data["checks"] if c["id"] == "agent.selection")
     for value in [selection["summary"], selection.get("details", "")]:
         assert all(c.isprintable() or c == "\n" for c in value)

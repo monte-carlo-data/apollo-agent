@@ -7,7 +7,8 @@ trace and its log, so the test can prove that the harness redacts them. It exits
 credential shows up in its own arguments.
 
 Environment:
-- ``FAKE_DOCKER_SECRETS``: JSON list of the credentials the test uses;
+- ``FAKE_DOCKER_WATCHED``: JSON list of the credential values the test uses (echoed by the agent
+  it plays, refused on its own command line);
 - ``FAKE_DOCKER_CALLS``: a file to append each call's arguments to, outside the directory the test
   scans;
 - ``FAKE_DOCKER_PLATFORM``: what ``image inspect`` reports (default linux/amd64);
@@ -21,7 +22,8 @@ import sys
 
 RESULT = "@@IMAGE-CHECK-RESULT@@"
 HARNESS_RESULT = "@@HARNESS-RESULT@@"
-SECRETS = json.loads(os.environ.get("FAKE_DOCKER_SECRETS", "[]"))
+# Named without "secret": the values are fake, and echoing them is what this stand-in is for.
+WATCHED = json.loads(os.environ.get("FAKE_DOCKER_WATCHED", "[]"))
 MODE = os.environ.get("FAKE_DOCKER_MODE", "")
 SELECTION = os.environ.get("FAKE_DOCKER_SELECTION", "postgres").split(",")
 INTEGRATIONS = {  # integration: (connection types, driver modules)
@@ -142,7 +144,7 @@ def harness(mode: str, stdin: str) -> None:
         return
     if mode == "logs":
         log = "agent log: connecting with " + " ".join(
-            f for secret in SECRETS for f in echo_forms(secret)
+            f for value in WATCHED for f in echo_forms(value)
         )
         emit(HARNESS_RESULT, {"log": log})
         return
@@ -217,7 +219,7 @@ def main() -> int:
             f.write(
                 json.dumps([a if len(a) < 200 else "<script>" for a in args]) + "\n"
             )
-    if any(secret in arg for secret in SECRETS if len(secret) > 4 for arg in args):
+    if any(value in arg for value in WATCHED if len(value) > 4 for arg in args):
         print(
             "fake docker: a credential was passed on the command line", file=sys.stderr
         )
