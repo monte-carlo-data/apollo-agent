@@ -80,6 +80,31 @@ def test_off(enabled, kind, fork, reason):
     }
 
 
+def test_merge_queue_follows_the_branch_rules_and_is_required():
+    selection = _selection(_impact(["aws"], ["postgres"]))
+    queue = setup.select_layer3(True, "queue", False, selection, ["aws"])
+    branch = setup.select_layer3(True, "branch", False, selection, ["aws"])
+    assert queue.platforms == branch.platforms == ["aws"]
+    assert queue.parameters() == branch.parameters()
+    assert queue.required and not branch.required
+
+
+@pytest.mark.parametrize(
+    "enabled,selection,reason",
+    [
+        (False, _selection(_impact(["aws"], ["postgres"])), "layer3_enabled is false"),
+        (True, _selection(packaging=()), "no packaging change"),
+        (True, None, "no packaging change"),
+        (True, _selection(_impact(["gcp"], ["bigquery"])), "no wired platform"),
+        (True, _selection(_impact(["aws"], [])), "no connection type"),
+    ],
+)
+def test_merge_queue_without_layer3_requires_nothing(enabled, selection, reason):
+    layer3 = setup.select_layer3(enabled, "queue", False, selection, ["aws"])
+    assert layer3.platforms == [] and not layer3.required
+    assert reason in layer3.reason
+
+
 def test_no_packaging_change_is_off():
     assert (
         setup.select_layer3(
@@ -240,6 +265,10 @@ TEMPLATE = textwrap.dedent(
           requires:
             - layer3-run-aws  # layer3:aws
             - image-check-lambda  # image-check:lambda
+      - gate:
+          requires:
+            - run-linter
+            - layer3-run-aws  # layer3-required:aws
     """
 )
 
@@ -253,9 +282,36 @@ def test_render_layer3_markers():
     assert setup.wired_platforms(TEMPLATE) == ["aws"]
 
 
+def _gate(out):
+    return out[out.index("- gate:") :].splitlines()[2:]
+
+
+def test_render_layer3_required_marker():
+    required = setup.render(TEMPLATE, ["lambda"], ["aws"], ["aws"])
+    assert _gate(required) == [
+        "        - run-linter",
+        "        - layer3-run-aws  # layer3-required:aws",
+    ]
+    # Not required: the jobs stay, the gate's line goes.
+    for not_required in (
+        setup.render(TEMPLATE, ["lambda"], ["aws"]),
+        setup.render(TEMPLATE, ["lambda"], ["aws"], []),
+    ):
+        assert "layer3-build-push-aws" in not_required
+        assert _gate(not_required) == ["        - run-linter"]
+    # Never a requires on a removed job.
+    removed = setup.render(TEMPLATE, ["lambda"], [], ["aws"])
+    assert "layer3" not in removed
+    assert _gate(removed) == ["        - run-linter"]
+
+
 @pytest.mark.parametrize(
     "template,error",
     [
+        (
+            TEMPLATE.replace("# layer3-required:aws", "# layer3-required:mars"),
+            "unknown Layer 3 platform",
+        ),
         (TEMPLATE.replace("begin aws", "begin mars"), "unknown Layer 3 platform"),
         (
             TEMPLATE.replace("# layer3:end aws\n", ""),
@@ -289,9 +345,88 @@ def test_real_config_with_layer3_aws():
     assert setup.wired_platforms(template) == ["aws"]
     out = setup.render(template, ["lambda"], ["aws"])
     assert _workflow_jobs(out) == {"layer3-build-push-aws", "layer3-run-aws"}
-    workflow = out[out.index("\nworkflows:") :]
-    build_ok = workflow[workflow.index("- build-ok:") :]
-    assert "layer3" not in build_ok
+    # Not required on a feature branch.
+    assert "layer3" not in _entries(out)["build-ok"]
+    assert "layer3-run-aws" not in _requires(out)["build-ok"]
+
+
+def test_real_config_with_layer3_aws_required():
+    # What a merge-queue build with a packaging change gets.
+    out = setup.render(CONTINUE.read_text(), [], ["aws"], ["aws"])
+    assert _workflow_jobs(out) == {"layer3-build-push-aws", "layer3-run-aws"}
+    requires = _requires(out)
+    assert "layer3-run-aws" in requires["build-ok"]
+    # Layer 3 and the queue's own jobs don't wait for each other.
+    assert requires["layer3-build-push-aws"] == ["run-linter"]
+    assert requires["layer3-run-aws"] == ["layer3-build-push-aws"]
+    waiting_on_layer3 = [
+        name for name, needs in requires.items() if any("layer3" in n for n in needs)
+    ]
+    assert sorted(waiting_on_layer3) == ["build-ok", "layer3-run-aws"]
+    _assert_requires_exist(out)
+
+
+def test_real_config_never_requires_a_removed_layer3_job():
+    out = setup.render(CONTINUE.read_text(), [], [], ["aws"])
+    assert _workflow_jobs(out) == set()
+    assert not any("layer3" in name for name in _requires(out)["build-ok"])
+    _assert_requires_exist(out)
+
+
+def test_real_config_has_one_required_line_per_wired_platform():
+    template = CONTINUE.read_text()
+    build_ok = _entries(template)["build-ok"]
+    assert re.findall(r"- (\S+)  # layer3-required:(\S+)", build_ok) == [
+        (f"layer3-run-{platform}", platform)
+        for platform in setup.wired_platforms(template)
+    ]
+    assert template.count("layer3-required:") == len(setup.wired_platforms(template))
+
+
+def _entries(config):
+    """{job name: text of its entry} for the build-and-deploy workflow of a config.
+
+    Read from the text: the bare venv these tests run in on CI has no YAML parser."""
+    workflow = config[config.index("\n  build-and-deploy:\n") :]
+    entries = {}
+    for chunk in re.split(r"(?m)^      - ", workflow)[1:]:
+        named = re.search(r"(?m)^          name: (\S+)$", chunk)
+        name = named.group(1) if named else re.match(r"[a-z0-9-]+", chunk).group(0)
+        assert name not in entries, f"two entries named {name}"
+        entries[name] = chunk
+    return entries
+
+
+def _requires(config):
+    """{job name: the names in its `requires`} for the build-and-deploy workflow."""
+    result = {}
+    for name, entry in _entries(config).items():
+        needs, inside = [], False
+        for line in entry.splitlines():
+            if line.lstrip().startswith("#"):
+                continue
+            item = re.match(r"^            - (\S+)", line)
+            if inside and item:
+                needs.append(item.group(1))
+            else:
+                inside = line.startswith("          requires:")
+        result[name] = needs
+    return result
+
+
+def _assert_requires_exist(config):
+    """Every `requires` names a job of the workflow, and the text is well formed enough
+    for that to mean something: no markers left, no tabs, the entries all parsed."""
+    assert "\t" not in config
+    assert not re.search(r"(image-check|layer3):(begin|end)", config)
+    requires = _requires(config)
+    assert {"run-linter", "run-test-docker", "build-ok"} <= set(requires)
+    for name, needs in requires.items():
+        missing = [n for n in needs if n not in requires]
+        assert (
+            not missing
+        ), f"{name} requires jobs that are not in the workflow: {missing}"
+        assert len(needs) == len(set(needs)), name
 
 
 def _ignore_regex(prefix):
@@ -311,9 +446,11 @@ def test_layer3_jobs_ignore_branches_the_roles_do_not_trust(job):
         r"(?m)^\s+- (\S+)$", entry[entry.index("ignore:") :].split("\n", 1)[1]
     )
     # Derived from the setup's list: a prefix added in one place only fails here.
+    # The merge queue is not in it: Layer 3 runs there too.
+    assert _ignore_regex(setup.QUEUE_PREFIX) not in ignored
+    assert "only:" not in entry and "tags:" not in entry
     assert ignored == [
         *setup.UNCHECKED_BRANCHES,
-        _ignore_regex(setup.QUEUE_PREFIX),
         "/^pull\\/.*/",
         *(_ignore_regex(prefix) for prefix in setup.UNTRUSTED_BRANCH_PREFIXES),
     ]
@@ -509,7 +646,7 @@ def repo(tmp_path):
     return clone
 
 
-def _run(repo, enabled, env):
+def _run(repo, enabled, env, *extra):
     full_env = {k: v for k, v in os.environ.items() if not k.startswith("CIRCLE_")}
     full_env.update(env)
     proc = subprocess.run(
@@ -524,6 +661,7 @@ def _run(repo, enabled, env):
             enabled,
             "--parameters-out",
             "params.json",
+            *extra,
         ],
         cwd=repo,
         env=full_env,
@@ -650,7 +788,6 @@ def test_e2e_untrusted_branch_keeps_the_image_checks(repo, branch, prefix):
     [
         {"CIRCLE_BRANCH": "dev"},
         {"CIRCLE_BRANCH": "main"},
-        {"CIRCLE_BRANCH": "gh-readonly-queue/main/pr-1-abc"},
         {"CIRCLE_TAG": "v1.2.3"},
         {"CIRCLE_BRANCH": "pull/123"},
         {"CIRCLE_BRANCH": "feature", "CIRCLE_PR_REPONAME": "apollo-agent"},
@@ -660,3 +797,239 @@ def test_e2e_never_on_protected_or_fork_builds(repo, env):
     _change_packaging(repo)
     out, params, _ = _run(repo, "true", env)
     assert "layer3" not in out and params["layer3_platforms"] == ""
+
+
+# -- end to end: the merge queue -------------------------------------------------------
+
+QUEUE = {"CIRCLE_BRANCH": "gh-readonly-queue/main/pr-1-abc"}
+ON = {"layer3_platforms": "aws", "layer3_connection_types": "sql-server"}
+OFF = {"layer3_platforms": "", "layer3_connection_types": ""}
+
+
+def _change_code(repo):
+    (repo / "app.py").write_text("x = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "code")
+
+
+def test_e2e_queue_with_a_packaging_change_is_required(repo):
+    _change_packaging(repo)
+    out, params, log = _run(repo, "true", QUEUE, "--checklist", "checklist.md")
+    assert params == ON
+    assert "layer3-build-push-aws" in out
+    assert _gate(out) == [
+        "        - run-linter",
+        "        - layer3-run-aws  # layer3-required:aws",
+    ]
+    assert "image checks: none (queue build: its build jobs check every image" in log
+    assert (
+        "layer 3: aws (impact map selection; not wired yet: gcp); "
+        "connection types: sql-server; required by build-ok" in log
+    )
+    # No image-check job and no checklist for the PR comment: those are for branches.
+    assert "image-check-lambda" not in out
+    assert not (repo / "checklist.md").exists()
+
+
+def test_e2e_branch_with_a_packaging_change_is_not_required(repo):
+    _change_packaging(repo)
+    out, params, log = _run(repo, "true", {"CIRCLE_BRANCH": "feature"})
+    assert params == ON and "layer3-build-push-aws" in out
+    assert _gate(out) == ["        - run-linter"]
+    assert "required by build-ok" not in log
+
+
+def test_e2e_queue_without_a_packaging_change(repo):
+    _change_code(repo)
+    out, params, log = _run(repo, "true", QUEUE)
+    assert "layer3" not in out and params == OFF
+    assert _gate(out) == ["        - run-linter"]
+    assert "layer 3: none (no packaging change)" in log
+
+
+def test_e2e_queue_disabled(repo):
+    _change_packaging(repo)
+    out, params, log = _run(repo, "false", QUEUE)
+    assert "layer3" not in out and params == OFF
+    assert _gate(out) == ["        - run-linter"]
+    assert "layer 3: none (layer3_enabled is false)" in log
+    # Switched off, the queue build does not look at the diff at all.
+    assert "packaging files changed" not in log
+
+
+def test_e2e_queue_diff_holds_the_entries_ahead_until_they_merge(repo):
+    # The queue branch is main + the entries ahead + this one. Here the entry ahead
+    # changes packaging and this one only code: the image built has both.
+    _change_packaging(repo)
+    ahead = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
+    ).stdout.strip()
+    _change_code(repo)
+    assert _run(repo, "true", QUEUE)[1] == ON
+    # The entry ahead merges: main moves to it, and only this entry is left in the diff.
+    origin = repo.parent / "origin"
+    _git(origin, "fetch", "-q", str(repo), "feature")
+    _git(origin, "reset", "-q", "--hard", ahead)
+    out, params, _ = _run(repo, "true", QUEUE)
+    assert "layer3" not in out and params == OFF
+
+
+EVERYTHING = {"layer3_platforms": "aws", "layer3_connection_types": "all"}
+REQUIRED_GATE = [
+    "        - run-linter",
+    "        - layer3-run-aws  # layer3-required:aws",
+]
+
+
+def _break_the_diff(repo):
+    _git(repo, "remote", "set-url", "origin", str(repo.parent / "missing"))
+
+
+def _break_the_impact_map(repo):
+    (repo / "scripts" / "impact_map.py").write_text("raise SystemExit(3)\n")
+
+
+@pytest.mark.parametrize("packaging", [True, False])
+def test_e2e_queue_that_cannot_be_diffed_runs_everything(repo, packaging):
+    # Required in the queue: unknown changes must not pass as "no packaging change".
+    _change_packaging(repo) if packaging else _change_code(repo)
+    _break_the_diff(repo)
+    out, params, log = _run(repo, "true", QUEUE)
+    assert "could not diff against origin/main" in log
+    assert "merge queue: the changed files are unknown" in log
+    assert (
+        "layer 3: aws (the changed files of this merge-queue build are unknown; "
+        "every platform and connection type (a required check is not skipped); "
+        "not wired yet: gcp, azure); connection types: all; required by build-ok" in log
+    )
+    assert params == EVERYTHING
+    assert "layer3-build-push-aws" in out and _gate(out) == REQUIRED_GATE
+    # Still no image-check job: the queue's build jobs check every image.
+    assert "image-check-lambda" not in out
+
+
+def test_e2e_queue_that_cannot_be_diffed_stays_off_when_disabled(repo):
+    _change_packaging(repo)
+    _break_the_diff(repo)
+    out, params, _ = _run(repo, "false", QUEUE)
+    assert "layer3" not in out and params == OFF
+
+
+def test_e2e_branch_that_cannot_be_diffed_has_no_layer3(repo):
+    # Unchanged: nothing waits for Layer 3 on a branch.
+    _change_packaging(repo)
+    _break_the_diff(repo)
+    out, params, log = _run(repo, "true", {"CIRCLE_BRANCH": "feature"})
+    assert "could not diff against origin/main" in log
+    assert "layer 3: none (no packaging change)" in log
+    assert "layer3" not in out and params == OFF
+    assert _gate(out) == ["        - run-linter"]
+    assert "image-check-lambda" in out  # the image checks fail open, as before
+
+
+@pytest.mark.parametrize(
+    "env,gate", [(QUEUE, REQUIRED_GATE), (None, REQUIRED_GATE[:1])]
+)
+def test_e2e_failing_impact_map_runs_everything(repo, env, gate):
+    # The same on a branch and in the queue; only the queue requires the run.
+    _change_packaging(repo)
+    _break_the_impact_map(repo)
+    out, params, log = _run(repo, "true", env or {"CIRCLE_BRANCH": "feature"})
+    assert "no usable impact map; every platform and connection type (fail-open)" in log
+    assert params == EVERYTHING
+    assert "layer3-build-push-aws" in out and _gate(out) == gate
+
+
+@pytest.mark.parametrize("env", [QUEUE, {"CIRCLE_BRANCH": "feature"}])
+def test_e2e_failing_impact_map_without_a_packaging_change_is_off(repo, env):
+    # The impact map is not even run: the diff says there is nothing for it to map.
+    _change_code(repo)
+    _break_the_impact_map(repo)
+    out, params, log = _run(repo, "true", env)
+    assert "layer3" not in out and params == OFF
+    assert "layer 3: none (no packaging change)" in log
+
+
+def test_queue_selection_error_runs_everything(tmp_path, monkeypatch):
+    (tmp_path / "t.yml").write_text(TEMPLATE)
+    monkeypatch.setenv("CIRCLE_BRANCH", QUEUE["CIRCLE_BRANCH"])
+    monkeypatch.delenv("CIRCLE_TAG", raising=False)
+    monkeypatch.delenv("CIRCLE_PR_REPONAME", raising=False)
+
+    def boom(args, checklist):
+        raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(setup, "select_branch", boom)
+    out, params = tmp_path / "out.yml", tmp_path / "params.json"
+    argv = ["--template", str(tmp_path / "t.yml"), "--out", str(out)]
+    argv += ["--parameters-out", str(params), "--layer3-enabled"]
+    assert setup.main([*argv, "true"]) == 0
+    assert json.loads(params.read_text()) == EVERYTHING
+    assert _gate(out.read_text()) == REQUIRED_GATE
+    # The same error on a branch: the image checks fail open, Layer 3 does not run.
+    monkeypatch.setenv("CIRCLE_BRANCH", "feature")
+    assert setup.main([*argv, "true"]) == 0
+    assert json.loads(params.read_text()) == OFF
+    assert _gate(out.read_text()) == REQUIRED_GATE[:1]
+
+
+def test_unknown_changes_only_count_in_the_queue():
+    unknown = setup.Selection([], "test", changes_unknown=True)
+    queue = setup.select_layer3(True, "queue", False, unknown, ["aws"])
+    assert queue.platforms == ["aws"] and queue.connection_types == ["all"]
+    assert queue.required and "are unknown" in queue.reason
+    branch = setup.select_layer3(True, "branch", False, unknown, ["aws"])
+    assert branch.platforms == [] and branch.reason == "no packaging change"
+    assert not setup.select_layer3(False, "queue", False, unknown, ["aws"]).platforms
+    # No platform wired: nothing to run, nothing required.
+    none = setup.select_layer3(True, "queue", False, unknown, [])
+    assert none.platforms == [] and not none.required
+
+
+def test_lease_wait_fits_the_merge_queue_check_timeout():
+    # GitHub drops a queue entry whose checks take over 60 minutes (docs/layer3.md).
+    acquire = _step(
+        _job(CONTINUE.read_text(), "layer3-run"), "Acquire the test agent lease"
+    )
+    assert "--wait 1200 " in acquire
+    assert "no_output_timeout: 25m\n" in acquire
+
+
+REAL_CASES = [
+    # (name, CircleCI environment, packaging change, enabled, Layer 3 jobs, required)
+    ("queue-packaging", QUEUE, True, "true", True, True),
+    ("queue-code-only", QUEUE, False, "true", False, False),
+    ("queue-disabled", QUEUE, True, "false", False, False),
+    ("feature-packaging", {"CIRCLE_BRANCH": "feature"}, True, "true", True, False),
+    ("feature-code-only", {"CIRCLE_BRANCH": "feature"}, False, "true", False, False),
+    ("dev", {"CIRCLE_BRANCH": "dev"}, True, "true", False, False),
+    ("main", {"CIRCLE_BRANCH": "main"}, True, "true", False, False),
+    ("tag", {"CIRCLE_TAG": "v1.2.3"}, True, "true", False, False),
+    ("fork", {"CIRCLE_BRANCH": "pull/123"}, True, "true", False, False),
+    *(
+        (branch, {"CIRCLE_BRANCH": branch}, True, "true", False, False)
+        for branch, _ in UNTRUSTED_BRANCHES
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "env,packaging,enabled,jobs,required",
+    [case[1:] for case in REAL_CASES],
+    ids=[case[0] for case in REAL_CASES],
+)
+def test_e2e_real_config(repo, env, packaging, enabled, jobs, required):
+    (repo / "template.yml").write_text(CONTINUE.read_text())
+    _change_packaging(repo) if packaging else _change_code(repo)
+    out, params, _ = _run(repo, enabled, env)
+    expected = {"layer3-build-push-aws", "layer3-run-aws"} if jobs else set()
+    assert _workflow_jobs(out) == expected
+    assert params == (ON if jobs else OFF)
+    assert ("layer3-run-aws" in _requires(out)["build-ok"]) == required
+    assert ("apollo-agent-layer3" in out[out.index("\nworkflows:") :]) == jobs
+    _assert_requires_exist(out)
+    # Rendering only removes lines: the jobs' definitions are the template's.
+    template = CONTINUE.read_text()
+    assert (
+        out[: out.index("\nworkflows:")] == template[: template.index("\nworkflows:")]
+    )

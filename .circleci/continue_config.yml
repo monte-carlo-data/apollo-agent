@@ -428,9 +428,9 @@ jobs:
           version: 0.0.0-ci,<< pipeline.number >>
 
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
-  # its connections through Monte Carlo. Only on org feature branches with a packaging change,
-  # and only while the setup's layer3_enabled parameter is true (its default); not part of
-  # build-ok.
+  # its connections through Monte Carlo. Only on org feature branches and merge-queue
+  # branches with a packaging change, and only while the setup's layer3_enabled parameter is
+  # true (its default). build-ok requires the run job in the merge queue only.
   # No Terraform: the run job points the test agent's Lambda function at the release image
   # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
   # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
@@ -622,16 +622,18 @@ jobs:
           steps:
             - run:
                 name: Assume the run role (CircleCI OIDC)
-                # Long enough for the lease wait (45m), two image updates, health and validation.
+                # Long enough for the lease wait (20m), two image updates, health and validation.
                 command: |
                   "$L3_PY" scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.run_role_env >>" \
                     --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
       - run:
           name: Acquire the test agent lease
-          no_output_timeout: 50m
+          # 20 minutes: the merge queue drops an entry whose checks take over 60 minutes,
+          # and the rest of this job needs room after the wait.
+          no_output_timeout: 25m
           command: |
             "$L3_PY" scripts/layer3/agent_lease.py acquire --table "$L3_LEASE_TABLE" --agent-id "$L3_AGENT_ID" \
-              --holder "$CIRCLE_BUILD_URL" --branch "$CIRCLE_BRANCH" --wait 2700 --out "$L3_DIR/lease.json"
+              --holder "$CIRCLE_BUILD_URL" --branch "$CIRCLE_BRANCH" --wait 1200 --out "$L3_DIR/lease.json"
       - run:
           name: Hold the lease (background)
           background: true
@@ -1141,12 +1143,14 @@ workflows:
       # image-check:end azure
       # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
       # layer3_enabled is true (its default) and the impact map selects the platform on a
-      # feature branch.
+      # feature branch or a merge-queue branch (gh-readonly-queue/*).
       # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
       # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
       # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in
       # scripts/image_checks/pipeline_setup.py, on both jobs.
-      # Not required by build-ok.
+      # These jobs build their own image and wait only for run-linter: nothing here depends
+      # on the queue's image builds or golden-agent jobs, and those don't wait for these.
+      # build-ok requires layer3-run-aws in the merge queue only (its layer3-required line).
       # layer3:begin aws
       - layer3-build-push:
           name: layer3-build-push-aws
@@ -1163,7 +1167,6 @@ workflows:
               ignore:
                 - dev
                 - main
-                - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
                 - /^mcd-claude-orchestrator\/.*/
@@ -1189,7 +1192,6 @@ workflows:
               ignore:
                 - dev
                 - main
-                - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
                 - /^mcd-claude-orchestrator\/.*/
@@ -2052,6 +2054,9 @@ workflows:
             - image-check-cloudrun  # image-check:cloudrun
             - image-check-lambda  # image-check:lambda
             - image-check-azure  # image-check:azure
+            # Layer 3 run job: required in the merge queue only. The setup drops its line
+            # on other branches, and in a queue build whose Layer 3 jobs it removed.
+            - layer3-run-aws  # layer3-required:aws
             # no golden agent uses this image, so gate on it directly
             - build-and-push-queue-aws-proxied
             - gcp-prod-update-and-validate-golden-agent-merge-queue
