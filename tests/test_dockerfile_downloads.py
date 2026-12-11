@@ -8,15 +8,16 @@ must be one of the allow-listed uses below or a download in one fixed shape:
     --quiet - || { echo "ERROR: ..." >&2; exit 1; }) && <first use of <path>> ...
 
 or, for several files, `(cd <dir> && printf '%s  %s\\n' "${ARG}" <name> ... | sha256sum ...)`.
-Nothing else may sit inside the parentheses. The download and its check are joined to each
-other and to their neighbours only by `&&`, at the top level of the `RUN`, and the check names
-the path and its own pinned build argument, which no `RUN` may assign. Anything else that
+Nothing else may sit inside the parentheses. Only `&&` joins the download to what precedes
+it, to the check and on to the file's first use, at the top level of the `RUN`; a `RUN` with
+a check may not contain `|| true`, `|| :` or `|| exit 0`. The check names the path and its
+own pinned build argument, which no `RUN` may assign with `=`. Anything else that
 mentions `curl`/`wget` fails, so a download inside `if`/`for`, `$(...)`, behind
 `timeout`/`xargs`, in exec form or after `RUN --mount` fails too.
 It also fails on an install or `git clone` from a URL, `ADD <url>` and `COPY --from=<image>`.
 It cannot see downloads made by other tools (for example a Python one-liner or a copied-in
-script). It guards against accidental edits, not a deliberate bypass (such as redefining
-`sha256sum` as a shell function), which review covers.
+script). It guards against accidental edits, not a deliberate bypass (such as `read` into
+the variable or redefining `sha256sum` as a shell function), which review covers.
 
 Skips in the Docker `tests` image, which has no Dockerfile.
 """
@@ -76,6 +77,8 @@ ASSIGNS_CHECKSUM = re.compile(
     rf"(?:(?<![\w$]{{])|\$\{{)(?:{'|'.join(CHECKSUM_ARGS)})"
     r"(?:(?:\[[^]]*\])?\+?=|:=)"
 )
+# In a RUN with a check, these would turn a failed check into a green build.
+SWALLOWS = re.compile(r"\|\|\s*(?:(?:/usr)?/bin/)?(?:true|:|exit\s+0)(?![\w-])")
 URL = r"https?://[^\s\"']+"
 
 
@@ -203,6 +206,10 @@ def _check_problems(run: str) -> list[str]:
     chain = _chain(run)
     problems = [f"unrecognised curl/wget: {t}" for t in _unrecognised_mentions(run)]
     problems += [f"assigns {m.group(0)}" for m in ASSIGNS_CHECKSUM.finditer(run)]
+    if "sha256sum" in run:
+        problems += [
+            f"swallows a failure: {m.group(0)}" for m in SWALLOWS.finditer(run)
+        ]
     for k in _downloads(run):
         path = DOWNLOAD.match(chain[k][2]).group(1)  # type: ignore[union-attr]
         name = path.rsplit("/", 1)[-1]
@@ -220,8 +227,15 @@ def _check_problems(run: str) -> list[str]:
                 variable = _checked(check)[path]
                 if variable != EXPECTED_CHECKSUM[path]:
                     problems.append(f"{path}: checked against ${{{variable}}}")
-                if chain[j][3] not in ("&&", None):
-                    problems.append(f"{path}: `{chain[j][3]}` after the check")
+                # `&&` only, from the check to the file's first use (or the end)
+                for u in range(j + 1, len(chain)):
+                    if chain[u - 1][3] != "&&":
+                        problems.append(f"{path}: `{chain[u - 1][3]}` after the check")
+                        break
+                    if re.search(
+                        rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", chain[u][2]
+                    ):
+                        break
                 break
             if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", chain[j][2]):
                 problems.append(
@@ -344,6 +358,15 @@ def test_rules_accept_a_proper_check(run: str):
         GOOD_ZIP.replace(ZIP_CHECK, f"{ZIP_CHECK} | cat"),
         GOOD_ZIP.replace(ZIP_CHECK, f"{ZIP_CHECK} & true"),
         GOOD_ZIP.replace(ZIP_CHECK, f"if false; then {ZIP_CHECK}; fi"),
+        # a later step that swallows a failed check before the file is used
+        GOOD_ZIP.replace(f"{ZIP_CHECK} &&", f"{ZIP_CHECK} && echo ok || true &&"),
+        GOOD_ZIP.replace(f"{ZIP_CHECK} &&", f"{ZIP_CHECK} && echo ok ;"),
+        GOOD_ZIP.replace(f"{ZIP_CHECK} &&", f"{ZIP_CHECK} && true;"),
+        # ... or after it, so a failed check still gives a green build
+        GOOD_ZIP + " || true",
+        GOOD_ZIP + " || :",
+        GOOD_ZIP + " || exit 0",
+        GOOD_JARS + " && rm -rf /tmp/x || true",
         # the check itself weakened
         GOOD_ZIP.replace(" --strict", ""),
         GOOD_ZIP.replace(" exit 1;", " true;"),

@@ -28,20 +28,21 @@ SHA-256) and a signed `.asc` next to each jar; use them to confirm the file is t
 published one before you hash it.
 
 `tests/test_dockerfile_downloads.py` guards this. Every `curl` or `wget` in a `RUN` must
-either be a download of the form `curl -fsSLo <file> <url>` followed, in the same `&&`
-chain and before the file is used, by a `sha256sum -c --strict` check of that file against
-its own pinned build argument that stops the build on a mismatch, written exactly in the
-form the `Dockerfile` uses; or be one of a few
+either be a download of the form `curl -fsSLo <file> <url>` followed by a
+`sha256sum -c --strict` check of that file against its own pinned build argument that
+stops the build on a mismatch, written exactly in the form the `Dockerfile` uses, with only
+`&&` between the download, the check and the file's first use, and no `|| true`, `|| :` or
+`|| exit 0` anywhere in that `RUN`; or be one of a few
 listed uses that download no artifact (installing or removing the `curl` package, checking
 whether the binary is there, fetching the two Microsoft repository files listed below). Any other
 `curl` or `wget`, in any form, fails the test. It also fails on an install or `git clone`
 from a URL, `ADD <url>`, and `COPY --from=<image>`. It is a check on the `Dockerfile` text,
 not a shell parser, and cannot see downloads made by other tools, such as a Python
 one-liner, a script copied into the image, or a package manager pointed at a new
-repository. A `RUN` that assigns a checksum build argument also fails it. The test guards
-against accidental edits, not against a deliberate bypass (for example redefining
-`sha256sum` as a shell function, or replacing the file after the check), which code review
-covers.
+repository. A `RUN` that assigns a checksum build argument with `=` also fails it. The
+test guards against accidental edits. It does not try to stop a deliberate bypass, such as
+setting the variable another way (`read`, `for`), redefining `sha256sum` as a shell
+function, or replacing the file after the check: code review covers those.
 
 ### Everything else
 
