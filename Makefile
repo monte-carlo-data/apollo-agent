@@ -53,4 +53,4 @@ image-checks:
 
 test-image-checks:
 	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py \
-		tests/test_image_checks_selection.py
+		tests/test_image_checks_selection.py tests/test_image_checks_system_packages.py
