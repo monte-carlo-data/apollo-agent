@@ -109,6 +109,7 @@ def _probe_kinit() -> None:
 
 ORACLE_PKI_HOME = "/opt/oracle-pki"
 MICROSOFT_DIR = "/opt/microsoft"
+OPT_DIR = "/opt"
 
 
 def _probe_orapki() -> None:
@@ -290,6 +291,12 @@ def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
                         else []
                     )
                     if name.startswith("msodbcsql")
+                ),
+                # Microsoft's SQL Server command-line tools (sqlcmd, bcp): mssql-tools18 etc.
+                "microsoft_tools": sorted(
+                    name
+                    for name in (os.listdir(OPT_DIR) if os.path.isdir(OPT_DIR) else [])
+                    if name.startswith("mssql-tools")
                 ),
             }
     else:

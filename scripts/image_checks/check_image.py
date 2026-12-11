@@ -210,6 +210,8 @@ class Target:
     # Microsoft ODBC drivers the base image itself ships, with ACCEPT_EULA=Y in its environment
     # (the Azure Functions image). The build can't remove them without replacing the base.
     base_microsoft_odbc: tuple[str, ...] = ()
+    # Microsoft's SQL Server command-line tools the base image ships (under /opt).
+    base_microsoft_tools: tuple[str, ...] = ()
 
 
 VENV_PYTHON = "/app/.venv/bin/python"
@@ -263,6 +265,7 @@ TARGETS: dict[str, Target] = {
         env=AZURE_ENV,
         azure_host=True,
         base_microsoft_odbc=("msodbcsql18",),
+        base_microsoft_tools=("mssql-tools18",),
     ),
 }
 ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
@@ -666,31 +669,50 @@ class Checker:
         owners: dict[str, list[str]],
         label: str,
     ) -> int:
-        """Failures: ACCEPT_EULA in the environment or a Microsoft ODBC driver the selection
-        and the base image don't account for."""
+        """Failures: ACCEPT_EULA in the environment, or a Microsoft ODBC driver or Microsoft
+        SQL Server tools that the selection and the base image don't account for. Where the
+        base image brings some, reports what is actually there."""
         if "microsoft_odbc" not in system:  # an image from before this check
             return 0
-        base = set(self.target.base_microsoft_odbc)
-        allowed = base | ({"msodbcsql17"} if "msodbcsql17" in wanted else set())
+        base_odbc = set(self.target.base_microsoft_odbc)
+        base_tools = set(self.target.base_microsoft_tools)
+        selected = "msodbcsql17" in wanted
+        allowed = base_odbc | ({"msodbcsql17"} if selected else set())
         driver_owner = ", ".join(
             n for n, pieces in owners.items() if "msodbcsql17" in pieces
+        )
+        why = (
+            f"({label})" if selected else f"although {label} leaves out {driver_owner}"
         )
         problems = 0
         for driver in system["microsoft_odbc"]:
             if driver not in allowed:
                 problems += 1
                 self.report.fail(
-                    f"Microsoft ODBC driver /opt/microsoft/{driver} found although {label}"
-                    f" leaves out {driver_owner}"
+                    f"Microsoft ODBC driver /opt/microsoft/{driver} found {why}"
                 )
+        tools = system.get("microsoft_tools", [])
+        for tool in tools:
+            if tool not in base_tools:  # the build never installs them
+                problems += 1
+                self.report.fail(f"Microsoft tools /opt/{tool} found {why}")
         eula = system["accept_eula"]
-        if eula and not base:
+        exception = base_odbc or base_tools
+        if eula and not exception:
             problems += 1
             self.report.fail(f"ACCEPT_EULA={eula} in the environment ({label})")
-        if base and not problems:
-            accepts = f" and sets ACCEPT_EULA={eula}" if eula else ""
+        if exception and not problems:
+            brought = sorted(
+                d for d in system["microsoft_odbc"] if d in base_odbc
+            ) + sorted(t for t in tools if t in base_tools)
+            what = ", ".join(brought) if brought else "no Microsoft driver or tools"
+            accepts = (
+                f" and sets ACCEPT_EULA={eula}"
+                if eula
+                else " and doesn't set ACCEPT_EULA"
+            )
             self.report.ok(
-                f"{label}: the base image brings {', '.join(sorted(base))}{accepts}"
+                f"{label}: the base image brings {what}{accepts}"
                 " (documented exception, docs/custom-images.md)"
             )
         return problems

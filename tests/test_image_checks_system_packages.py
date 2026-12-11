@@ -45,8 +45,19 @@ SELECTION_MOUNT = (
     "--mount=type=bind,from=integration-selection,source=/out/system-packages,"
     "target=/tmp/build/system-packages"
 )
-GUARD_RE = re.compile(r"(?<!! )grep -qx ([A-Za-z0-9_-]+) " + re.escape(SELECTION_FILE))
-CHECK_RE = re.compile(r"! grep -qx ([A-Za-z0-9_-]+) " + re.escape(SELECTION_FILE))
+# A guard is an `if` whose whole condition is this grep, at the top level of a RUN.
+GUARD_COND_RE = re.compile(r"grep -qx ([A-Za-z0-9_-]+) " + re.escape(SELECTION_FILE))
+# Any grep of the list for a piece, however spelled; each must be a guard or an assertion.
+LIST_GREP_RE = re.compile(r"grep\s+-qx\s+\S+\s+" + re.escape(SELECTION_FILE))
+# The assertions at the end of a stage: `{ ! grep -qx <piece> FILE || <check>; }`.
+CHECK_RE = re.compile(
+    r"\{\s*!\s*grep\s+-qx\s+([A-Za-z0-9_-]+)\s+"
+    + re.escape(SELECTION_FILE)
+    + r"\s*\|\|"
+)
+KEYWORD_RE = re.compile(r"(?<![\w/.$-])(if|then|elif|else|fi)(?![\w/.-])")
+# What may come right before a shell keyword in command position.
+COMMAND_START = (";", "&&", "||", "|", "(", "{", "then", "else", "do", "fi")
 # Package managers, as commands (not inside a path or a package name like apt-transport-https).
 MANAGERS = {
     "apt-get": "apt",
@@ -56,7 +67,8 @@ MANAGERS = {
     "microdnf": "dnf",
 }
 INSTALL_RE = re.compile(
-    r"(?<![\w/.-])(apt-get|apt|dnf|yum|microdnf)(?![\w/.-])([^;&|()]*?)\binstall\b([^;&|()]*)"
+    r"(?<![\w/.-])(apt-get|apt|dnf|yum|microdnf)(?![\w/.-])([^;&|()]*?)"
+    r"\b(?:install|satisfy|groupinstall|localinstall)\b([^;&|()]*)"
 )
 # Installing a package file or URL bypasses the repositories, and the manifest can't list it.
 FILE_INSTALL_RE = re.compile(
@@ -77,17 +89,41 @@ class Run:
     text: str
 
     @property
+    def body(self) -> str:
+        """The shell command, without RUN and its --options."""
+        return re.sub(r"^RUN\s+(--\S+\s+)*", "", self.text)
+
+    @property
+    def segments(self) -> list[tuple[str, str | None, str]]:
+        return _segments(self.body)
+
+    @property
+    def guard_ifs(self) -> list[str]:
+        """The piece of each guard `if`, in order (a guard's first then-part follows its
+        condition)."""
+        segments = self.segments
+        return [
+            piece
+            for i, (kind, piece, _) in enumerate(segments)
+            if kind == "then" and piece and i and segments[i - 1][0] == "cond"
+        ]
+
+    @property
     def guards(self) -> list[str]:
-        return GUARD_RE.findall(self.text)
+        return sorted(set(self.guard_ifs))
 
 
 def _instructions(dockerfile: str) -> list[tuple[str, str]]:
-    """(stage, instruction) pairs, continuation lines joined, comment lines dropped."""
+    """(stage, instruction) pairs, continuation lines and heredoc bodies joined, comment lines
+    dropped. Keywords are matched case-insensitively, as Docker does."""
     result: list[tuple[str, str]] = []
     stage = ""
     current = ""
-    for line in dockerfile.splitlines():
-        stripped = line.strip()
+    lines = dockerfile.splitlines()
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        i += 1
         if stripped.startswith("#") or (not stripped and not current):
             continue
         current += " " + stripped.rstrip("\\").strip()
@@ -95,11 +131,77 @@ def _instructions(dockerfile: str) -> list[tuple[str, str]]:
             continue
         instruction = current.strip()
         current = ""
+        heredoc = re.match(
+            r"RUN\s.*?<<-?[\'\"]?(\w+)[\'\"]?", instruction, re.IGNORECASE
+        )
+        if heredoc:
+            body = []
+            while i < len(lines) and lines[i].strip() != heredoc.group(1):
+                body.append(lines[i].strip())
+                i += 1
+            i += 1
+            instruction += " ; " + " ; ".join(body)
         match = re.match(r"FROM\s+\S+\s+AS\s+(\S+)", instruction, re.IGNORECASE)
         if match:
             stage = match.group(1)
+        run = re.match(r"RUN\s+(.*)", instruction, re.IGNORECASE | re.DOTALL)
+        if run:
+            instruction = "RUN " + run.group(1)
         result.append((stage, instruction))
     return result
+
+
+def _segments(body: str) -> list[tuple[str, str | None, str]]:
+    """Split a RUN's shell command at its if/then/else/fi into (kind, piece, text) parts:
+    kind "core" (runs whatever the selection), "then" / "else" of the guard of ``piece``, or
+    "cond" (an if's condition). Only a top-level `if grep -qx <piece> FILE; then` is a guard;
+    anything nested in a guard's branch takes that branch's kind."""
+    tokens = []
+    for match in KEYWORD_RE.finditer(body):
+        before = body[: match.start()].rstrip()
+        if not before or before.endswith(COMMAND_START):
+            tokens.append(match)
+    segments: list[tuple[str, str | None, str]] = []
+    # Each open if: [is_guard, piece, part, start of its condition]
+    stack: list[list] = []
+    pos = 0
+
+    def context() -> tuple[str, str | None]:
+        for frame in reversed(stack):
+            if frame[0] and frame[2] in ("then", "else"):
+                return frame[2], frame[1]
+        if stack and stack[-1][2] == "cond":
+            return "cond", None
+        return "core", None
+
+    for token in tokens:
+        word = token.group(1)
+        kind, piece = context()
+        segments.append((kind, piece, body[pos : token.start()]))
+        pos = token.end()
+        if word == "if":
+            stack.append([False, None, "cond", pos])
+        elif not stack:
+            segments.append(("core", None, f"<unbalanced {word}>"))
+        elif word == "then":
+            frame = stack[-1]
+            if frame[2] == "cond":
+                cond = body[frame[3] : token.start()].strip().rstrip(";").strip()
+                guard = GUARD_COND_RE.fullmatch(cond)
+                nested = any(f is not frame for f in stack)
+                if guard and not nested:
+                    frame[0], frame[1] = True, guard.group(1)
+            frame[2] = "then"
+        elif word == "elif":
+            stack[-1][2] = "cond"
+            stack[-1][3] = pos
+        elif word == "else":
+            stack[-1][2] = "else"
+        elif word == "fi":
+            stack.pop()
+    kind, piece = context()
+    segments.append((kind, piece, body[pos:]))
+    return segments
 
 
 # oracle-pki-builder installs its own build tools (binutils for jlink); only its /opt/oracle-pki
@@ -118,34 +220,38 @@ def _runs(dockerfile: str) -> list[Run]:
 RUNS = _runs(DOCKERFILE)
 
 
-def _branches(run: Run) -> tuple[str, str, str]:
-    """A guarded RUN's (before the guard, then, else) parts; an unguarded RUN is all before.
-
-    What runs before the `if` runs whatever the selection, so it counts as unguarded."""
-    match = GUARD_RE.search(run.text)
-    if not match:
-        return run.text, "", ""
-    start = run.text.rfind("if ", 0, match.start())
-    before, rest = run.text[:start], run.text[start:]
-    if "; else " not in rest:
-        return before, rest, ""
-    then, _, otherwise = rest.rpartition("; else ")
-    return before, then, otherwise
-
-
 def _installs(text: str) -> list[tuple[str, str]]:
-    """(manager, package) for each package ``text`` installs; upgrades in place don't count."""
+    """(manager, package) for each package ``text`` installs; upgrades in place don't count.
+    An install whose packages can't be read (none, or from a variable) yields package "?".
+    """
     found = []
     for manager, before, after in INSTALL_RE.findall(text):
         args = (before + " " + after).split()
         if "--only-upgrade" in args:
             continue
-        found += [
-            (MANAGERS[manager], arg)
-            for arg in after.split()
-            if not arg.startswith("-") and arg != "fi"
-        ]
+        packages = [arg for arg in after.split() if not arg.startswith("-")]
+        if not packages or any("$" in p for p in packages):
+            packages = ["?"]
+        found += [(MANAGERS[manager], p) for p in packages]
     return found
+
+
+IMAGE_OF_STAGE = {
+    stage: image for image, stages in IMAGE_STAGES.items() for stage in stages
+}
+
+
+def _installed(runs: list[Run]) -> dict[tuple[str, str, str], set[str]]:
+    """(stage, manager, package) -> who installs it: pieces (in their guard's then branch) and
+    "<core>" (outside any guard, or in a guard's else branch: run when the piece is left out).
+    """
+    installed: dict[tuple[str, str, str], set[str]] = defaultdict(set)
+    for run in runs:
+        for kind, piece, text in run.segments:
+            for manager, package in _installs(text):
+                owner = piece if kind == "then" and piece else "<core>"
+                installed[(run.stage, manager, package)].add(owner)
+    return installed
 
 
 def _installed_by_piece(
@@ -153,24 +259,30 @@ def _installed_by_piece(
 ) -> dict[tuple[str, str], set[str]]:
     """(manager, package) -> the pieces whose steps install it (core pieces unguarded)."""
     installed: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for run in RUNS if runs is None else runs:
-        before, then, otherwise = _branches(run)
-        for item in _installs(before):
-            installed[item].add("<core>")
-        for item in _installs(then):
-            installed[item].update(run.guards)
-        # The else branch runs when the piece is left out: core packages only.
-        for item in _installs(otherwise):
-            installed[item].add("<core>")
+    for (_, manager, package), owners in _installed(
+        RUNS if runs is None else runs
+    ).items():
+        installed[(manager, package)] |= owners
     return installed
 
 
 def test_else_branches_install_what_the_selected_branch_installs_of_core():
     """A core package that shares a transaction with a piece is installed either way."""
     for run in RUNS:
-        _, then, otherwise = _branches(run)
-        if otherwise:
-            assert set(_installs(otherwise)) <= set(_installs(then)), run.text[:120]
+        for piece in run.guards:
+            then = [
+                i
+                for k, g, t in run.segments
+                if k == "then" and g == piece
+                for i in _installs(t)
+            ]
+            otherwise = [
+                i
+                for k, g, t in run.segments
+                if k == "else" and g == piece
+                for i in _installs(t)
+            ]
+            assert set(otherwise) <= set(then), run.text[:120]
 
 
 def test_the_parser_sees_the_install_steps():
@@ -220,6 +332,11 @@ def install_problems(dockerfile: str) -> list[str]:
         f"{run.stage}: installs a package file, which the manifest can't list: {run.text[:120]}"
         for run in runs
         if FILE_INSTALL_RE.search(run.text)
+    ]
+    problems += [
+        f"{manager}: an install whose packages the test can't read"
+        for (manager, package) in installed
+        if package == "?"
     ]
     for (manager, package), owners in installed.items():
         for owner in owners:
@@ -293,21 +410,40 @@ def test_a_missing_selection_list_fails_the_build():
 
 
 def piece_coverage_problems(dockerfile: str) -> list[str]:
-    """Each image installs (guarded) every piece it can: with apt packages on the Debian/Ubuntu
-    images, dnf packages on Lambda, paths (the image checks compare them) on all three.
+    """Per image, not per package manager (system-base must not cover for azure): core's
+    packages are installed whatever the selection, and each piece the image can have is
+    installed under its own guard (at least one of its packages; paths-only pieces guarded).
     """
     runs = _runs(dockerfile)
+    installed = _installed(runs)
     managers = {"system-base": "apt", "lambda": "dnf", "azure": "apt"}
     problems = []
-    for name, piece in PIECES.items():
-        if name in CORE_PIECES:
-            continue
-        for image, stages in IMAGE_STAGES.items():
-            if "paths" not in piece and managers[image] not in piece:
+    for image, stages in IMAGE_STAGES.items():
+        manager = managers[image]
+
+        def owners(package: str) -> set[str]:
+            return set().union(
+                *(installed.get((stage, manager, package), set()) for stage in stages)
+            )
+
+        for name, piece in PIECES.items():
+            packages = piece.get(manager, [])
+            if name in CORE_PIECES:
+                problems += [
+                    f"{image}: core's {manager} {p} is not installed whatever the selection"
+                    for p in packages
+                    if "<core>" not in owners(p)
+                ]
                 continue
-            if managers[image] in piece.get("core_brings_on", []):
+            if manager in piece.get("core_brings_on", []):
                 continue
-            if not any(name in run.guards for run in runs if run.stage in stages):
+            if packages and not any(name in owners(p) for p in packages):
+                problems.append(
+                    f"{image}: no {manager} package of {name} under its guard"
+                )
+            elif "paths" in piece and not any(
+                name in run.guards for run in runs if run.stage in stages
+            ):
                 problems.append(
                     f"{name} is not installed (guarded) in the {image} image"
                 )
@@ -329,13 +465,56 @@ def test_oracle_pki_is_copied_only_when_selected():
             assert stage == "oracle-pki", text
 
 
-def test_licence_acceptance_only_with_the_microsoft_driver():
-    accepting = [run for run in RUNS if "ACCEPT_EULA" in run.text]
-    assert {run.stage for run in accepting} == {"system-base", "lambda", "azure"}
+def licence_problems(dockerfile: str) -> list[str]:
+    """ACCEPT_EULA anywhere but the Microsoft driver's guarded install steps."""
+    problems = []
+    accepting = [run for run in _runs(dockerfile) if "ACCEPT_EULA" in run.text]
+    if {run.stage for run in accepting} != {"system-base", "lambda", "azure"}:
+        problems.append(f"ACCEPT_EULA in stages {sorted({r.stage for r in accepting})}")
     for run in accepting:
-        assert run.guards == ["msodbcsql17"], run.text[:120]
-    assert "ENV ACCEPT_EULA" not in DOCKERFILE
-    assert not re.search(r"^ARG ACCEPT_EULA", DOCKERFILE, re.MULTILINE)
+        if run.guards != ["msodbcsql17"]:
+            problems.append(
+                f"ACCEPT_EULA outside the msodbcsql17 guard: {run.text[:120]}"
+            )
+    for stage, text in _instructions(dockerfile):
+        if re.match(r"(ENV|ARG)\s", text, re.IGNORECASE) and "ACCEPT_EULA" in text:
+            problems.append(f"{stage}: {text}")
+    return problems
+
+
+def test_licence_acceptance_only_with_the_microsoft_driver():
+    assert licence_problems(DOCKERFILE) == []
+
+
+def guard_problems(dockerfile: str) -> list[str]:
+    """Every grep of the list is a guard (top-level `if grep -qx <piece> FILE; then`) or an
+    end-of-stage assertion; anything else (negated, `|| true`, nested) would run its install
+    whatever the selection, or never."""
+    problems = []
+    for run in _runs(dockerfile):
+        greps = len(LIST_GREP_RE.findall(run.body))
+        recognised = len(run.guard_ifs) + len(CHECK_RE.findall(run.body))
+        if greps != recognised:
+            problems.append(
+                f"{run.stage}: {greps - recognised} grep(s) of the list that are neither a"
+                f" guard nor an assertion: {run.text[:160]}"
+            )
+        if any(text.startswith("<unbalanced") for _, _, text in run.segments):
+            problems.append(f"{run.stage}: unbalanced if/fi: {run.text[:120]}")
+    return problems
+
+
+def dockerfile_problems(dockerfile: str) -> list[str]:
+    return (
+        install_problems(dockerfile)
+        + piece_coverage_problems(dockerfile)
+        + guard_problems(dockerfile)
+        + licence_problems(dockerfile)
+    )
+
+
+def test_the_dockerfile_has_no_problems():
+    assert dockerfile_problems(DOCKERFILE) == []
 
 
 def _select_module():
@@ -415,7 +594,9 @@ def _check_image():
 check_image = _check_image()
 
 
-def _system_info(selection, present, accept_eula=None, microsoft_odbc=None):
+def _system_info(
+    selection, present, accept_eula=None, microsoft_odbc=None, microsoft_tools=()
+):
     """build-info for an image whose `present` pieces' paths exist."""
     if microsoft_odbc is None:
         microsoft_odbc = ["msodbcsql17"] if "msodbcsql17" in present else []
@@ -442,6 +623,7 @@ def _system_info(selection, present, accept_eula=None, microsoft_odbc=None):
             },
             "accept_eula": accept_eula,
             "microsoft_odbc": microsoft_odbc,
+            "microsoft_tools": list(microsoft_tools),
         },
     }
 
@@ -594,6 +776,77 @@ def test_check_system_per_target(
         assert "base image" in out
 
 
+@pytest.mark.parametrize(
+    "target, selection, odbc, tools, eula, failures, says",
+    [
+        (
+            "generic",
+            "snowflake",
+            [],
+            ["mssql-tools18"],
+            None,
+            [
+                "Microsoft tools /opt/mssql-tools18 found although MCD_INTEGRATIONS=snowflake"
+                " leaves out sql-server"
+            ],
+            None,
+        ),
+        (
+            "lambda",
+            "all",
+            ["msodbcsql17"],
+            ["mssql-tools"],
+            None,
+            ["Microsoft tools /opt/mssql-tools found (full image)"],
+            None,
+        ),
+        (
+            "azure",
+            "snowflake",
+            ["msodbcsql18"],
+            ["mssql-tools18"],
+            "Y",
+            [],
+            "the base image brings msodbcsql18, mssql-tools18 and sets ACCEPT_EULA=Y",
+        ),
+        # The exception shrinks: say what is there, don't assume.
+        (
+            "azure",
+            "snowflake",
+            [],
+            [],
+            None,
+            [],
+            "the base image brings no Microsoft driver or tools and doesn't set ACCEPT_EULA",
+        ),
+        (
+            "azure",
+            "snowflake",
+            ["msodbcsql18"],
+            ["mssql-tools19"],
+            "Y",
+            [
+                "Microsoft tools /opt/mssql-tools19 found although MCD_INTEGRATIONS=snowflake"
+                " leaves out sql-server"
+            ],
+            None,
+        ),
+    ],
+)
+def test_check_system_microsoft_pieces(
+    target, selection, odbc, tools, eula, failures, says, capsys
+):
+    present = ALL_PIECES if selection == "all" else set()
+    info = _system_info(selection, present, eula, odbc, tools)
+    checker = FakeChecker(info, target)
+    checker.check_system()
+    assert [f.headline for f in checker.report.failures] == [
+        f"{f} in the {target} image" for f in failures
+    ]
+    if says:
+        assert says in capsys.readouterr().out
+
+
 def test_check_system_skips_images_from_before_system_packages(capsys):
     info = _system_info("snowflake", set())
     del info["system"]
@@ -632,6 +885,10 @@ def test_build_info_reports_the_system_paths(tmp_path, monkeypatch):
     (microsoft / "msodbcsql18").mkdir(parents=True)
     (microsoft / "other").mkdir()
     monkeypatch.setattr(in_image, "MICROSOFT_DIR", str(microsoft))
+    opt = tmp_path / "opt"
+    (opt / "mssql-tools18").mkdir(parents=True)
+    (opt / "oracle").mkdir()
+    monkeypatch.setattr(in_image, "OPT_DIR", str(opt))
     info = in_image.run_build_info({})
     assert info["system"] == {
         "core": ["a"],
@@ -640,6 +897,7 @@ def test_build_info_reports_the_system_paths(tmp_path, monkeypatch):
         "core_brings_on": {"b": ["dnf"]},
         "accept_eula": "Y",
         "microsoft_odbc": ["msodbcsql18"],
+        "microsoft_tools": ["mssql-tools18"],
     }
 
 
@@ -707,3 +965,103 @@ def test_a_piece_missing_from_one_apt_image_is_caught():
         "    apt-get install -y --no-install-recommends libcrypt1; fi\n\n# Azure"
     )
     assert piece_coverage_problems(_mutated(azure_libcrypt, "# Azure"))
+
+
+SB_KERBEROS = (
+    "if grep -qx kerberos /tmp/build/system-packages; then \\\n"
+    "    apt-get install -y --no-install-recommends krb5-user; fi\n\n# Oracle"
+)
+SB_KRB5 = "apt-get install -y --no-install-recommends krb5-user"
+AZURE_GIT = "RUN apt-get update\nRUN apt-get install -y --no-install-recommends git\n"
+AZURE_LIBCRYPT = "libcrypt1; fi\n\n# Azure database"
+AZURE_KRB5 = "    apt-get install -y --no-install-recommends krb5-user; fi\n\n# Upgrade everything"
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        pytest.param(
+            SB_KERBEROS,
+            SB_KERBEROS.replace(SB_KRB5 + "; fi", "true; fi; " + SB_KRB5),
+            id="install-after-the-guard",
+        ),
+        pytest.param(
+            SB_KERBEROS,
+            SB_KERBEROS.replace(
+                "system-packages; then", "system-packages || true; then"
+            ),
+            id="guard-or-true",
+        ),
+        pytest.param(
+            SB_KERBEROS,
+            SB_KERBEROS.replace("if grep", "if !  grep"),
+            id="negated-guard-two-spaces",
+        ),
+        pytest.param(
+            SB_KERBEROS,
+            SB_KERBEROS.replace("if grep", "if true; then if grep").replace(
+                "; fi\n", "; fi; fi\n"
+            ),
+            id="guard-nested-in-if-true",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "run apt-get install -y telnet\n",
+            id="lowercase-run",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "RUN\tapt-get install -y telnet\n",
+            id="run-tab",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "RUN <<EOF\napt-get install -y telnet\nEOF\n",
+            id="heredoc",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "RUN apt-get satisfy -y telnet\n",
+            id="apt-satisfy",
+        ),
+        pytest.param(
+            LAMBDA_UPGRADE,
+            LAMBDA_UPGRADE.replace(
+                "\nRUN --mount", "\nRUN dnf groupinstall -y tools\nRUN --mount"
+            ),
+            id="dnf-groupinstall",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "RUN echo telnet | xargs apt-get install -y\n",
+            id="xargs",
+        ),
+        pytest.param(
+            AZURE_GIT,
+            "RUN apt-get update\n",
+            id="azure-git-dropped",
+        ),
+        pytest.param(
+            AZURE_KRB5,
+            "    true; fi\n\n# Upgrade everything",
+            id="azure-kerberos-guard-installs-nothing",
+        ),
+        pytest.param(
+            LAMBDA_UPGRADE,
+            LAMBDA_UPGRADE.replace(
+                "\nRUN --mount", "\nENV X=1 ACCEPT_EULA=Y\nRUN --mount"
+            ),
+            id="env-accept-eula",
+        ),
+    ],
+)
+def test_the_review_mutations_are_caught(old, new):
+    assert dockerfile_problems(_mutated(old, new))
+
+
+def test_azure_git_moved_under_a_guard_is_caught():
+    mutated = _mutated(AZURE_GIT, "RUN apt-get update\n")
+    mutated = mutated.replace(
+        AZURE_LIBCRYPT, AZURE_LIBCRYPT.replace("libcrypt1", "libcrypt1 git")
+    )
+    assert dockerfile_problems(mutated)
