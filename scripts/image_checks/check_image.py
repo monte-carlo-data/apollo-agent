@@ -673,9 +673,10 @@ class Checker:
             problems += 1
             self.report.fail(f"ACCEPT_EULA={eula} in the environment ({label})")
         if base and not problems:
+            accepts = f" and sets ACCEPT_EULA={eula}" if eula else ""
             self.report.ok(
-                f"{label}: the base image brings {', '.join(sorted(base))} and"
-                f" ACCEPT_EULA={eula} (documented exception, docs/custom-images.md)"
+                f"{label}: the base image brings {', '.join(sorted(base))}{accepts}"
+                " (documented exception, docs/custom-images.md)"
             )
         return problems
 
