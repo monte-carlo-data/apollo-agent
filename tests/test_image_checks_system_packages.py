@@ -58,7 +58,8 @@ CHECK_RE = re.compile(
 KEYWORD_RE = re.compile(r"(?<![\w/.$-])(if|then|elif|else|fi)(?![\w/.-])")
 # What may come right before a shell keyword in command position.
 COMMAND_START = (";", "&&", "||", "|", "(", "{", "then", "else", "do", "fi")
-# Package managers, as commands (not inside a path or a package name like apt-transport-https).
+# Package managers, as commands, also by absolute path (not inside another path or a package
+# name like apt-transport-https).
 MANAGERS = {
     "apt-get": "apt",
     "apt": "apt",
@@ -67,8 +68,8 @@ MANAGERS = {
     "microdnf": "dnf",
 }
 INSTALL_RE = re.compile(
-    r"(?<![\w/.-])(apt-get|apt|dnf|yum|microdnf)(?![\w/.-])([^;&|()]*?)"
-    r"\b(?:install|satisfy|groupinstall|localinstall)\b([^;&|()]*)"
+    r"(?<![\w/.-])(?:/[\w/.-]*/)?(apt-get|apt|dnf|yum|microdnf)(?![\w/.-])([^;&|()]*?)"
+    r"\b(?:install|reinstall|satisfy|groupinstall|localinstall)\b([^;&|()]*)"
 )
 # Installing a package file or URL bypasses the repositories, and the manifest can't list it.
 FILE_INSTALL_RE = re.compile(
@@ -1023,6 +1024,30 @@ AZURE_KRB5 = "    apt-get install -y --no-install-recommends krb5-user; fi\n\n# 
             SYSTEM_BASE_GIT,
             SYSTEM_BASE_GIT + "RUN apt-get satisfy -y telnet\n",
             id="apt-satisfy",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "RUN /usr/bin/apt-get install -y telnet\n",
+            id="absolute-path",
+        ),
+        pytest.param(
+            LAMBDA_UPGRADE,
+            LAMBDA_UPGRADE.replace(
+                "\nRUN --mount", "\nRUN /usr/bin/dnf install -y telnet\nRUN --mount"
+            ),
+            id="absolute-path-dnf",
+        ),
+        pytest.param(
+            SYSTEM_BASE_GIT,
+            SYSTEM_BASE_GIT + "RUN apt-get reinstall -y telnet\n",
+            id="apt-reinstall",
+        ),
+        pytest.param(
+            LAMBDA_UPGRADE,
+            LAMBDA_UPGRADE.replace(
+                "\nRUN --mount", "\nRUN dnf reinstall -y telnet\nRUN --mount"
+            ),
+            id="dnf-reinstall",
         ),
         pytest.param(
             LAMBDA_UPGRADE,
