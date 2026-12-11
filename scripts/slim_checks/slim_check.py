@@ -584,37 +584,69 @@ def _imports_of(path: Path, root: Path) -> set[str]:
     return found
 
 
-def _agent_imports(root: Path) -> set[str]:
+_FACTORY = "apollo.agent.proxy_client_factory"
+
+
+def _module_name(relative: Path) -> str:
+    """``apollo/integrations/aws/aws_utils.py`` -> ``apollo.integrations.aws.aws_utils``; a
+    package's ``__init__.py`` is the package itself (what its importers name)."""
+    return ".".join(relative.with_suffix("").parts).removesuffix(".__init__")
+
+
+def _with_parents(modules: set[str]) -> set[str]:
+    """Importing ``a.b.c`` also runs the packages ``a`` and ``a.b``."""
+    found = set(modules)
+    for module in modules:
+        parts = module.split(".")
+        found.update(".".join(parts[:i]) for i in range(1, len(parts)))
+    return found
+
+
+def _import_map(root: Path) -> dict[str, set[str]]:
+    """Every apollo module and what it imports, parent packages included (parsed once per
+    ``affected`` call)."""
+    return {
+        _module_name(path.relative_to(root)): _with_parents(_imports_of(path, root))
+        for path in (root / "apollo").rglob("*.py")
+        if "__pycache__" not in path.parts
+    }
+
+
+def _agent_imports(root: Path, imports: dict[str, set[str]] | None = None) -> set[str]:
     """The apollo.integrations modules that agent code outside apollo/integrations/ imports
     (apollo/agent/, apollo/credentials/, apollo/common/; not apollo/interfaces/, nor the proxy
     client factory, which loads each client lazily): a change to one can break every extra,
     whatever integration owns it."""
     found: set[str] = set()
-    for path in (root / "apollo").rglob("*.py"):
-        relative = path.relative_to(root).parts
-        if len(relative) < 3 or relative[1] in ("integrations", "interfaces"):
+    for module, imported in (imports or _import_map(root)).items():
+        parts = module.split(".")
+        if len(parts) < 3 or parts[1] in ("integrations", "interfaces"):
             continue
-        if "__pycache__" in relative:
-            continue
-        if path == root / "apollo" / "agent" / "proxy_client_factory.py":
+        if module == _FACTORY:
             continue  # loads each client lazily for its own connection type
-        found |= _imports_of(path, root)
+        found |= imported
     return {m for m in found if m.startswith("apollo.integrations.")}
 
 
-def _shared_helper(module: str, root: Path, agent_imports: set[str]) -> bool:
-    """A helper module (not a client) that code outside its own package imports, or that a
-    module agent code imports uses (aws/aws_utils.py, aws/base_aws_proxy_client.py,
-    db/sql_server_kerberos_env.py, powerbi/msal_auth.py)."""
-    package = module.rsplit(".", 1)[0] + "."
-    for path in (root / "apollo").rglob("*.py"):
-        if "__pycache__" in path.parts:
-            continue
-        importer = ".".join(path.relative_to(root).with_suffix("").parts)
-        if importer == module or module not in _imports_of(path, root):
-            continue
-        if not importer.startswith(package) or importer in agent_imports:
-            return True
+def _shared_helper(
+    module: str, package: str, imports: dict[str, set[str]], agent_imports: set[str]
+) -> bool:
+    """A helper module (not a client) that code outside its own ``package`` imports, directly
+    or through other modules of the package, or that a module agent code imports uses
+    (aws/aws_utils.py, aws/base_aws_proxy_client.py, db/sql_server_kerberos_env.py,
+    powerbi/msal_auth.py). The proxy client factory does not count: it imports every client.
+    """
+    seen = {module}
+    todo = [module]
+    while todo:
+        current = todo.pop()
+        for importer, imported in imports.items():
+            if importer in seen or importer == _FACTORY or current not in imported:
+                continue
+            if not importer.startswith(package) or importer in agent_imports:
+                return True
+            seen.add(importer)
+            todo.append(importer)
     return False
 
 
@@ -632,23 +664,26 @@ def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] 
       (apollo/**/*.py outside apollo/interfaces/, which slim-core covers) -> all;
     - Markdown files and anything else: none."""
     result: set[str] = set()
+    imports: dict[str, set[str]] | None = None
     for path in changed:
         if path.endswith(".md"):
             continue
         if path == "apollo/agent/proxy_client_factory.py":
             return None
         if path.startswith("apollo/integrations/"):
-            module = path.removesuffix(".py").replace("/", ".")
+            module = _module_name(Path(path))
             package = path.rsplit("/", 1)[0].replace("/", ".") + "."
             owners = {o for m, o in own.modules.items() if m.startswith(package)}
             if path.startswith("apollo/integrations/ctp/defaults/"):
                 return None  # the CTP registry loads every default
-            agent_imports = _agent_imports(root) if path.endswith(".py") else set()
+            if path.endswith(".py") and imports is None:
+                imports = _import_map(root)
+            agent_imports = _agent_imports(root, imports) if imports else set()
             if module in agent_imports:
                 return None  # also imported by agent code (apollo/agent/, apollo/credentials/)
             owner = _owned_by(module, own.modules) if path.endswith(".py") else None
             if owner is None and path.endswith(".py"):
-                if _shared_helper(module, root, agent_imports):
+                if _shared_helper(module, package, imports or {}, agent_imports):
                     return None
             if owner is None and owners and path.endswith(".py"):
                 # Named after an integration, in a package of integration clients (core

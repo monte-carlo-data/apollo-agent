@@ -654,3 +654,34 @@ def test_run_sh_copy_skips_deleted_files_and_the_venvs(tmp_path):
         for p in (tmp_path / "src").rglob("*")
     )
     assert copied == ["setup.py"]
+
+
+def _helper_tree(root):
+    gamma = root / "apollo" / "integrations" / "gamma"
+    _write(gamma / "__init__.py", "DEFAULT = 1\n")
+    _write(gamma / "client.py", "from . import util\n")
+    _write(gamma / "util.py", "from .retry import retry\n")
+    _write(gamma / "retry.py", "def retry(): ...\n")
+    _write(gamma / "private.py", "")
+    _write(
+        root / "apollo" / "integrations" / "beta" / "client.py",
+        "from apollo.integrations.gamma.util import x\n",
+    )
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("apollo/integrations/gamma/client.py", {"gamma"}),
+        ("apollo/integrations/gamma/private.py", {"gamma"}),
+        # Imported by another package's client.
+        ("apollo/integrations/gamma/util.py", None),
+        # Reaches another package only through util.py.
+        ("apollo/integrations/gamma/retry.py", None),
+        # The package itself, imported (and run) by `from apollo.integrations.gamma.util ...`.
+        ("apollo/integrations/gamma/__init__.py", None),
+    ],
+)
+def test_affected_shared_helpers(tmp_path, path, expected):
+    _helper_tree(tmp_path)
+    assert slim_check.affected([path], FAKE_OWN, tmp_path) == expected
