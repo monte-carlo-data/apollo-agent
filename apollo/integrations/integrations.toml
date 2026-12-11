@@ -173,6 +173,9 @@ imports = ["mcp"]
 #   dnf    Amazon Linux packages (lambda) the image installs for it
 #   paths  files that are there exactly when the piece is: the image checks require them when an
 #          owner is selected, and require them to be absent otherwise
+#   core_brings_on  package managers (apt, dnf) whose images have the paths whatever the
+#          selection, because a core package depends on the piece: the image checks don't require
+#          them to be absent there
 #
 # Pieces without packages (oracle-pki) are copied from a build stage. Base images may already
 # ship some libraries a piece pulls in (the Lambda base has the Kerberos libraries, the Azure
@@ -230,5 +233,8 @@ apt = ["libcrypt1"]
 dnf = ["libxcrypt-compat"]
 
 [system_packages.openssh-client]
-# ssh, which git runs for SSH clones of Looker projects.
+# ssh, which git runs for SSH clones of Looker projects. On Amazon Linux git-core (core) requires
+# openssh-clients, so the Lambda image has ssh whatever the selection.
 apt = ["openssh-client"]
+paths = ["/usr/bin/ssh"]
+core_brings_on = ["dnf"]

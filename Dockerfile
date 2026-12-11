@@ -71,8 +71,9 @@ COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
 #   system-packages   the manifest's system pieces to install, one name per line: core's and the
 #                     selected integrations' (every one for `all`)
 # Nothing from this stage ships except requirements.txt and the marker. The system install
-# steps below bind-mount /out at /tmp/build (RUN --mount, so the file never lands in a layer)
-# and run only when `grep -qx <piece> /tmp/build/system-packages` finds their piece.
+# steps below bind-mount system-packages alone at /tmp/build/system-packages (RUN --mount: the
+# file never lands in a layer, and a requirements change doesn't rebuild those steps) and run
+# only when `grep -qx <piece> /tmp/build/system-packages` finds their piece.
 FROM python:3.13.18-slim AS integration-selection
 ARG MCD_INTEGRATIONS
 COPY requirements.txt /src/requirements.txt
@@ -108,12 +109,12 @@ RUN pip install --no-cache-dir -U pip \
 # see: https://community.snowflake.com/s/article/Python-Connector-fails-to-connect-with-LibraryNotFoundError-Error-detecting-the-version-of-libcrypto
 RUN apt-get install -y --no-install-recommends git
 # install libcrypt1 for IBM DB2 ibm-db package compatibility (provides libcrypt.so.1)
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx libcrypt /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends libcrypt1; fi
 # openssh-client required by git client. --no-install-recommends keeps out xauth,
 # which is only for X11 forwarding and drags in libX11 and its unfixed CVEs.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx openssh-client /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends openssh-client; fi
 # Azure database clients uses pyodbc which requires unixODBC and 'ODBC Driver 17 for SQL Server'
@@ -122,11 +123,11 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 # for the driver, so it is set here only: an image without the driver accepts nothing.
 # curl (core) downloads the Microsoft key and the Oracle client and stays in the image (see the
 # build-tooling purge); it is installed in the same transaction as the repository tools.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx msodbcsql17 /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends gnupg gnupg2 gnupg1 curl apt-transport-https; \
     else apt-get install -y --no-install-recommends curl; fi
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx msodbcsql17 /tmp/build/system-packages; then \
     install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg \
@@ -139,7 +140,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 # credential form -- there is no library auto-acquire for a stored password. The keytab
 # form does not need it (GSSAPI acquires in-process via KRB5_CLIENT_KTNAME), and the
 # GSSAPI libraries themselves already arrive as an msodbcsql17 dependency.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx kerberos /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends krb5-user; fi
 
@@ -149,7 +150,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
 ARG ORACLE_IC_SHA256
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx oracle-instant-client /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends unzip \
     && (apt-get install -y --no-install-recommends libaio1t64 \
@@ -168,7 +169,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 
 # orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder). Copied
 # with cp -a rather than COPY so that it can be left out; same files, modes and owners.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     --mount=type=bind,from=oracle-pki-builder,source=/opt/oracle-pki,target=/tmp/oracle-pki \
     if grep -qx oracle-pki /tmp/build/system-packages; then \
     mkdir -p /opt && cp -a /tmp/oracle-pki /opt/oracle-pki; fi
@@ -192,7 +193,7 @@ RUN apt-get update \
 # The checks at the end follow the image's system packages (see integration-selection); the
 # first one makes sure the list was read (it always has core's git), so that a missing list
 # fails the build instead of skipping every install.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     pkgs=""; \
     for p in gnupg gnupg2 gnupg1 gnupg-l10n gnupg-utils gpg gpg-agent gpg-wks-client \
              gpgsm gpgconf dirmngr keyboxd pinentry-curses unzip apt-transport-https; do \
@@ -338,7 +339,7 @@ RUN dnf -y upgrade --releasever=latest
 # install git as we need it for the direct oscrypto dependency
 RUN dnf install git -y
 # install libxcrypt-compat for IBM DB2 ibm-db package compatibility (requires libcrypt.so.1)
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx libcrypt /tmp/build/system-packages; then \
     dnf install -y libxcrypt-compat; fi
 
@@ -380,10 +381,10 @@ COPY --from=lambda-builder --chown=mcdagent:mcdagent "${LAMBDA_TASK_ROOT}" "${LA
 # Each install below runs only for the system packages the image's selection needs (see
 # integration-selection); ACCEPT_EULA only where the Microsoft driver is installed.
 RUN dnf -y upgrade --releasever=latest
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx msodbcsql17 /tmp/build/system-packages; then \
     dnf -y install unixODBC git; else dnf -y install git; fi
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx msodbcsql17 /tmp/build/system-packages; then \
     curl https://packages.microsoft.com/config/rhel/7/prod.repo \
     | tee /etc/yum.repos.d/mssql-release.repo \
@@ -392,7 +393,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 # kinit, for SQL Server Windows Authentication on the password credential form. This stage
 # has its own base (AL2023, dnf) rather than system-base, so it needs its own install and
 # the package is krb5-workstation, not krb5-user.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx kerberos /tmp/build/system-packages; then \
     dnf -y install krb5-workstation; fi
 
@@ -400,7 +401,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
 ARG ORACLE_IC_SHA256
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx oracle-instant-client /tmp/build/system-packages; then \
     dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
@@ -415,7 +416,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 
 # orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder and the
 # system-base stage).
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     --mount=type=bind,from=oracle-pki-builder,source=/opt/oracle-pki,target=/tmp/oracle-pki \
     if grep -qx oracle-pki /tmp/build/system-packages; then \
     mkdir -p /opt && cp -a /tmp/oracle-pki /opt/oracle-pki; fi
@@ -428,7 +429,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 # The openssl package comes with the system packages of some integrations only, so it is
 # removed when it is there. Must run before the rpmdb removal below. The grep makes sure the
 # list of system packages was read (it always has core's git; see system-base).
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     grep -Fqx git /tmp/build/system-packages \
     && pkgs=curl-minimal \
     && if rpm -q openssl >/dev/null; then pkgs="$pkgs openssl"; fi \
@@ -513,7 +514,7 @@ RUN if getent passwd ubuntu >/dev/null; then userdel ubuntu && rm -rf /home/ubun
 RUN apt-get update
 RUN apt-get install -y --no-install-recommends git
 # install libcrypt1 for IBM DB2 ibm-db package compatibility (provides libcrypt.so.1)
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx libcrypt /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends libcrypt1; fi
 
@@ -525,14 +526,14 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 # old Debian 12 base the ODBC stack had to be held at 2.3.11-2+deb12u1 to keep
 # msodbcsql17 installable, which also blocked security updates for those packages.
 # ACCEPT_EULA only where the driver is installed, as in system-base.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx msodbcsql17 /tmp/build/system-packages; then \
     ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql17 unixodbc unixodbc-dev; fi
 
 # kinit, for SQL Server Windows Authentication on the password credential form. Needed
 # here as well as in system-base and lambda: this stage has its own base image, so nothing
 # is inherited. Three bases, three installs; see integrations/db/CLAUDE.md.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx kerberos /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends krb5-user; fi
 
@@ -541,7 +542,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 RUN apt-get upgrade -y
 
 # openssh-client required by git client
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx openssh-client /tmp/build/system-packages; then \
     apt-get install -y openssh-client; fi
 
@@ -553,7 +554,7 @@ ARG ORACLE_IC_ZIP
 ARG ORACLE_IC_URL
 ARG ORACLE_IC_SHA256
 # curl (core; the base image has it) is installed in the same transaction either way.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     if grep -qx oracle-instant-client /tmp/build/system-packages; then \
     apt-get install -y --no-install-recommends unzip curl \
     && (apt-get install -y --no-install-recommends libaio1t64 \
@@ -573,7 +574,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
 
 # orapki + minimal JRE for building thick-mode TLS wallets (see oracle-pki-builder and the
 # system-base stage).
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     --mount=type=bind,from=oracle-pki-builder,source=/opt/oracle-pki,target=/tmp/oracle-pki \
     if grep -qx oracle-pki /tmp/build/system-packages; then \
     mkdir -p /opt && cp -a /tmp/oracle-pki /opt/oracle-pki; fi
@@ -636,7 +637,7 @@ RUN rm -rf /opt/startupcmdgen/
 #
 # The extension bundle also ships Windows-only native DLLs (runtimes/win-*),
 # which a Linux host never loads but scanners still flag.
-RUN --mount=type=bind,from=integration-selection,source=/out,target=/tmp/build \
+RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,target=/tmp/build/system-packages \
     pkgs=""; \
     for p in binutils binutils-common binutils-x86-64-linux-gnu libbinutils libctf0 \
              libctf-nobfd0 libgprofng0 libsframe1 wget xdg-utils libasound2t64 \

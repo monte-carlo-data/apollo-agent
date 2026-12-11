@@ -81,6 +81,7 @@ PROBES: tuple[str, ...] = (
     "SQL Server ODBC driver",
     "Kerberos kinit",
     "Oracle orapki wallet",
+    "OpenSSH client",
 )
 # The integration (apollo/integrations/integrations.toml) whose driver or system package each
 # probe loads.
@@ -89,6 +90,7 @@ PROBE_OWNERS: dict[str, str] = {
     "SQL Server ODBC driver": "sql-server",
     "Kerberos kinit": "sql-server",
     "Oracle orapki wallet": "oracle",
+    "OpenSSH client": "looker-git",
 }
 # Native modules of core (requirements/core.in): required whatever the selection. The other
 # NATIVE_MODULES are transitive libraries of some integrations; an image built with a
@@ -202,6 +204,11 @@ class Target:
     servers: tuple[Server, ...] = ()
     lambda_handler: bool = False
     azure_host: bool = False
+    # The image's package manager: the manifest's `core_brings_on` is per manager.
+    package_manager: str = "apt"
+    # Microsoft ODBC drivers the base image itself ships, with ACCEPT_EULA=Y in its environment
+    # (the Azure Functions image). The build can't remove them without replacing the base.
+    base_microsoft_odbc: tuple[str, ...] = ()
 
 
 VENV_PYTHON = "/app/.venv/bin/python"
@@ -246,6 +253,7 @@ TARGETS: dict[str, Target] = {
         entry_modules=("apollo.interfaces.lambda_function.handler",),
         env=LAMBDA_ENV,
         lambda_handler=True,
+        package_manager="dnf",
     ),
     "azure": Target(
         python="python",
@@ -253,6 +261,7 @@ TARGETS: dict[str, Target] = {
         entry_modules=("function_app",),
         env=AZURE_ENV,
         azure_host=True,
+        base_microsoft_odbc=("msodbcsql18",),
     ),
 }
 ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
@@ -583,7 +592,10 @@ class Checker:
 
     def check_system(self) -> None:
         """The manifest's system packages with ``paths`` are in the image exactly when core or a
-        selected integration owns them (every integration for a full image)."""
+        selected integration owns them (every integration for a full image), except where a core
+        package brings them anyway (``core_brings_on``). And the image accepts Microsoft's
+        licence terms and has a Microsoft ODBC driver only with ``sql-server``, or where its base
+        image brings them (``Target.base_microsoft_odbc``)."""
         checked = self._checked_selection("system package check")
         if checked is None:
             return
@@ -599,13 +611,18 @@ class Checker:
             *(owners[name] for name in (owners if selection is None else selection))
         )
         label = f"{SELECTION_ENV}={raw}" if selection is not None else "full image"
-        problems = 0
+        brought = {
+            piece
+            for piece, managers in system.get("core_brings_on", {}).items()
+            if self.target.package_manager in managers
+        }
+        problems = self._check_licence(system, wanted, owners, label)
         for piece, paths in sorted(system["paths"].items()):
             for path, exists in sorted(paths.items()):
                 if piece in wanted and not exists:
                     problems += 1
                     self.report.fail(f"{path} ({piece}) missing ({label})")
-                elif piece not in wanted and exists:
+                elif piece not in wanted and exists and piece not in brought:
                     problems += 1
                     owner = ", ".join(
                         n for n, pieces in owners.items() if piece in pieces
@@ -617,11 +634,50 @@ class Checker:
             present = sorted(
                 p for p in system["paths"] if p in wanted and system["paths"][p]
             )
-            absent = sorted(p for p in system["paths"] if p not in wanted)
+            absent = sorted(
+                p for p in system["paths"] if p not in wanted and p not in brought
+            )
+            anyway = sorted(p for p in brought if p not in wanted)
             self.report.ok(
                 f"{label}: system packages present: {', '.join(present) or 'none'};"
                 f" absent: {', '.join(absent) or 'none'}"
+                + (f"; there through core: {', '.join(anyway)}" if anyway else "")
             )
+
+    def _check_licence(
+        self,
+        system: dict[str, Any],
+        wanted: set[str],
+        owners: dict[str, list[str]],
+        label: str,
+    ) -> int:
+        """Failures: ACCEPT_EULA in the environment or a Microsoft ODBC driver the selection
+        and the base image don't account for."""
+        if "microsoft_odbc" not in system:  # an image from before this check
+            return 0
+        base = set(self.target.base_microsoft_odbc)
+        allowed = base | ({"msodbcsql17"} if "msodbcsql17" in wanted else set())
+        driver_owner = ", ".join(
+            n for n, pieces in owners.items() if "msodbcsql17" in pieces
+        )
+        problems = 0
+        for driver in system["microsoft_odbc"]:
+            if driver not in allowed:
+                problems += 1
+                self.report.fail(
+                    f"Microsoft ODBC driver /opt/microsoft/{driver} found although {label}"
+                    f" leaves out {driver_owner}"
+                )
+        eula = system["accept_eula"]
+        if eula and not base:
+            problems += 1
+            self.report.fail(f"ACCEPT_EULA={eula} in the environment ({label})")
+        if base and not problems:
+            self.report.ok(
+                f"{label}: the base image brings {', '.join(sorted(base))} and"
+                f" ACCEPT_EULA={eula} (documented exception, docs/custom-images.md)"
+            )
+        return problems
 
     def check_imports(self) -> None:
         checked = self._checked_selection("import check")

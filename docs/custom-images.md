@@ -90,7 +90,7 @@ installs. An image installs core's and those of the listed integrations, and not
 | `oracle-instant-client` | Oracle Instant Client Basic and libaio | `oracle` (thick mode) |
 | `oracle-pki` | Oracle's `orapki` wallet tool and a minimal Java runtime for it | `oracle` (thick-mode TLS) |
 | `libcrypt` | `libcrypt.so.1` | `db2` |
-| `openssh-client` | `ssh` | `looker-git` (SSH clones) |
+| `openssh-client` | `ssh` | `looker-git` (SSH clones); the Lambda image has it anyway, as a dependency of `git` there |
 
 Notes:
 
@@ -101,12 +101,22 @@ Notes:
 - Leaving a package out removes only what the build adds. Some base images already ship parts
   of them: the Lambda base image has the Kerberos libraries, and the Azure Functions base image
   has ODBC Driver 18, unixODBC and the Kerberos libraries.
-- Building an image without `sql-server` installs no Microsoft driver and so accepts no
-  Microsoft licence terms: `ACCEPT_EULA=Y` is set only for the driver's install step. Building
-  an image with it (or with `all`) accepts the
-  licence terms of the Microsoft ODBC driver, as the full image always has.
-- The Oracle Instant Client and the `orapki` jars are downloaded from Oracle while building;
-  an image without `oracle` doesn't ship them. Nothing is downloaded when the agent runs.
+- Microsoft's licence terms: the build accepts them (`ACCEPT_EULA=Y`) only in the step that
+  installs ODBC Driver 17, so with `sql-server` (or `all`) it accepts the terms of the Microsoft
+  ODBC driver, as the full image always has. Without `sql-server`, the `generic`, `aws_proxied`,
+  `cloudrun`, `lambda` and `system-base` images have no Microsoft driver and no `ACCEPT_EULA` in
+  their environment. The `azure` image is the exception: its base image, Microsoft's Azure
+  Functions image, sets `ACCEPT_EULA=Y` in its environment and ships ODBC Driver 18
+  (`/opt/microsoft/msodbcsql18`) and `mssql-tools18`, whatever the selection. The build leaves
+  them as they are; removing them would mean replacing that base image. The `system` image
+  check asserts this per target.
+- What the build fetches and what ships: the Oracle Instant Client is downloaded from Oracle
+  only when `oracle` is selected. The `orapki` jars (from Maven Central) and the Java runtime
+  they run on are built in a separate stage (`oracle-pki-builder`, from the
+  `amazoncorretto` image) on every build, whatever the selection, because Docker builds every
+  stage a target refers to; an image without `oracle` doesn't copy them in. A build without
+  `oracle` therefore still needs Maven Central and the `amazoncorretto` image. Nothing is
+  downloaded when the agent runs.
 
 ### The `system-base` image
 

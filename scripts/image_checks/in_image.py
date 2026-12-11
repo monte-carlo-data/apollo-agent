@@ -108,6 +108,7 @@ def _probe_kinit() -> None:
 
 
 ORACLE_PKI_HOME = "/opt/oracle-pki"
+MICROSOFT_DIR = "/opt/microsoft"
 
 
 def _probe_orapki() -> None:
@@ -136,11 +137,24 @@ def _probe_orapki() -> None:
             )
 
 
+def _probe_ssh() -> None:
+    # git runs ssh for SSH clones of Looker projects (looker-git).
+    ssh = shutil.which("ssh")
+    if not ssh:
+        raise RuntimeError("ssh is not on PATH")
+    proc = _run_tool([ssh, "-V"])
+    if "OpenSSH" not in proc.stdout + proc.stderr:
+        raise RuntimeError(
+            f"unexpected ssh -V output: {(proc.stdout + proc.stderr).strip()}"
+        )
+
+
 PROBES: dict[str, Callable[[], None]] = {
     "oracledb thick mode": _probe_oracle_thick,
     "SQL Server ODBC driver": _probe_odbc_driver,
     "Kerberos kinit": _probe_kinit,
     "Oracle orapki wallet": _probe_orapki,
+    "OpenSSH client": _probe_ssh,
 }
 
 
@@ -260,6 +274,23 @@ def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
                     }
                     for piece, entry in pieces.items()
                 },
+                "core_brings_on": {
+                    piece: list(entry["core_brings_on"])
+                    for piece, entry in pieces.items()
+                    if "core_brings_on" in entry
+                },
+                # Licence terms: whether the image's environment accepts Microsoft's, and which
+                # Microsoft ODBC drivers it has (ours or its base image's).
+                "accept_eula": os.environ.get("ACCEPT_EULA"),
+                "microsoft_odbc": sorted(
+                    name
+                    for name in (
+                        os.listdir(MICROSOFT_DIR)
+                        if os.path.isdir(MICROSOFT_DIR)
+                        else []
+                    )
+                    if name.startswith("msodbcsql")
+                ),
             }
     else:
         info["integrations"] = None  # an image from before the manifest existed
