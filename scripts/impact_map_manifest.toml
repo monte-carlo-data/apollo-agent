@@ -155,6 +155,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 "apollo/interfaces/lambda_function/cf_utils.py" = { manual = "Lambda self-upgrade (cf_updater): upgrade a CloudFormation-deployed AWS agent through the Monte Carlo API" }
 "apollo/interfaces/lambda_function/direct_updater.py" = { manual = "Lambda self-upgrade (direct_updater): upgrade the AWS agent through the Monte Carlo API" }
 "apollo/interfaces/lambda_function/platform.py" = { manual = "AWS Lambda platform info and logs: run `get-operation-logs` against the AWS agent" }
+"apollo/interfaces/lambda_function/log_sources.py" = { manual = "AWS log sources: read the AWS agent's logs with and without `source`" }
 "apollo/interfaces/cloudrun/cloudrun_updater.py" = { manual = "Cloud Run self-upgrade (cloudrun_updater): upgrade the GCP agent through the Monte Carlo API" }
 "apollo/interfaces/cloudrun/logging_setup.py" = { manual = "Cloud Run logging: confirm the GCP agent's logs still reach Cloud Logging" }
 "apollo/interfaces/cloudrun/platform.py" = { manual = "Cloud Run platform info and logs: run `get-operation-logs` against the GCP agent" }
