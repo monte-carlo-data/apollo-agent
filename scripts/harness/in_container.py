@@ -29,14 +29,25 @@ from typing import Any
 RESULT_MARKER = "@@HARNESS-RESULT@@"
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("MCD_HARNESS_PORT", "8080"))
-LOG_DIR = "/tmp/mcd-harness"  # a tmpfs mount, see check_agent_image.py
+LOG_DIR = "/tmp/mcd-harness"  # /tmp is a tmpfs mount, see check_agent_image.py
 LOG_FILE = LOG_DIR + "/server.log"
 FAILED_FILE = LOG_DIR + "/failed"  # written when the agent can't start
 MANIFEST_PATH = "apollo/integrations/integrations.toml"
 SELECTION_ENV = "MCD_INTEGRATIONS"
 
 
+def _stop_after(seconds: float) -> None:
+    """End the container (``--rm`` removes it) even if the harness never does."""
+    time.sleep(seconds)
+    os._exit(0)
+
+
 def serve() -> None:
+    import threading
+
+    max_seconds = float(os.environ.get("MCD_HARNESS_MAX_SECONDS", "3600"))
+    threading.Thread(target=_stop_after, args=(max_seconds,), daemon=True).start()
+    os.makedirs(LOG_DIR, exist_ok=True)
     log = open(LOG_FILE, "a", buffering=1, encoding="utf-8")
     # The agent's output (including native drivers writing to fd 1/2) goes to the log file.
     os.dup2(log.fileno(), 1)
@@ -104,7 +115,8 @@ def _response(status: int, raw: bytes) -> dict[str, Any]:
     try:
         return {"status": status, "json": json.loads(text)}
     except ValueError:
-        return {"status": status, "text": text[-4000:]}
+        # Whole: the host redacts it before cutting anything (a cut secret can't be matched).
+        return {"status": status, "text": text}
 
 
 def info() -> dict[str, Any]:
@@ -125,7 +137,7 @@ def info() -> dict[str, Any]:
 def logs() -> dict[str, Any]:
     try:
         with open(LOG_FILE, encoding="utf-8", errors="replace") as f:
-            return {"log": f.read()[-20000:]}
+            return {"log": f.read()}  # whole, for the same reason
     except OSError as exc:
         return {"log": f"(no server log: {exc})"}
 

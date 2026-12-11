@@ -30,12 +30,14 @@ configuration error.
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import io
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -56,7 +58,9 @@ IMAGE_CHECKS = ("selection", "imports", "ldd", "health")
 SELECTION_ENV = "MCD_INTEGRATIONS"
 PLATFORM = "linux/amd64"
 ALL_INTEGRATIONS = "all"
-LOG_DIR = "/tmp/mcd-harness"
+# The agent container's /tmp, where the agent writes its own temporary credential files (CA
+# certificates, keys) and the harness keeps the agent's log: memory only.
+TMPFS = "/tmp"
 INTEGRATION_NOT_AVAILABLE = "IntegrationNotAvailableError"
 CONNECTION_TYPE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 # The agent's own no-op: Monte Carlo's connection validation sends it to force the agent to
@@ -89,12 +93,26 @@ NON_SECRET_KEYS = frozenset(
         "login_timeout",
         "http_path",
         "project_id",
+        "server",
+        "driver",
+        "uid",
     }
 )
+# Keys whose values are secrets even when short or numeric; a value too short to redact
+# reliably under one of these is refused.
+SENSITIVE_KEY_RE = re.compile(
+    r"pass|pwd|secret|token|key|pin|credential|auth|private|cert", re.IGNORECASE
+)
+# Key/value pairs inside a secret string (ODBC or JDBC connection strings, query strings).
+SECRET_PART_RE = re.compile(r"(?:^|[;&?\s])([A-Za-z_][\w.-]*)=([^;&\s]+)")
+URL_PASSWORD_RE = re.compile(r"://[^/:@\s]+:([^@/\s]+)@")
 MIN_SECRET_LENGTH = 4
 REDACTED = "[REDACTED]"
 
 PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
+# Check fields the harness sets from its own vocabulary (ids embed connection names that are
+# redacted when the check is made).
+STRUCTURAL_FIELDS = frozenset({"id", "kind", "status"})
 
 
 class ConfigError(Exception):
@@ -105,27 +123,79 @@ class ConfigError(Exception):
 
 
 class Redactor:
-    """Replaces every known secret value, and its JSON-escaped, repr and URL-encoded forms."""
+    """Replaces every known secret in a text, in every form the harness knows of.
+
+    A secret is expanded into pieces that may be echoed on their own: each line of a multi-line
+    value (a private key), the values of ``key=value`` pairs (connection strings), a URL's
+    password, and the leaves of a JSON value. Each piece is matched raw, JSON-escaped (once and
+    twice), as a Python repr, URL-encoded and base64-encoded. A secret transformed any other way
+    by a driver (hashed, re-encoded, partly echoed) can't be recognised.
+    """
 
     def __init__(self) -> None:
         self._forms: list[str] = []
 
     def add(self, secret: str) -> None:
-        if not secret:
-            return
-        forms = {
-            secret,
-            json.dumps(secret)[1:-1],
-            repr(secret)[1:-1],
-            urllib.parse.quote(secret, safe=""),
-            urllib.parse.quote_plus(secret),
-        }
+        pieces = self._pieces(secret)
+        forms = {form for piece in pieces for form in self._forms_of(piece)}
+        forms = {form for form in forms if len(form) >= MIN_SECRET_LENGTH}
         self._forms = sorted(set(self._forms) | forms, key=len, reverse=True)
+
+    @staticmethod
+    def _pieces(secret: str) -> set[str]:
+        pieces = {secret, secret.strip()}
+        pieces |= {line.strip() for line in secret.splitlines()}
+        for key, value in SECRET_PART_RE.findall(secret):
+            if key.lower() not in NON_SECRET_KEYS:
+                pieces.add(value.strip("{}'\""))
+        pieces |= set(URL_PASSWORD_RE.findall(secret))
+        try:
+            parsed = json.loads(secret)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            for leaf in _leaves(parsed):
+                pieces |= Redactor._pieces(leaf)
+        return {piece for piece in pieces if len(piece) >= MIN_SECRET_LENGTH}
+
+    @staticmethod
+    def _forms_of(piece: str) -> set[str]:
+        raw = piece.encode("utf-8")
+        return {
+            piece,
+            json.dumps(piece)[1:-1],
+            json.dumps(json.dumps(piece))[1:-1],
+            repr(piece)[1:-1],
+            urllib.parse.quote(piece, safe=""),
+            urllib.parse.quote_plus(piece),
+            base64.b64encode(raw).decode().rstrip("="),
+            base64.urlsafe_b64encode(raw).decode().rstrip("="),
+        }
 
     def __call__(self, text: str) -> str:
         for form in self._forms:
             text = text.replace(form, REDACTED)
         return text
+
+    def deep(self, value: Any) -> Any:
+        """``value`` with every string in it (keys included) redacted; structure unchanged."""
+        if isinstance(value, str):
+            return self(value)
+        if isinstance(value, dict):
+            return {self.deep(k): self.deep(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.deep(v) for v in value]
+        return value
+
+
+def _leaves(value: Any) -> list[str]:
+    if isinstance(value, dict):
+        return [leaf for v in value.values() for leaf in _leaves(v)]
+    if isinstance(value, list):
+        return [leaf for v in value for leaf in _leaves(v)]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return [str(value)]
+    return [value] if isinstance(value, str) else []
 
 
 class Output:
@@ -139,6 +209,8 @@ class Output:
         self._stderr = stderr
         self.verbose = verbose
 
+    # Text is redacted where it enters the harness (agent responses, docker output, errors);
+    # these redact the whole text again, before any line is split off or cut.
     def print(self, text: str = "") -> None:
         self._stdout.write(self.redact(text) + "\n")
         self._stdout.flush()
@@ -149,8 +221,8 @@ class Output:
 
     def debug(self, text: str) -> None:
         if self.verbose:
-            for line in text.splitlines():
-                self.error(f"debug: {line}")
+            lines = self.redact(text).splitlines()
+            self.error("\n".join(f"debug: {line}" for line in lines))
 
 
 # -- connections file --------------------------------------------------------------------------
@@ -258,14 +330,18 @@ def _resolve(
             _resolve(v, f"{where}[{i}]", base, environ, redact, key)
             for i, v in enumerate(value)
         ]
-    secret_key = (key or "").lower() not in NON_SECRET_KEYS
-    if isinstance(value, str) and secret_key:
+    name = (key or "").lower()
+    if name in NON_SECRET_KEYS:
+        return value
+    sensitive = bool(SENSITIVE_KEY_RE.search(name))
+    if isinstance(value, str):
+        if len(value) < MIN_SECRET_LENGTH and not sensitive:
+            return value  # too short to be a credential (a flag such as "on"): shown
         return _secret(value, where, redact)
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and secret_key:
-        # A number under a secret key (a numeric password) keeps its type for the driver;
-        # short numbers (timeouts, flags) are left readable rather than refused.
-        if len(str(value)) >= MIN_SECRET_LENGTH:
-            redact.add(str(value))
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and sensitive:
+        # A numeric password keeps its type for the driver; other numbers (ports, timeouts)
+        # are not secrets.
+        _secret(str(value), where, redact)
     return value
 
 
@@ -276,9 +352,6 @@ def _secret(value: str, where: str, redact: Redactor) -> str:
             " reliably from the output; the harness won't send it"
         )
     redact.add(value)
-    stripped = value.strip()
-    if stripped != value:  # e.g. a file with a trailing newline, echoed back trimmed
-        redact.add(stripped)
     return value
 
 
@@ -325,7 +398,10 @@ class Results:
     def failed(self) -> bool:
         return any(c.status == FAIL for c in self.checks)
 
-    def to_json(self) -> dict[str, Any]:
+    def to_json(self, redact: Redactor) -> dict[str, Any]:
+        """The result; text that came from outside is redacted field by field, never in the
+        serialised JSON, so a secret such as "true" or "fail" can't change its structure.
+        """
         counts = {
             s: sum(c.status == s for c in self.checks) for s in (PASS, WARN, FAIL, SKIP)
         }
@@ -335,8 +411,14 @@ class Results:
             "target": self.target,
             "result": FAIL if self.failed else PASS,
             "counts": counts,
-            "agent": self.agent,
-            "checks": [c.to_json() for c in self.checks],
+            "agent": redact.deep(self.agent),
+            "checks": [
+                {
+                    k: v if k in STRUCTURAL_FIELDS else redact.deep(v)
+                    for k, v in c.to_json().items()
+                }
+                for c in self.checks
+            ],
         }
 
 
@@ -352,6 +434,9 @@ def tail(text: str, lines: int = 30) -> str:
 
 
 class Docker:
+    """Runs the docker CLI. Its output is returned as is, for parsing; every text taken from
+    it for a message goes through the redactor first, before it is cut."""
+
     def __init__(self, out: Output) -> None:
         self.out = out
 
@@ -379,9 +464,8 @@ class Docker:
                 f"docker {args[0]} timed out after {timeout:.0f}s"
             ) from None
         if check and proc.returncode != 0:
-            raise DockerError(
-                f"docker {args[0]} exited {proc.returncode}: {tail(proc.stderr)}"
-            )
+            stderr = tail(self.out.redact(proc.stderr))
+            raise DockerError(f"docker {args[0]} exited {proc.returncode}: {stderr}")
         return proc
 
 
@@ -422,11 +506,11 @@ def run_image_checks(
             super().fail(what, detail)
             failure = self.failures[-1]
             text = failure.headline + (f"\n{failure.detail}" if failure.detail else "")
-            self.fails.setdefault(self.current, []).append(text)
+            self.fails.setdefault(self.current, []).append(out.redact(text))
 
         def ok(self, message: str) -> None:
             super().ok(message)
-            self.oks.setdefault(self.current, []).append(message)
+            self.oks.setdefault(self.current, []).append(out.redact(message))
 
     checker = check_image.Checker(target, image, None)
     report = RecordingReport(target)
@@ -466,7 +550,9 @@ def run_image_checks(
 class AgentContainer:
     """The image running the agent's HTTP entry point, reachable only from inside itself."""
 
-    def __init__(self, docker: Docker, image: str, target: str, network: str) -> None:
+    def __init__(
+        self, docker: Docker, image: str, target: str, network: str, max_seconds: int
+    ) -> None:
         check_image = load_check_image()
         spec = check_image.TARGETS[target]
         self.docker = docker
@@ -474,25 +560,30 @@ class AgentContainer:
         self.python: str = spec.python
         self.workdir: str = spec.workdir
         self.network = network
+        self.max_seconds = max_seconds
+        self.name = f"mcd-harness-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         self.container: str | None = None
 
     def start(self) -> None:
-        name = f"mcd-harness-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         args = [
             "run",
             "-d",
             "--rm",
             "--name",
-            name,
+            self.name,
             "--platform",
             "linux/amd64",
             "--network",
             self.network,
-            # The agent's output stays in memory (tmpfs), and docker keeps no log file of it.
+            # The agent's output and temporary files stay in memory (tmpfs), and docker keeps
+            # no log file of it.
             "--log-driver",
             "none",
             "--tmpfs",
-            f"{LOG_DIR}:rw,mode=1777",
+            f"{TMPFS}:rw,mode=1777",
+            # The agent stops by itself after this, should the harness be killed outright.
+            "-e",
+            f"MCD_HARNESS_MAX_SECONDS={self.max_seconds}",
             "-w",
             self.workdir,
             "--entrypoint",
@@ -502,7 +593,9 @@ class AgentContainer:
             IN_CONTAINER_SOURCE,
             "serve",
         ]
-        self.container = self.docker.run(*args, timeout=120).stdout.strip()
+        # The name, not the returned id, identifies it: stop() works even if this call fails.
+        self.container = self.name
+        self.docker.run(*args, timeout=120)
 
     def call(
         self, mode: str, stdin: dict[str, Any] | None = None, timeout: float = 120
@@ -512,12 +605,16 @@ class AgentContainer:
             proc = self._exec(self.container, mode, stdin, timeout)
         except DockerError as exc:  # a hung exec fails this check, not the whole run
             return {"error": str(exc)}
-        result = parse_result(proc.stdout)
+        try:
+            result = parse_result(proc.stdout)
+        except ValueError:
+            result = None
         if result is None:
-            return {
-                "error": tail(proc.stdout + proc.stderr, 10) or "the container exited"
-            }
-        return result
+            text = self.docker.out.redact(proc.stdout + proc.stderr)
+            return {"error": tail(text, 10) or "the container exited"}
+        # The one place agent responses enter the harness: redacted here, as data, before
+        # anything is read, cut or printed from them.
+        return self.docker.out.redact.deep(result)
 
     def _exec(
         self, container: str, mode: str, stdin: dict[str, Any] | None, timeout: float
@@ -554,7 +651,12 @@ class AgentContainer:
 
     def stop(self) -> None:
         if self.container:
-            self.docker.run("rm", "-f", self.container, check=False, timeout=60)
+            try:
+                self.docker.run("rm", "-f", self.container, check=False, timeout=60)
+            except DockerError as exc:
+                self.docker.out.error(
+                    f"warning: could not remove container {self.container}: {exc}"
+                )
             self.container = None
 
 
@@ -613,6 +715,7 @@ class AgentChecks:
         self.selection: list[str] | None = None
         self.integrations: dict[str, list[str]] = {}
         self.core: list[str] = []
+        self.manifest_read = False
 
     def server(self, startup_timeout: float) -> bool:
         started = time.monotonic()
@@ -620,6 +723,20 @@ class AgentChecks:
             "GET", "/api/v1/test/health", timeout=10, wait=startup_timeout
         )
         health = response.get("json") if response.get("status") == 200 else None
+        if isinstance(health, dict) and not (
+            health.get("version") and isinstance(health.get("env"), dict)
+        ):
+            self.results.add(
+                Check(
+                    "agent.health",
+                    "static",
+                    FAIL,
+                    "the health response is not the agent's (no version or env):"
+                    f" {json.dumps(health)[:200]}",
+                ),
+                self.out,
+            )
+            return False
         if not isinstance(health, dict):
             reason = response.get("error") or f"HTTP {response.get('status')}"
             self.results.add(
@@ -671,6 +788,7 @@ class AgentChecks:
             return f"could not read the image's integration manifest: {info['error']}"
         self.integrations = info.get("integrations") or {}
         self.core = info.get("core") or []
+        self.manifest_read = True
         return None
 
     def _check_selection(
@@ -728,6 +846,17 @@ class AgentChecks:
         return None
 
     def refusal(self) -> None:
+        if not self.manifest_read:
+            self.results.add(
+                Check(
+                    "agent.refusal",
+                    "static",
+                    SKIP,
+                    "the image's integration manifest could not be read",
+                ),
+                self.out,
+            )
+            return
         if self.selection is None:
             self.results.add(
                 Check(
@@ -780,8 +909,9 @@ class AgentChecks:
 
     def connection(self, connection: Connection) -> None:
         owner = self.owner(connection.connection_type)
+        name = self.out.redact(connection.name)  # a label, but the customer's text
         extra: dict[str, Any] = {
-            "connection": connection.name,
+            "connection": name,
             "connection_type": connection.connection_type,
             "integration": owner,
         }
@@ -794,13 +924,14 @@ class AgentChecks:
         )
         elapsed = time.monotonic() - started
         error_type, message = agent_error(response)
-        check_id = f"connection.{connection.name}"
+        check_id = f"connection.{name}"
         if error_type is None:
             check = Check(
                 check_id,
                 "connection",
                 PASS,
-                f"{connection.connection_type}: connected in {elapsed:.1f}s",
+                f"{connection.connection_type}: the agent's connection test passed in"
+                f" {elapsed:.1f}s",
             )
         else:
             hint = ""
@@ -894,6 +1025,15 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
     expected = parse_names(args.integrations) if args.integrations is not None else None
     if args.integrations is not None and not args.integrations.strip():
         raise ConfigError("--integrations is empty")
+    if (
+        connections
+        and args.network
+        and (args.network == "host" or args.network.startswith("container:"))
+    ):
+        raise ConfigError(
+            f"--network {args.network} would expose the agent's unauthenticated endpoint"
+            " outside its container; use a bridge network"
+        )
     if shutil.which("docker") is None:
         raise ConfigError("docker is not on PATH")
     docker = Docker(out)
@@ -936,7 +1076,9 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
             )
 
     network = (args.network or "bridge") if connections else "none"
-    agent = AgentContainer(docker, args.image, args.target, network)
+    startup_timeout = 180
+    max_seconds = int(startup_timeout + 600 + len(connections) * (args.timeout + 60))
+    agent = AgentContainer(docker, args.image, args.target, network, max_seconds)
     checks = AgentChecks(
         agent,
         results,
@@ -946,20 +1088,43 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
         args.timeout,
     )
     try:
-        agent.start()
-        if checks.server(startup_timeout=180):
+        try:
+            agent.start()
+        except DockerError as exc:
+            results.add(
+                Check(
+                    "agent.health",
+                    "static",
+                    FAIL,
+                    f"the agent container did not start: {exc}",
+                ),
+                out,
+            )
+            return results
+        if checks.server(startup_timeout=startup_timeout):
             checks.refusal()
             for connection in connections:
                 checks.connection(connection)
-        if out.verbose and agent.container:
+        if out.verbose:
             out.debug("--- agent log ---\n" + tail(agent.logs(), 200))
+    except (DockerError, OSError, ValueError, KeyError, TypeError) as exc:
+        # Report what ran so far, with this as a failed check, rather than nothing.
+        results.add(
+            Check(
+                "harness",
+                "static",
+                FAIL,
+                f"{type(exc).__name__}: {out.redact(str(exc))}",
+            ),
+            out,
+        )
     finally:
         agent.stop()
     return results
 
 
 def summarize(results: Results, out: Output) -> None:
-    data = results.to_json()
+    data = results.to_json(out.redact)
     counts = data["counts"]
     out.print(
         f"==> {data['result'].upper()}: {counts[PASS]} passed, {counts[WARN]} warnings,"
@@ -967,9 +1132,19 @@ def summarize(results: Results, out: Output) -> None:
     )
 
 
-def write_json(path: str, results: Results, out: Output) -> None:
-    text = out.redact(json.dumps(results.to_json(), indent=2)) + "\n"
-    Path(path).write_text(text, encoding="utf-8")
+def write_json(path: str, results: Results, out: Output) -> bool:
+    # Redacted as data (Results.to_json), never by replacing text in the serialised JSON.
+    text = json.dumps(results.to_json(out.redact), indent=2) + "\n"
+    try:
+        Path(path).write_text(text, encoding="utf-8")
+    except OSError as exc:
+        out.error(f"error: cannot write {path}: {exc.strerror}")
+        return False
+    return True
+
+
+def _terminate(signum: int, frame: Any) -> None:
+    raise KeyboardInterrupt  # unwinds through run()'s cleanup, which removes the container
 
 
 def main(
@@ -980,6 +1155,7 @@ def main(
 ) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     out = Output(Redactor(), stdout or sys.stdout, stderr or sys.stderr, args.verbose)
+    signal.signal(signal.SIGTERM, _terminate)  # a cancelled CI job
     try:
         results = run(args, out, dict(os.environ) if environ is None else environ)
     except ConfigError as exc:
@@ -989,12 +1165,14 @@ def main(
         out.error("interrupted")
         return 130
     except Exception as exc:  # report it, redacted, rather than a raw traceback
-        out.error(f"error: the harness failed: {type(exc).__name__}: {exc}")
+        out.error(
+            f"error: the harness failed: {type(exc).__name__}: {out.redact(str(exc))}"
+        )
         out.debug(traceback.format_exc())
         return 1
     summarize(results, out)
-    if args.json_path:
-        write_json(args.json_path, results, out)
+    if args.json_path and not write_json(args.json_path, results, out):
+        return 1
     return 1 if results.failed else 0
 
 

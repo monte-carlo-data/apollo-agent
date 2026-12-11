@@ -2,6 +2,7 @@
 the end-to-end tests run it against tests/fake_docker_harness.py in place of the docker CLI."""
 
 import importlib.util
+import base64
 import io
 import json
 import os
@@ -171,25 +172,34 @@ def test_validate_operation_is_the_agents_no_op():
 # -- end to end, with a fake docker ------------------------------------------------------------
 
 
-def run_harness(tmp_path: Path, *args: str, platform: str = "linux/amd64"):
+def run_harness(
+    tmp_path: Path,
+    *args: str,
+    platform: str = "linux/amd64",
+    env: dict | None = None,
+    secrets: list | None = None,
+    mode: str = "",
+):
     bin_dir = tmp_path.parent / f"{tmp_path.name}-bin"
     bin_dir.mkdir(exist_ok=True)
     docker = bin_dir / "docker"
     docker.write_text(f"#!{sys.executable}\n" + FAKE_DOCKER.read_text())
     docker.chmod(0o755)
     calls = tmp_path.parent / f"{tmp_path.name}-calls.jsonl"
-    env = {
+    full_env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
         "PG_PASSWORD": SECRET,
         "FAKE_DOCKER_PLATFORM": platform,
-        "FAKE_DOCKER_SECRET": SECRET,
+        "FAKE_DOCKER_SECRETS": json.dumps(secrets or [SECRET]),
         "FAKE_DOCKER_CALLS": str(calls),
+        "FAKE_DOCKER_MODE": mode,
+        **(env or {}),
     }
     proc = subprocess.run(
         [sys.executable, str(HARNESS), *args],
         cwd=tmp_path,
-        env=env,
+        env=full_env,
         capture_output=True,
         text=True,
         timeout=120,
@@ -198,10 +208,59 @@ def run_harness(tmp_path: Path, *args: str, platform: str = "linux/amd64"):
     return proc, [json.loads(line) for line in lines]
 
 
+def encoded_forms(secret: str) -> set:
+    """Every form of ``secret`` a driver or the agent may echo, and pieces of it."""
+    forms = {
+        secret,
+        json.dumps(secret)[1:-1],
+        json.dumps(json.dumps(secret))[1:-1],
+        repr(secret)[1:-1],
+        urllib.parse.quote(secret, safe=""),
+        base64.b64encode(secret.encode()).decode().rstrip("="),
+    }
+    forms |= {line.strip() for line in secret.splitlines() if len(line.strip()) >= 4}
+    if len(secret) >= 40:  # a truncated echo must not keep either end
+        forms |= {secret[:40], secret[-40:]}
+    return forms
+
+
+def fake_pem() -> str:
+    """A multi-line, PEM-shaped fake value, built at run time (no key-shaped literal in git)."""
+    dashes = "-" * 5
+    body = ["fakeLine" + str(i) * 20 for i in range(4)]
+    return "\n".join(
+        [
+            f"{dashes}BEGIN FAKE TEST KEY{dashes}",
+            *body,
+            f"{dashes}END FAKE TEST KEY{dashes}",
+        ]
+    )
+
+
 def test_credentials_never_reach_output_json_or_files(tmp_path):
+    """Long, multi-line, quoted and ordinary-word secrets, echoed back by the agent raw, as a
+    repr and as JSON, appear in no encoded form in stdout, stderr, the result or any file; the
+    result stays valid JSON with its own fields intact."""
     work = tmp_path / "work"
     work.mkdir()
-    write_connections(work / "connections.json", [pg_entry({"$env": "PG_PASSWORD"})])
+    private = (
+        tmp_path / "private"
+    )  # the customer's inputs, outside the scanned directory
+    private.mkdir()
+    long_token = "fake-tok-" + "A1b2C3d4" * 40
+    quoted = 'fake"quo\\te\nsecond-part-x'
+    pem = fake_pem()
+    (private / "key.pem").write_text(pem + "\n")
+    entries = [
+        {**pg_entry({"$env": "PG_PASSWORD"}), "name": "plain"},
+        {**pg_entry({"$env": "LONG_TOKEN"}), "name": "long"},
+        {**pg_entry({"$file": "key.pem"}), "name": "pem"},
+        {**pg_entry({"$env": "QUOTED"}), "name": "quoted"},
+        {**pg_entry("true"), "name": "word-true"},
+        {**pg_entry("fail"), "name": "word-fail"},
+    ]
+    connections = write_connections(private / "connections.json", entries)
+    secrets = [SECRET, long_token, quoted, pem, "true", "fail"]
     proc, calls = run_harness(
         work,
         "--image",
@@ -211,43 +270,62 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
         "--integrations",
         "postgres",
         "--connections",
-        "connections.json",
+        str(connections),
         "--json",
         "result.json",
         "--verbose",
+        env={"LONG_TOKEN": long_token, "QUOTED": quoted},
+        secrets=secrets,
     )
-    # The fake agent leaked the password into its error, stack trace and log: all redacted.
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "[REDACTED]" in proc.stdout
     assert "[REDACTED]" in proc.stderr  # the agent log, shown with --verbose
-    assert SECRET not in proc.stdout
-    assert SECRET not in proc.stderr
-    for path in work.rglob("*"):
-        if path.is_file():
-            assert SECRET not in path.read_text(errors="replace"), path
-    assert not any(SECRET in arg for call in calls for arg in call)
+    written = {p: p.read_text(errors="replace") for p in work.rglob("*") if p.is_file()}
+    assert list(written) == [work / "result.json"]
+    for secret in secrets:
+        for form in encoded_forms(secret):
+            assert form not in proc.stdout, (secret[:8], form[:8])
+            assert form not in proc.stderr, (secret[:8], form[:8])
+            if secret not in (
+                "true",
+                "fail",
+            ):  # also JSON words: checked field by field below
+                assert form not in written[work / "result.json"], (secret[:8], form[:8])
+    assert not any(
+        s in arg for s in secrets if len(s) > 4 for call in calls for arg in call
+    )
 
-    result = json.loads((work / "result.json").read_text())
+    result = json.loads(written[work / "result.json"])
     assert result["schema_version"] == 1
     assert result["result"] == "fail"
+    assert set(result["counts"]) == {"pass", "warn", "fail", "skip"}
+    assert result["counts"]["fail"] == len(entries)
+    assert result["agent"]["custom_build"] is True
+    for check in result["checks"]:
+        assert check["status"] in ("pass", "warn", "fail", "skip")
+        for key, value in check.items():
+            if key == "status":  # the harness's own word, checked above
+                continue
+            for secret in secrets:
+                assert secret not in json.dumps(value), (check["id"], secret[:8])
     by_id = {c["id"]: c for c in result["checks"]}
     assert by_id["image.imports"]["status"] == "pass"
     assert by_id["agent.health"]["status"] == "pass"
     assert by_id["agent.selection"]["status"] == "pass"
     assert by_id["agent.selection"]["integrations"] == ["postgres"]
     assert by_id["agent.refusal"]["status"] == "pass"
-    conn = by_id["connection.orders"]
+    conn = by_id["connection.plain"]
     assert conn["status"] == "fail"
     assert conn["kind"] == "connection"
     assert conn["error_type"] == "OperationalError"
     assert conn["integration"] == "postgres"
     assert "[REDACTED]" in conn["summary"]
-    assert result["agent"]["custom_build"] is True
     # credentials travel on stdin of `docker exec -i`, and the container has the network
     assert any(c[:2] == ["exec", "-i"] and c[-1] == "request" for c in calls)
     serve = next(c for c in calls if c[-1] == "serve")
     assert serve[serve.index("--network") + 1] == "bridge"
     assert serve[serve.index("--log-driver") + 1] == "none"
+    assert "/tmp:rw,mode=1777" in serve[serve.index("--tmpfs") + 1]
 
 
 def test_static_checks_pass_without_network(tmp_path):
@@ -322,3 +400,83 @@ def test_image_for_another_platform_is_refused_before_running_it(tmp_path):
     assert proc.returncode == 2
     assert "is linux/arm64; agent images must be built for linux/amd64" in proc.stderr
     assert [c[:2] for c in calls] == [["image", "inspect"]]
+
+
+def test_agent_that_cannot_start_still_reports_and_writes_json(tmp_path):
+    proc, _ = run_harness(
+        tmp_path,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--json",
+        "r.json",
+        mode="start-fails",
+    )
+    assert proc.returncode == 1
+    assert "FAIL  agent.health: the agent container did not start" in proc.stdout
+    assert "==> FAIL" in proc.stdout
+    result = json.loads((tmp_path / "r.json").read_text())
+    by_id = {c["id"]: c for c in result["checks"]}
+    assert by_id["image.imports"]["status"] == "pass"
+    assert by_id["agent.health"]["status"] == "fail"
+
+
+def test_health_without_the_agents_fields_fails(tmp_path):
+    proc, _ = run_harness(
+        tmp_path, "--image", "x", "--target", "generic", mode="health-empty"
+    )
+    assert proc.returncode == 1
+    assert "FAIL  agent.health: the health response is not the agent's" in proc.stdout
+
+
+def test_left_out_type_that_is_served_fails_refusal(tmp_path):
+    proc, _ = run_harness(
+        tmp_path, "--image", "x", "--target", "generic", mode="refusal-succeeds"
+    )
+    assert proc.returncode == 1
+    assert "FAIL  agent.refusal: mysql (mysql, left out) was not refused" in proc.stdout
+
+
+def test_host_network_is_refused(tmp_path):
+    write_connections(tmp_path / "c.json", [pg_entry({"$env": "PG_PASSWORD"})])
+    proc, calls = run_harness(
+        tmp_path,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--connections",
+        "c.json",
+        "--network",
+        "host",
+    )
+    assert proc.returncode == 2
+    assert "--network host" in proc.stderr
+    assert calls == []
+
+
+def test_secret_parts_lines_and_json_leaves_are_secrets(tmp_path):
+    redact = harness.Redactor()
+    odbc = "DRIVER={ODBC Driver 18};SERVER=db.example.com;UID=reader;PWD=fake-odbc-pw"
+    redact.add(odbc)
+    assert redact("login failed: PWD=fake-odbc-pw") == "login failed: PWD=[REDACTED]"
+    redact.add('{"type": "fake", "private_key": "fake-json-leaf-value"}')
+    assert redact("key fake-json-leaf-value") == "key [REDACTED]"
+    redact.add("postgresql://reader:fake-url-pw@db.example.com/x")
+    assert redact("auth fake-url-pw") == "auth [REDACTED]"
+    redact.add("fake-base64-me")
+    assert "ZmFrZS1iYXNlNjQtbWU" not in redact(
+        "hdr " + base64.b64encode(b"fake-base64-me").decode()
+    )
+
+
+def test_short_numbers_under_secret_looking_keys_are_refused(tmp_path):
+    entry = pg_entry(123)
+    path = write_connections(tmp_path / "c.json", [entry])
+    with pytest.raises(harness.ConfigError, match="shorter than 4"):
+        harness.load_connections(str(path), harness.Redactor(), {})
+    entry = pg_entry("fake-password")
+    entry["credentials"]["connect_args"]["keepalives_idle"] = 30  # not a secret
+    path = write_connections(tmp_path / "c.json", [entry])
+    harness.load_connections(str(path), harness.Redactor(), {})

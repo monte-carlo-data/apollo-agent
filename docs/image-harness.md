@@ -81,7 +81,7 @@ python3 scripts/harness/check_agent_image.py --image my-agent:generic --target g
 ```
 
 ```
-PASS  connection.warehouse: postgres: connected in 0.4s
+PASS  connection.warehouse: postgres: the agent's connection test passed in 0.4s
 ```
 
 A wrong password, an unreachable host or an integration the image was built without fail with
@@ -100,7 +100,7 @@ FAIL  connection.sales: snowflake: IntegrationNotAvailableError (the image was b
 | `--target` | The Dockerfile target it was built from: `generic`, `aws_proxied`, `cloudrun`, `lambda` or `azure`. Required. |
 | `--integrations` | The integrations you built it with, as you passed them to `MCD_INTEGRATIONS` (`all` for a full image). The check fails when the image serves anything else. Without it, the harness reports what the image serves. |
 | `--connections` | A connections file (below). Without it, only static checks run and the container has no network at all. |
-| `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. |
+| `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. `host` is refused: it would expose the agent's unauthenticated endpoint on your machine. |
 | `--json` | Write the result as JSON to this file. |
 | `--timeout` | Seconds to wait for each connection check (default 120). |
 | `--skip-image-checks` | Skip the image contract checks (driver imports, native libraries, entry point) and run only the agent checks. |
@@ -132,24 +132,37 @@ Any value in `credentials` can be read from elsewhere instead of written in the 
 
 ## How your credentials are handled
 
-- They are read from the connections file, the environment variables and the files it names, on
-  your machine, and kept in memory only. The harness writes nothing to disk except the JSON
+- **On your machine.** The harness reads them from the connections file, the environment
+  variables and the files it names, and holds them in memory. It writes no file except the JSON
   result you ask for, which is redacted.
-- They are sent only to the agent container the harness starts on your machine, on the standard
-  input of `docker exec`, never on a command line. The agent calls your data source from that
-  container. Nothing is sent to Monte Carlo or anyone else.
-- The agent's HTTP endpoint used for the checks has no authentication, so it listens only on
-  the container's own loopback interface: no port is published, not even on your machine. The
-  container is removed when the harness ends, Docker keeps no log of it (`--log-driver none`),
-  and the agent's own log lives in memory inside it.
-- Every value read with `$env` or `$file`, and every other value in `credentials` except
-  `host`, `port`, `user`, `username`, `db`, `dbname`, `database`, `schema`, `warehouse`, `account`,
-  `role`, `region` and a few similar non-secret fields, is treated as a secret: it is replaced
-  with `[REDACTED]` in everything the harness prints or writes, including the agent's errors, the
-  JSON result and `--verbose` output (also in JSON-escaped and URL-encoded form). A secret
-  shorter than 4 characters can't be redacted reliably, so the harness refuses to run with one.
-  Numbers under those keys (a numeric password) are redacted too when they have 4 digits or
-  more; shorter numbers, such as timeouts, are shown.
+- **To the container only.** They are sent only to the agent container the harness starts on
+  your machine, on the standard input of `docker exec`, never on a command line or in the
+  container's environment. The agent calls your data source from that container. Nothing is
+  sent to Monte Carlo or anyone else.
+- **Inside the container.** The agent's HTTP endpoint used for the checks has no
+  authentication, so it listens only on the container's own loopback interface: no port is
+  published. `--network host` is refused for that reason. Docker keeps no log of the container
+  (`--log-driver none`). Its `/tmp` is in memory (tmpfs): that is where the agent writes the
+  temporary files some clients need (a CA certificate, a private key) and where its log goes.
+  Anything the agent wrote elsewhere stays in the container's own file system until the
+  container is removed, which the harness does when it ends (also on Ctrl-C or when a CI job is
+  cancelled). If the harness is killed outright, the agent stops by itself after the longest the
+  run could take, and Docker removes the container.
+- **Redaction.** These values are secrets: every value read with `$env` or `$file`, and every
+  string in `credentials` except those under `host`, `port`, `user`, `username`, `db`, `dbname`,
+  `database`, `schema`, `warehouse`, `account`, `role`, `region`, `server`, `driver` and a few
+  similar non-secret keys, plus numbers under keys that name a secret (`password`, `pin`,
+  `token`, ...). Each one is replaced with `[REDACTED]` in everything the harness prints or
+  writes, including the agent's errors, the JSON result and `--verbose` output. It is matched as
+  is and JSON-escaped, as a Python string, URL-encoded and base64-encoded; so are each line of a
+  multi-line value (a private key), the values inside a connection string (`PWD=...`), the
+  password of a URL and the fields of a JSON value. Redaction happens before any text is cut
+  to fit a line. A secret shorter than 4 characters under a key that names a secret can't be
+  redacted reliably, so the harness refuses to run with one.
+- **What redaction can't guarantee.** It can only find what it knows: a driver that echoes your
+  credential transformed in some other way (hashed, re-encoded, combined with other text and
+  encoded, or partly) would not be recognised. Read the output before sharing it, and don't
+  paste it in public places.
 - Prefer `$env` or `$file` over writing secrets in the connections file.
 
 ## What a connection check proves, and the permissions it needs

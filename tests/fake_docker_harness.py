@@ -2,11 +2,17 @@
 
 It answers the calls scripts/harness/check_agent_image.py and scripts/image_checks/check_image.py
 make, as an agent image built with ``MCD_INTEGRATIONS=postgres`` would. The agent it plays leaks
-the credentials it receives into its error message, stack trace and log, so the test can prove
-that the harness redacts them. It exits 99 when a credential shows up in its own arguments.
+the credentials it receives into its error message (raw, as a Python repr and as JSON), its stack
+trace and its log, so the test can prove that the harness redacts them. It exits 99 when a
+credential shows up in its own arguments.
 
-Environment: ``FAKE_DOCKER_SECRET`` (the credential the test uses), ``FAKE_DOCKER_CALLS`` (a file
-to append each call's arguments to, outside the directory the test scans).
+Environment:
+- ``FAKE_DOCKER_SECRETS``: JSON list of the credentials the test uses;
+- ``FAKE_DOCKER_CALLS``: a file to append each call's arguments to, outside the directory the test
+  scans;
+- ``FAKE_DOCKER_PLATFORM``: what ``image inspect`` reports (default linux/amd64);
+- ``FAKE_DOCKER_MODE``: ``start-fails`` (the agent container can't be created), ``health-empty``
+  (health answers ``{}``), ``refusal-succeeds`` (a left-out connection type is served).
 """
 
 import json
@@ -15,6 +21,8 @@ import sys
 
 RESULT = "@@IMAGE-CHECK-RESULT@@"
 HARNESS_RESULT = "@@HARNESS-RESULT@@"
+SECRETS = json.loads(os.environ.get("FAKE_DOCKER_SECRETS", "[]"))
+MODE = os.environ.get("FAKE_DOCKER_MODE", "")
 
 
 def emit(marker: str, data: dict) -> None:
@@ -47,6 +55,14 @@ def probe(request: dict) -> None:
         emit(RESULT, {"status": 200, "version": "0.0.0-test", "build": "1"})
 
 
+def leak(credentials: dict) -> str:
+    password = credentials.get("connect_args", {}).get("password")
+    return (
+        f'connection failed: password "{password}" rejected;'
+        f" options {credentials!r}; as json {json.dumps(credentials)}"
+    )
+
+
 def harness(mode: str, stdin: str) -> None:
     if mode == "info":
         emit(
@@ -62,12 +78,12 @@ def harness(mode: str, stdin: str) -> None:
         )
         return
     if mode == "logs":
-        emit(HARNESS_RESULT, {"log": f"agent log: connecting with {SECRET}\n"})
+        emit(HARNESS_RESULT, {"log": "agent log: connecting with " + " ".join(SECRETS)})
         return
     request = json.loads(stdin)
     path = request["path"]
     if path == "/api/v1/test/health":
-        body = {
+        body: dict = {
             "version": "0.0.0-test",
             "build": "1",
             "platform_info": {
@@ -77,20 +93,21 @@ def harness(mode: str, stdin: str) -> None:
             "env": {"MCD_INTEGRATIONS": "postgres"},
             "warnings": [],
         }
+        if MODE == "health-empty":
+            body = {}
     elif "/mysql/" in path:
         body = {
             "__mcd_error__": "mysql is not available in this agent image",
             "__mcd_error_type__": "IntegrationNotAvailableError",
         }
+        if MODE == "refusal-succeeds":
+            body = {"__mcd_result__": {"ok": True}}
     else:
         credentials = request["body"]["credentials"]
-        password = credentials["connect_args"]["password"]
         body = {
-            "__mcd_error__": f'connection failed: password "{password}" rejected',
+            "__mcd_error__": leak(credentials),
             "__mcd_error_type__": "OperationalError",
-            "__mcd_stack_trace__": [
-                f"  File x, in connect\n    dsn={json.dumps(credentials)}"
-            ],
+            "__mcd_stack_trace__": [f"  File x, in connect\n    {leak(credentials)}"],
         }
     emit(HARNESS_RESULT, {"status": 200, "json": body})
 
@@ -104,7 +121,7 @@ def main() -> int:
             f.write(
                 json.dumps([a if len(a) < 200 else "<script>" for a in args]) + "\n"
             )
-    if SECRET and any(SECRET in a for a in args):
+    if any(secret in arg for secret in SECRETS if len(secret) > 4 for arg in args):
         print(
             "fake docker: a credential was passed on the command line", file=sys.stderr
         )
@@ -116,6 +133,12 @@ def main() -> int:
     if command in ("image", "rm", "network", "logs"):
         return 0
     if command == "run" and "-d" in args:
+        if MODE == "start-fails" and args[-1] == "serve":
+            print(
+                "docker: Error response from daemon: fake start failure",
+                file=sys.stderr,
+            )
+            return 125
         print("fakecontainer")
         return 0
     if "-c" in args:
@@ -130,8 +153,6 @@ def main() -> int:
     print(f"fake docker: unexpected call {args[:3]}", file=sys.stderr)
     return 1
 
-
-SECRET = os.environ.get("FAKE_DOCKER_SECRET", "")
 
 if __name__ == "__main__":
     sys.exit(main())
