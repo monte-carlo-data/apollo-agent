@@ -1024,3 +1024,71 @@ def test_ready_made_tokens_are_not_taken_as_authenticated():
         "mulesoft", {"connect_args": {"token": "fake-token"}}
     )
     assert harness.verifies_on_build("mulesoft", {"client_id": "fake-client"})
+
+
+def _bq_run(tmp_path, result):
+    entry = {
+        "name": "bq",
+        "connection_type": "bigquery",
+        "credentials": {"connect_args": {"private_key": {"$env": "PG_PASSWORD"}}},
+    }
+    return _run_one(
+        tmp_path,
+        [entry],
+        "",
+        env={
+            "FAKE_DOCKER_SELECTION": "bigquery",
+            "FAKE_DOCKER_BQ_RESULT": json.dumps(result),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "result",
+    [{"ok": False}, {}, {"error": {"code": 401}}, [], {"kind": "something#else"}],
+)
+def test_bigquery_needs_a_project_list_to_pass(tmp_path, result):
+    proc, data = _bq_run(tmp_path, result)
+    [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
+    assert conn["status"] == "fail", proc.stdout
+    assert conn["category"] == "other"
+    assert proc.returncode == 1
+
+
+def test_bigquery_project_list_passes(tmp_path):
+    proc, data = _bq_run(
+        tmp_path, {"kind": "bigquery#projectList", "etag": "x", "totalItems": 0}
+    )
+    [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
+    assert conn["status"] == "pass", proc.stdout
+    assert proc.returncode == 0
+
+
+@pytest.mark.parametrize(
+    "version",
+    ["1.0\nPASS  connection.forged: postgres: connected", "1.0\ud800x", "v" * 500],
+)
+def test_health_fields_are_printed_on_one_safe_line(tmp_path, version):
+    proc, data = _run_one(
+        tmp_path,
+        [pg_entry({"$env": "PG_PASSWORD"})],
+        "",
+        env={"FAKE_DOCKER_HEALTH_VERSION": json.dumps(version)},
+    )
+    assert data is not None
+    assert not any(
+        l.startswith("PASS  connection.forged") for l in proc.stdout.splitlines()
+    )
+    assert "harness" not in {c["id"] for c in data["checks"]}
+    assert any(c["id"] == "connection.orders" for c in data["checks"])
+    line = next(l for l in proc.stdout.splitlines() if "agent.health" in l)
+    assert len(line) < 300
+
+
+def test_output_never_raises_on_the_streams_encoding():
+    raw = io.BytesIO()
+    stdout = io.TextIOWrapper(raw, encoding="ascii")
+    out = harness.Output(harness.Redactor(), stdout, io.StringIO(), verbose=False)
+    out.print("café \ud800")
+    stdout.flush()
+    assert raw.getvalue().startswith(b"caf\\xe9")

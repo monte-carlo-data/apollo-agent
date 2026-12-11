@@ -134,7 +134,11 @@ AUTHENTICATED_CALLS: dict[str, list[dict[str, Any]]] = {
 MAX_INTEGRATIONS = 64
 # What a successful answer looks like, per connection type (default: the no-op's result).
 EXPECTED_RESULTS: dict[str, Callable[[Any], bool]] = {
-    "bigquery": lambda result: isinstance(result, dict),  # a projects.list page
+    # projects.list answers a ProjectList resource (BqProxyClient's discovery client returns
+    # the response body): "kind" says so. An empty or error-shaped answer is not a pass.
+    "bigquery": lambda result: isinstance(result, dict)
+    and result.get("kind") == "bigquery#projectList"
+    and "error" not in result,
 }
 
 
@@ -194,6 +198,26 @@ NON_SECRET_KEYS = frozenset(
 )
 # ... and keys ending with one of these (timeouts, retries, intervals).
 NON_SECRET_KEY_SUFFIXES = ("timeout", "seconds", "retries", "interval", "idle")
+
+
+def one_line(text: Any, limit: int | None = None) -> str:
+    """Printable, single-line text: a value the agent reported can't forge an output line
+    (newlines) or break the output's encoding (lone surrogates)."""
+    line = "".join(c if c.isprintable() else "?" for c in str(text))
+    if limit is not None and len(line) > limit:
+        line = line[: limit - 3] + "..."
+    return line
+
+
+def fact(value: Any) -> Any:
+    """A value reported by the agent's health answer, made safe to print (None kept)."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, list):
+        return [fact(v) for v in value]
+    if isinstance(value, dict):
+        return {one_line(k, 80): fact(v) for k, v in value.items()}
+    return one_line(value, 120)
 
 
 def is_secret_key(key: str | None) -> bool:
@@ -495,6 +519,16 @@ def _leaves(value: Any) -> list[str]:
     return [value] if isinstance(value, str) else []
 
 
+def _write(stream: TextIO, text: str) -> None:
+    """Write text the stream's encoding can't hold escaped, rather than raise."""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    try:
+        stream.write(text)
+    except UnicodeEncodeError:
+        stream.write(text.encode(encoding, "backslashreplace").decode(encoding))
+    stream.flush()
+
+
 class Output:
     """The only way the harness writes text.
 
@@ -519,12 +553,10 @@ class Output:
         self._warned = False
 
     def print(self, text: str = "") -> None:
-        self._stdout.write(text + "\n")
-        self._stdout.flush()
+        _write(self._stdout, text + "\n")
 
     def error(self, text: str) -> None:
-        self._stderr.write(text + "\n")
-        self._stderr.flush()
+        _write(self._stderr, text + "\n")
 
     def debug(self, text: str) -> None:
         if self.verbose:
@@ -721,10 +753,12 @@ class Results:
         self.checks.append(check)
         # Only the harness's words and parsed facts: never through the redactor, which would
         # rewrite them when a secret equals one of them.
-        out.print(f"{check.status.upper():4}  {check.id}: {check.summary}")
+        out.print(
+            f"{check.status.upper():4}  {one_line(f'{check.id}: {check.summary}')}"
+        )
         if check.details and (check.status in (FAIL, WARN) or out.verbose):
             for line in check.details.splitlines()[:40]:
-                out.print(f"        {line}")
+                out.print(f"        {one_line(line)}")
 
     @property
     def failed(self) -> bool:
@@ -1100,23 +1134,26 @@ class AgentChecks:
         platform_info = health.get("platform_info") or {}
         env = health.get("env") or {}
         self.results.agent.update(
-            {
-                "version": health.get("version"),
-                "build": health.get("build"),
-                "mcd_integrations": env.get(SELECTION_ENV),
-                "custom_build": platform_info.get("custom_build"),
-                "custom_build_integrations": platform_info.get(
-                    "custom_build_integrations"
-                ),
-                "warnings": health.get("warnings") or [],
-            }
+            fact(
+                {
+                    "version": health.get("version"),
+                    "build": health.get("build"),
+                    "mcd_integrations": env.get(SELECTION_ENV),
+                    "custom_build": platform_info.get("custom_build"),
+                    "custom_build_integrations": platform_info.get(
+                        "custom_build_integrations"
+                    ),
+                    "warnings": health.get("warnings") or [],
+                }
+            )
         )
         self.results.add(
             Check(
                 "agent.health",
                 "static",
                 PASS,
-                f"agent {health.get('version')} (build {health.get('build')}) answered health"
+                f"agent {fact(health.get('version'))} (build {fact(health.get('build'))})"
+                " answered health"
                 f" in {time.monotonic() - started:.0f}s",
             ),
             self.out,

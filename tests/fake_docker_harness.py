@@ -149,7 +149,9 @@ def harness(mode: str, stdin: str) -> None:
     path = request["path"]
     if path == "/api/v1/test/health":
         body: dict = {
-            "version": "0.0.0-test",
+            "version": json.loads(
+                os.environ.get("FAKE_DOCKER_HEALTH_VERSION", '"0.0.0-test"')
+            ),
             "build": "1",
             "platform_info": {
                 "custom_build": True,
@@ -171,7 +173,9 @@ def harness(mode: str, stdin: str) -> None:
         # Lazy clients: building one succeeds whatever the credentials; only an
         # authenticated call (bigquery's projects().list) finds them wrong.
         commands = json.dumps(request["body"]["operation"]["commands"])
-        if '"projects"' in commands:
+        if '"projects"' in commands and "FAKE_DOCKER_BQ_RESULT" in os.environ:
+            body = {"__mcd_result__": json.loads(os.environ["FAKE_DOCKER_BQ_RESULT"])}
+        elif '"projects"' in commands:
             body = {
                 "__mcd_error__": "invalid_grant: Invalid grant: account not found",
                 "__mcd_error_type__": "RefreshError",

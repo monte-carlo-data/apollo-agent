@@ -202,7 +202,8 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
   types, integration names, elapsed times and, for a failed connection, a failure category and
   an error type from the fixed set the agent uses (any other value is shown as `other`). From the
   agent's health answer, which it reads before any credential is sent, it also shows the version,
-  build, selection and warnings as the agent reports them. It never prints the agent's or a
+  build, selection and warnings as the agent reports them, each on one line, with characters
+  that aren't printable replaced by `?` and long values shortened. It never prints the agent's or a
   driver's text after credentials are sent (error messages, stack traces, logs, results): a
   driver can echo a credential decoded, re-encoded or in pieces, and no pattern-matching can
   recognise every form. This is the guarantee: by default no credential reaches the output,
@@ -257,7 +258,8 @@ credentials. What that proves depends on the type:
 - **Verified with an authenticated call (`pass`).** `bigquery` builds its client without
   authenticating, so the harness also lists at most one project the credentials can see
   (`projects.list`, which needs no permission beyond being authenticated; an empty list is
-  fine). Wrong credentials fail with Google's error (`invalid_grant`). It can also fail with
+  fine). It passes only on a project list (`"kind": "bigquery#projectList"`); an empty or
+  error-shaped answer fails. Wrong credentials fail with Google's error (`invalid_grant`). It can also fail with
   `accessNotConfigured` when the BigQuery API is disabled on the service account's project.
 - **Client built, credentials not verified (`warn`).** Every other type, including
   `gcp-dataform`, `databricks-rest`, `hive`, `starburst-galaxy`, `starburst-enterprise`,
