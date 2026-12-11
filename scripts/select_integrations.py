@@ -13,6 +13,10 @@ Writes into ``<dir>``:
   names, lowercase, sorted, comma-separated). The Dockerfile copies ``marker/``'s contents into
   ``apollo/agent/``; the agent treats an image with that file as a custom build and refuses
   remote upgrades. For ``all`` ``marker/`` stays empty, so a full image has no marker.
+- ``system-packages``: the names of the manifest's ``[system_packages.<name>]`` pieces the image
+  installs, one per line, sorted: core's plus those of the selected integrations (every
+  integration's for ``all``). The Dockerfile mounts it at build time and runs each system install
+  step only when ``grep -qx <name>`` finds its piece. Not shipped.
 - ``selection``: the canonical selection, or ``all``. Not shipped; for logs and tests.
 
 Fails (exit 2, one line on stderr) on an empty selection, an unknown integration name, and
@@ -40,12 +44,15 @@ if sys.version_info < (3, 11):
         f" {'.'.join(str(p) for p in sys.version_info[:3])}): run it with a newer python3"
     )
 
+import tomllib  # noqa: E402 (needs the version check above)
+
 import select_requirements  # noqa: E402 (needs the version check above)
 
 ALL_INTEGRATIONS = select_requirements.ALL_INTEGRATIONS
 ENV_NAME = "MCD_INTEGRATIONS"
 MARKER_DIR = "marker"
 MARKER_NAME = "custom_build"
+SYSTEM_PACKAGES_NAME = "system-packages"
 
 
 class SelectionError(ValueError):
@@ -81,8 +88,35 @@ def canonical_selection(value: str, known: list[str]) -> list[str] | None:
     return sorted(set(names))
 
 
-def write_outputs(names: list[str] | None, lock: Path, out: Path) -> str:
-    """Write the requirements, the marker and the selection file; returns the selection."""
+def system_packages(manifest: dict, names: list[str] | None) -> list[str]:
+    """The sorted system pieces core and ``names`` (every integration for None) need.
+
+    Raises SelectionError when a ``system_packages`` list names a piece the manifest's
+    ``[system_packages]`` table doesn't define: a broken manifest, not a bad selection.
+    """
+    integrations = manifest["integrations"]
+    owners = [manifest["core"]] + [
+        integrations[name] for name in (integrations if names is None else names)
+    ]
+    pieces = {piece for owner in owners for piece in owner.get("system_packages", [])}
+    unknown = sorted(pieces - set(manifest.get("system_packages", {})))
+    if unknown:
+        raise SelectionError(
+            f"the manifest lists undefined system packages: {', '.join(unknown)}"
+        )
+    return sorted(pieces)
+
+
+def write_outputs(
+    names: list[str] | None, lock: Path, out: Path, manifest: dict | None = None
+) -> str:
+    """Write the requirements, the marker, the system packages and the selection file;
+    returns the selection. ``manifest`` defaults to the repository's; the system packages are
+    always written. Writes nothing when the manifest's system packages are broken.
+    """
+    if manifest is None:
+        manifest = tomllib.loads(select_requirements.DEFAULT_MANIFEST.read_text())
+    pieces = system_packages(manifest, names)
     out.mkdir(parents=True, exist_ok=True)
     marker_dir = out / MARKER_DIR
     marker_dir.mkdir(exist_ok=True)
@@ -97,6 +131,7 @@ def write_outputs(names: list[str] | None, lock: Path, out: Path) -> str:
         )
         requirements.write_text(select_requirements.render(packages, selection))
         (marker_dir / MARKER_NAME).write_text(selection + "\n")
+    (out / SYSTEM_PACKAGES_NAME).write_text("".join(f"{p}\n" for p in pieces))
     (out / "selection").write_text(selection + "\n")
     return selection
 
@@ -115,7 +150,8 @@ def main(argv: list[str] | None = None) -> int:
         "--manifest", type=Path, default=select_requirements.DEFAULT_MANIFEST
     )
     args = parser.parse_args(argv)
-    known = select_requirements.integration_names(args.manifest)
+    manifest = tomllib.loads(args.manifest.read_text())
+    known = list(manifest["integrations"])
     if args.list:
         print("\n".join(known))
         return 0
@@ -123,11 +159,16 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a selection and --out are required (or --list)")
     try:
         names = canonical_selection(args.selection, known)
+        selection = write_outputs(names, args.lock, args.out, manifest)
     except SelectionError as error:
         print(f"select_integrations: {error}", file=sys.stderr)
         return 2
-    selection = write_outputs(names, args.lock, args.out)
     print(f"{ENV_NAME}={selection}")
+    # stderr: stdout is the selection alone, which callers read.
+    print(
+        "system packages: " + ", ".join(system_packages(manifest, names)),
+        file=sys.stderr,
+    )
     return 0
 
 

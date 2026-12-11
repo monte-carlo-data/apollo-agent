@@ -16,8 +16,9 @@ first. See docs/image-contract-tests.md.
 Images built with only some integrations (Dockerfile ``MCD_INTEGRATIONS``, see
 docs/custom-images.md) are checked against their own selection, read from the image: core and
 the selected integrations' modules must import, the other integrations' driver modules must be
-absent, and the custom build marker must list the selection. An image built with ``all``, or
-before selections existed, is checked exactly as before.
+absent, the custom build marker must list the selection, and the system packages the manifest
+gives each integration (``[system_packages]``) must be there for the selected integrations and
+absent for the others. An image built with ``all`` must have every one of them.
 """
 
 from __future__ import annotations
@@ -76,11 +77,21 @@ NATIVE_MODULES: tuple[str, ...] = (
     "pydantic_core",
     "git",
 )
-PROBES: tuple[str, ...] = ("oracledb thick mode", "SQL Server ODBC driver")
-# The integration (apollo/integrations/integrations.toml) whose driver each probe loads.
+PROBES: tuple[str, ...] = (
+    "oracledb thick mode",
+    "SQL Server ODBC driver",
+    "Kerberos kinit",
+    "Oracle orapki wallet",
+    "OpenSSH client",
+)
+# The integration (apollo/integrations/integrations.toml) whose driver or system package each
+# probe loads.
 PROBE_OWNERS: dict[str, str] = {
     "oracledb thick mode": "oracle",
     "SQL Server ODBC driver": "sql-server",
+    "Kerberos kinit": "sql-server",
+    "Oracle orapki wallet": "oracle",
+    "OpenSSH client": "looker-git",
 }
 # Native modules of core (requirements/core.in): required whatever the selection. The other
 # NATIVE_MODULES are transitive libraries of some integrations; an image built with a
@@ -94,6 +105,8 @@ SELECTION_ENV = "MCD_INTEGRATIONS"
 ALL_INTEGRATIONS = "all"
 MARKER_PATH = "apollo/agent/custom_build"
 # System libraries outside site-packages that drivers load.
+# Not /opt/oracle-pki: the JRE's libraries reach libjvm.so through the java launcher, not their
+# RUNPATH, so ldd can't resolve them; the "Oracle orapki wallet" probe runs the JRE instead.
 NATIVE_LIB_DIRS: tuple[str, ...] = ("/opt/oracle/instantclient", "/opt/microsoft")
 
 # Unresolved dependencies that are expected: (path substring, library). Each needs a reason.
@@ -192,6 +205,13 @@ class Target:
     servers: tuple[Server, ...] = ()
     lambda_handler: bool = False
     azure_host: bool = False
+    # The image's package manager: the manifest's `core_brings_on` is per manager.
+    package_manager: str = "apt"
+    # Microsoft ODBC drivers the base image itself ships, with ACCEPT_EULA=Y in its environment
+    # (the Azure Functions image). The build can't remove them without replacing the base.
+    base_microsoft_odbc: tuple[str, ...] = ()
+    # Microsoft's SQL Server command-line tools the base image ships (under /opt).
+    base_microsoft_tools: tuple[str, ...] = ()
 
 
 VENV_PYTHON = "/app/.venv/bin/python"
@@ -236,6 +256,7 @@ TARGETS: dict[str, Target] = {
         entry_modules=("apollo.interfaces.lambda_function.handler",),
         env=LAMBDA_ENV,
         lambda_handler=True,
+        package_manager="dnf",
     ),
     "azure": Target(
         python="python",
@@ -243,9 +264,11 @@ TARGETS: dict[str, Target] = {
         entry_modules=("function_app",),
         env=AZURE_ENV,
         azure_host=True,
+        base_microsoft_odbc=("msodbcsql18",),
+        base_microsoft_tools=("mssql-tools18",),
     ),
 }
-ALL_CHECKS = ("version", "selection", "imports", "ldd", "health")
+ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
 
 
 @dataclass
@@ -584,6 +607,115 @@ class Checker:
             )
         else:
             self.report.ok(f"{label}: custom build marker lists {expected}")
+
+    def check_system(self) -> None:
+        """The manifest's system packages with ``paths`` are in the image exactly when core or a
+        selected integration owns them (every integration for a full image), except where a core
+        package brings them anyway (``core_brings_on``). And the image accepts Microsoft's
+        licence terms and has a Microsoft ODBC driver only with ``sql-server``, or where its base
+        image brings them (``Target.base_microsoft_odbc``)."""
+        checked = self._checked_selection("system package check")
+        if checked is None:
+            return
+        raw, selection = checked
+        system = self.build_info().get("system")
+        if system is None:
+            print(
+                "  skip: system packages (the image's manifest has no [system_packages])"
+            )
+            return
+        owners: dict[str, list[str]] = system["owners"]
+        wanted = set(system["core"]).union(
+            *(owners[name] for name in (owners if selection is None else selection))
+        )
+        label = f"{SELECTION_ENV}={raw}" if selection is not None else "full image"
+        brought = {
+            piece
+            for piece, managers in system.get("core_brings_on", {}).items()
+            if self.target.package_manager in managers
+        }
+        problems = self._check_licence(system, wanted, owners, label)
+        for piece, paths in sorted(system["paths"].items()):
+            for path, exists in sorted(paths.items()):
+                if piece in wanted and not exists:
+                    problems += 1
+                    self.report.fail(f"{path} ({piece}) missing ({label})")
+                elif piece not in wanted and exists and piece not in brought:
+                    problems += 1
+                    owner = ", ".join(
+                        n for n, pieces in owners.items() if piece in pieces
+                    )
+                    self.report.fail(
+                        f"{path} ({piece}) found although {label} leaves out {owner}"
+                    )
+        if not problems:
+            present = sorted(
+                p for p in system["paths"] if p in wanted and system["paths"][p]
+            )
+            absent = sorted(
+                p for p in system["paths"] if p not in wanted and p not in brought
+            )
+            anyway = sorted(p for p in brought if p not in wanted)
+            self.report.ok(
+                f"{label}: system packages present: {', '.join(present) or 'none'};"
+                f" absent: {', '.join(absent) or 'none'}"
+                + (f"; there through core: {', '.join(anyway)}" if anyway else "")
+            )
+
+    def _check_licence(
+        self,
+        system: dict[str, Any],
+        wanted: set[str],
+        owners: dict[str, list[str]],
+        label: str,
+    ) -> int:
+        """Failures: ACCEPT_EULA in the environment, or a Microsoft ODBC driver or Microsoft
+        SQL Server tools that the selection and the base image don't account for. Where the
+        base image brings some, reports what is actually there."""
+        if "microsoft_odbc" not in system:  # an image from before this check
+            return 0
+        base_odbc = set(self.target.base_microsoft_odbc)
+        base_tools = set(self.target.base_microsoft_tools)
+        selected = "msodbcsql17" in wanted
+        allowed = base_odbc | ({"msodbcsql17"} if selected else set())
+        driver_owner = ", ".join(
+            n for n, pieces in owners.items() if "msodbcsql17" in pieces
+        )
+        why = (
+            f"({label})" if selected else f"although {label} leaves out {driver_owner}"
+        )
+        problems = 0
+        for driver in system["microsoft_odbc"]:
+            if driver not in allowed:
+                problems += 1
+                self.report.fail(
+                    f"Microsoft ODBC driver /opt/microsoft/{driver} found {why}"
+                )
+        tools = system.get("microsoft_tools", [])
+        for tool in tools:
+            if tool not in base_tools:  # the build never installs them
+                problems += 1
+                self.report.fail(f"Microsoft tools /opt/{tool} found {why}")
+        eula = system["accept_eula"]
+        exception = base_odbc or base_tools
+        if eula and not exception:
+            problems += 1
+            self.report.fail(f"ACCEPT_EULA={eula} in the environment ({label})")
+        if exception and not problems:
+            brought = sorted(
+                d for d in system["microsoft_odbc"] if d in base_odbc
+            ) + sorted(t for t in tools if t in base_tools)
+            what = ", ".join(brought) if brought else "no Microsoft driver or tools"
+            accepts = (
+                f" and sets ACCEPT_EULA={eula}"
+                if eula
+                else " and doesn't set ACCEPT_EULA"
+            )
+            self.report.ok(
+                f"{label}: the base image brings {what}{accepts}"
+                " (documented exception, docs/custom-images.md)"
+            )
+        return problems
 
     def check_imports(self) -> None:
         checked = self._checked_selection("import check")

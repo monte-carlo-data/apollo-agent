@@ -258,7 +258,7 @@ def test_selection_plan():
         check_image.CORE_NATIVE_MODULES
     )
     assert {"snowflake.connector", "oracledb", *entry} <= set(plan.modules)
-    assert plan.probes == ["oracledb thick mode"]
+    assert plan.probes == ["oracledb thick mode", "Oracle orapki wallet"]
     assert plan.absent["pyodbc"] == "sql-server"
     assert plan.absent["psycopg2"] == "postgres"
     assert not set(plan.absent) & set(plan.modules)

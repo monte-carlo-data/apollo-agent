@@ -15,6 +15,8 @@
 #   imports           modules of its third-party driver. Each module has one owner. Empty when the
 #                     integration runs on core libraries only (requests, boto3).
 #
+#   system_packages   names of the [system_packages.<name>] entries below it needs. Optional.
+#
 # Every key of _CLIENT_FACTORY_MAPPING is in exactly one connection_types list; a test enforces it.
 #
 # Requirements: each integration's packages are in requirements/<name>.in (core's in
@@ -24,6 +26,7 @@
 
 [core]
 connection_types = ["http", "storage"]
+system_packages = ["git", "curl"]
 
 [integrations.snowflake]
 connection_types = ["snowflake"]
@@ -54,14 +57,17 @@ connection_types = [
     "microsoft-fabric",
 ]
 imports = ["pyodbc"]
+system_packages = ["msodbcsql17", "kerberos"]
 
 [integrations.oracle]
 connection_types = ["oracle"]
 imports = ["oracledb"]
+system_packages = ["oracle-instant-client", "oracle-pki"]
 
 [integrations.db2]
 connection_types = ["db2"]
 imports = ["ibm_db", "ibm_db_dbi"]
+system_packages = ["libcrypt"]
 
 [integrations.teradata]
 connection_types = ["teradata"]
@@ -121,6 +127,7 @@ imports = ["looker_sdk"]
 # Git clones of Looker projects, for Looker view collection: select it together with looker.
 connection_types = ["git"]
 imports = ["git"]
+system_packages = ["openssh-client"]
 
 [integrations.tableau]
 connection_types = ["tableau"]
@@ -151,3 +158,83 @@ imports = []
 [integrations.mcp]
 connection_types = ["mcp"]
 imports = ["mcp"]
+
+# System packages: what the image installs outside Python, one entry per logical piece, named by
+# the system_packages lists above (core's pieces are in every image). The Dockerfile installs a
+# piece only when the image's MCD_INTEGRATIONS selects an owner of it (`grep -qx <name>
+# /tmp/build/system-packages` around each install step; scripts/select_integrations.py writes
+# that file), so this table and the Dockerfile must agree: a test fails
+# when the Dockerfile installs a package no entry lists, or an entry lists one it never installs
+# (tests/test_image_checks_system_packages.py).
+#
+# [system_packages.<name>]
+#   apt    Debian/Ubuntu packages (system-base, azure) the image installs for it, including
+#          build-only tools the Dockerfile removes again
+#   dnf    Amazon Linux packages (lambda) the image installs for it
+#   paths  files that are there exactly when the piece is: the image checks require them when an
+#          owner is selected, and require them to be absent otherwise
+#   core_brings_on  package managers (apt, dnf) whose images have the paths whatever the
+#          selection, because a core package depends on the piece: the image checks don't require
+#          them to be absent there
+#
+# Pieces without packages (oracle-pki) are copied from a build stage. Base images may already
+# ship some libraries a piece pulls in (the Lambda base has the Kerberos libraries, the Azure
+# Functions base has ODBC Driver 18 and unixODBC); leaving a piece out removes only what the
+# Dockerfile adds. See docs/custom-images.md.
+
+[system_packages.git]
+# Builds: the agent-base requirement is a git URL. At run time: git clones for Looker views.
+apt = ["git"]
+dnf = ["git"]
+
+[system_packages.curl]
+# The Oracle and Microsoft downloads at build time; operators call health endpoints with it.
+apt = ["curl"]
+
+[system_packages.msodbcsql17]
+# Microsoft ODBC Driver 17 for SQL Server and unixODBC, which pyodbc loads. GnuPG and
+# apt-transport-https set up Microsoft's apt repository and are removed again (system-base).
+# Installing it accepts Microsoft's licence terms (ACCEPT_EULA=Y); nothing else does.
+apt = [
+    "gnupg",
+    "gnupg2",
+    "gnupg1",
+    "apt-transport-https",
+    "msodbcsql17",
+    "unixodbc",
+    "unixodbc-dev",
+]
+dnf = ["unixODBC", "msodbcsql17"]
+paths = ["/opt/microsoft/msodbcsql17"]
+
+[system_packages.kerberos]
+# kinit, which SQL Server Windows authentication runs for the password credential form. The
+# Kerberos (GSSAPI) libraries themselves come with the ODBC driver.
+apt = ["krb5-user"]
+dnf = ["krb5-workstation"]
+paths = ["/usr/bin/kinit"]
+
+[system_packages.oracle-instant-client]
+# Oracle Instant Client Basic, for oracledb thick mode, and libaio, which it links. unzip
+# extracts it.
+apt = ["unzip", "libaio1t64", "libaio1"]
+dnf = ["libaio", "unzip"]
+paths = ["/opt/oracle/instantclient"]
+
+[system_packages.oracle-pki]
+# Oracle's orapki wallet tool and the minimal Java runtime it runs on (stage oracle-pki-builder),
+# for thick-mode TLS wallets.
+paths = ["/opt/oracle-pki/jre/bin/java", "/opt/oracle-pki/lib/oraclepki.jar"]
+
+[system_packages.libcrypt]
+# libcrypt.so.1 for the IBM Db2 driver (ibm_db). The Debian and Ubuntu bases already have it;
+# on Amazon Linux it is installed where the Lambda image's Python packages are built.
+apt = ["libcrypt1"]
+dnf = ["libxcrypt-compat"]
+
+[system_packages.openssh-client]
+# ssh, which git runs for SSH clones of Looker projects. On Amazon Linux git-core (core) requires
+# openssh-clients, so the Lambda image has ssh whatever the selection.
+apt = ["openssh-client"]
+paths = ["/usr/bin/ssh"]
+core_brings_on = ["dnf"]

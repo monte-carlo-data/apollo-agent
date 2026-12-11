@@ -72,7 +72,8 @@ image-checks:
 
 test-image-checks:
 	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py \
-		tests/test_image_checks_selection.py tests/test_image_checks_slim.py
+		tests/test_image_checks_selection.py tests/test_image_checks_slim.py \
+		tests/test_image_checks_system_packages.py
 
 # Slim install checks (docs/slim-builds-ci.md), the commands of the slim-core and slim-extras CI
 # jobs: fresh venvs under /tmp/slim-venvs, no Docker. Python 3.13 on Linux matches CI.

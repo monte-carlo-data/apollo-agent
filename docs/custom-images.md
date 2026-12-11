@@ -87,15 +87,15 @@ agent report its version (the defaults are `local` and `0`).
   installs the subset of the lock those integrations need (`scripts/select_requirements.py`,
   see [requirements.md](requirements.md)). Nothing is resolved anew and nothing is downloaded
   when the agent runs.
-- System libraries (ODBC driver, Oracle Instant Client, Kerberos tools) are installed whatever
-  the selection. The subset installs without resolving anything (`pip install --no-deps`) and
-  the build runs `pip check`, so a subset missing a dependency fails the build instead of
-  pulling an unpinned package from the index.
+- Only the system packages core and the listed integrations need (see
+  [System packages](#system-packages)): a Snowflake-only image has no ODBC driver, no Oracle
+  Instant Client and no Kerberos tools. The subset installs without resolving anything
+  (`pip install --no-deps`) and the build runs `pip check`, so a subset missing a dependency
+  fails the build instead of pulling an unpinned package from the index.
 
-How much smaller: the Python packages of the integrations you leave out. For example a
-Snowflake-only `generic` image is about 0.9 GB against 1.75 GB for the full one (`lambda`:
-1.7 against 2.8 GB). What remains is mostly core and the system libraries above, which every
-image carries today, so a selection of two integrations is about as large as one of six.
+How much smaller: the Python packages of the integrations you leave out, and the system
+packages of `sql-server` and `oracle` unless you list them, which are most of the saving; see
+[System packages](#system-packages) for measured sizes per target.
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
@@ -109,6 +109,82 @@ image carries today, so a selection of two integrations is about as large as one
 
 An image built with `all` has no marker, its environment says `MCD_INTEGRATIONS=all`, and it
 behaves like the images Monte Carlo publishes.
+
+## System packages
+
+The manifest also lists what each integration needs outside Python, in its `system_packages`
+field, and the `[system_packages.<name>]` table at the end of the manifest says what each name
+installs. An image installs core's and those of the listed integrations, and nothing else:
+
+| Name | What it is | Needed by |
+|---|---|---|
+| `git` | git | core (the build installs a requirement from a git URL; Looker views are cloned with it) |
+| `curl` | curl | core (downloads at build time; health checks from inside the container) |
+| `msodbcsql17` | Microsoft ODBC Driver 17 for SQL Server and unixODBC | `sql-server` |
+| `kerberos` | MIT Kerberos client tools (`kinit`) | `sql-server` (Windows authentication with a password) |
+| `oracle-instant-client` | Oracle Instant Client Basic and libaio | `oracle` (thick mode) |
+| `oracle-pki` | Oracle's `orapki` wallet tool and a minimal Java runtime for it | `oracle` (thick-mode TLS) |
+| `libcrypt` | `libcrypt.so.1` | `db2` |
+| `openssh-client` | `ssh` | `looker-git` (SSH clones); the Lambda image has it anyway, as a dependency of `git` there |
+
+What to expect in size: leaving out the system packages of `sql-server` and `oracle` saves
+about 0.44 GB per image (0.48 GB for `lambda`), whatever else the selection has. That is most of
+what a custom image saves: Python packages are a smaller share, so an image with three
+integrations is only a little bigger than one with a single one. Measured on linux/amd64 (GB):
+
+| Target | `all` | `snowflake` | `snowflake,databricks,bigquery` |
+|---|---|---|---|
+| `system-base` | 0.73 | 0.29 | 0.29 |
+| `generic` | 1.76 | 0.47 | 0.87 |
+| `cloudrun` | 1.76 | 0.48 | 0.88 |
+| `lambda` | 2.81 | 1.21 | 1.60 |
+| `azure` | 3.76 | 2.49 | 2.89 |
+
+The `azure` figures include the Azure Functions base image, about 2.4 GB on its own.
+
+Notes:
+
+- Of the integrations, only the Microsoft ODBC driver links the Kerberos (GSSAPI) libraries; no
+  Python driver in the agent does. Hive's `GSSAPI` authentication needs a Python Kerberos module
+  the agent doesn't ship, so it needs nothing here. The libraries themselves stay in every image:
+  `libcurl`, which `git` and `curl` use, depends on them. What `kerberos` adds is `kinit`.
+- Leaving a package out removes only what the build adds. Some base images already ship parts
+  of them: the Lambda base image has the Kerberos libraries, and the Azure Functions base image
+  has ODBC Driver 18, unixODBC and the Kerberos libraries.
+- Microsoft's licence terms: the build accepts them (`ACCEPT_EULA=Y`) only in the step that
+  installs ODBC Driver 17, so with `sql-server` (or `all`) it accepts the terms of the Microsoft
+  ODBC driver, as the full image always has. Without `sql-server`, the `generic`, `aws_proxied`,
+  `cloudrun`, `lambda` and `system-base` images have no Microsoft driver and no `ACCEPT_EULA` in
+  their environment. The `azure` image is the exception: its base image, Microsoft's Azure
+  Functions image, sets `ACCEPT_EULA=Y` in its environment and ships ODBC Driver 18
+  (`/opt/microsoft/msodbcsql18`) and `mssql-tools18`, whatever the selection. The build leaves
+  them as they are; removing them would mean replacing that base image. The `system` image
+  check fails any other target with `ACCEPT_EULA` in its environment, or with a Microsoft ODBC
+  driver or SQL Server tools (`/opt/mssql-tools*`) that the selection doesn't account for; on
+  `azure` it reports which of the base image's pieces are actually there.
+- What the build fetches and what ships: the Oracle Instant Client is downloaded from Oracle
+  only when `oracle` is selected. The `orapki` jars (from Maven Central) and the Java runtime
+  they run on are built in a separate stage (`oracle-pki-builder`, from the
+  `amazoncorretto` image) on every build, whatever the selection, because Docker builds every
+  stage a target refers to; an image without `oracle` doesn't copy them in. A build without
+  `oracle` therefore still needs Maven Central and the `amazoncorretto` image. Nothing is
+  downloaded when the agent runs.
+
+### The `system-base` image
+
+The `system-base` target is the system layer alone (no agent code, no Python packages), for
+images that install the agent into their own environment on top of it. It takes the same
+argument:
+
+```shell
+docker build --platform linux/amd64 --target system-base \
+  --build-arg MCD_INTEGRATIONS=snowflake,postgres -t my-agent:system-base .
+```
+
+Built with `all` (the default) it has every integration's system packages, as the published
+`<version>-system-base` image does. An image built on a custom `system-base` must install the
+same selection's Python packages (`pip install "mcd-agent[snowflake,postgres]"`, see
+[requirements.md](requirements.md)) and set `MCD_INTEGRATIONS` to it.
 
 ## Errors
 
@@ -124,8 +200,11 @@ select_integrations: MCD_INTEGRATIONS='snowflak': unknown integration(s): snowfl
 With Docker and Python 3.11+ on the build host, `make image-check` runs the same image
 contract checks the agent's CI runs ([image-contract-tests.md](image-contract-tests.md)): the
 selected integrations' drivers import, the others are absent (except modules of a package the
-selection itself needs), the marker matches, the entrypoint answers health. Run the checks from
-the checkout the image was built from: they compare the image with that checkout's lock.
+selection itself needs), the selected integrations' system packages are there and work (the
+ODBC driver loads, `kinit` runs, `orapki` creates a wallet, Oracle thick mode starts, `ssh`
+runs) and the others' are absent, every native library resolves, the marker matches, the
+entrypoint answers health. Run the checks from the checkout the image was built from: they
+compare the image with that checkout's lock.
 
 To build a target and check it (the image gets a tag of its own, printed at the end, so runs
 sharing a Docker daemon don't overwrite each other):
