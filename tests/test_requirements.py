@@ -202,22 +202,37 @@ def test_missing_driver_fails_when_drivers_are_required(monkeypatch):
 
 
 def _closure_gaps(selected: set[str]) -> list[tuple[str, str]]:
-    """(package, dependency) pairs where an installed selected package needs, in this
-    environment, a dependency the selection does not hold."""
+    """(package, dependency) pairs where an installed selected package needs a dependency the
+    selection does not hold, including what the extras it asks for add. Markers are evaluated
+    for the environment the tests run in (CI: the linter's Python on x86_64); on other
+    platforms `pip check` after the `--no-deps` install is the check."""
     gaps = []
-    for name in sorted(selected):
+    pending = [(name, "", name) for name in sorted(selected)]
+    seen = set()
+    while pending:
+        name, extra, needed_by = pending.pop()
+        if (name, extra) in seen:
+            continue
+        seen.add((name, extra))
         try:
             requires = importlib.metadata.requires(name) or []
         except importlib.metadata.PackageNotFoundError:
             continue  # not installable here (environment marker), nothing to check
         for line in requires:
             requirement = Requirement(line)
-            if requirement.marker and not requirement.marker.evaluate({"extra": ""}):
+            if requirement.marker and not requirement.marker.evaluate({"extra": extra}):
                 continue
+            if extra and not (
+                requirement.marker and "extra" in str(requirement.marker)
+            ):
+                continue  # a base dependency, already checked without the extra
             dependency = select_requirements.normalize(requirement.name)
             if dependency not in selected:
-                gaps.append((name, dependency))
-    return gaps
+                gaps.append((needed_by, dependency))
+            pending.extend(
+                (dependency, e, needed_by) for e in sorted(requirement.extras)
+            )
+    return sorted(set(gaps))
 
 
 @pytest.mark.parametrize("name", [None, *NAMES])
@@ -232,6 +247,16 @@ def test_selection_is_dependency_closed(name: str | None):
 def test_closure_check_finds_a_missing_dependency():
     selected = {p.name for p in select_requirements.select(LOCK, [])}
     assert ("flask", "werkzeug") in _closure_gaps(selected - {"werkzeug"})
+
+
+def test_closure_check_follows_requested_extras(monkeypatch):
+    requires = {
+        "app": ["lib[fast]>=1"],
+        "lib": ["base", 'speedup ; extra == "fast"', 'docs ; extra == "doc"'],
+        "base": [],
+    }
+    monkeypatch.setattr(importlib.metadata, "requires", lambda name: requires[name])
+    assert _closure_gaps({"app", "lib", "base"}) == [("app", "speedup")]
 
 
 @pytest.mark.parametrize("name", [n for n in NAMES if INTEGRATIONS[n]["imports"]])
