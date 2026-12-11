@@ -90,18 +90,30 @@ def _locate(module: str) -> tuple[Any, str | None]:
         return None, _error_text(exc)
 
 
+_FILE_OWNERS: dict[str, set[str]] | None = None
+
+
+def _file_owners() -> dict[str, set[str]]:
+    """Installed file (real path) -> the distributions that list it; built once per probe."""
+    global _FILE_OWNERS
+    if _FILE_OWNERS is None:
+        owners: dict[str, set[str]] = {}
+        for dist in importlib.metadata.distributions():
+            name = dist.metadata["Name"]
+            if not name:  # broken metadata: it can't be matched against the lock anyway
+                continue
+            for file in dist.files or ():
+                path = os.path.realpath(str(dist.locate_file(file)))
+                owners.setdefault(path, set()).add(name)
+        _FILE_OWNERS = owners
+    return _FILE_OWNERS
+
+
 def _providers(spec: Any) -> list[str]:
     """The distributions whose installed files include ``spec``'s module file."""
     if not spec.origin or not os.path.exists(spec.origin):
         return []
-    target = os.path.realpath(spec.origin)
-    names = set()
-    for dist in importlib.metadata.distributions():
-        for file in dist.files or ():
-            if os.path.realpath(str(dist.locate_file(file))) == target:
-                names.add(dist.metadata["Name"])
-                break
-    return sorted(names)
+    return sorted(_file_owners().get(os.path.realpath(spec.origin), ()))
 
 
 def _import(module: str) -> dict[str, Any]:
