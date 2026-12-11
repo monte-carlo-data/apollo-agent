@@ -1,4 +1,4 @@
-.PHONY: default clean install generate-docs publish-docs image-check image-checks test-image-checks
+.PHONY: default clean install generate-docs publish-docs image-check image-checks test-image-checks slim-core slim-extras
 ENVIRONMENT_NAME=venv
 DOCS_IN_PATH=./docs
 DOCS_OUT_PATH=./docs/build
@@ -72,7 +72,19 @@ image-checks:
 
 test-image-checks:
 	python3 -m pytest -p no:cacheprovider --noconftest tests/test_image_checks.py tests/test_image_checks_pipeline.py \
-		tests/test_image_checks_selection.py tests/test_image_checks_harness.py
+		tests/test_image_checks_selection.py tests/test_image_checks_slim.py \
+		tests/test_image_checks_harness.py
+
+# Slim install checks (docs/slim-builds-ci.md), the commands of the slim-core and slim-extras CI
+# jobs: fresh venvs under /tmp/slim-venvs, no Docker. Python 3.13 on Linux matches CI.
+# make slim-core
+# make slim-extras SLIM_INTEGRATIONS="snowflake postgres"   (empty: every integration in the manifest)
+SLIM_INTEGRATIONS?=
+slim-core:
+	scripts/slim_checks/run.sh core
+
+slim-extras:
+	scripts/slim_checks/run.sh extras $(SLIM_INTEGRATIONS)
 
 # Customer test harness, stage 1 (docs/image-harness.md): checks an image you built, locally.
 # make harness IMAGE=my-agent:generic TARGET=generic INTEGRATIONS=snowflake CONNECTIONS=connections.json
