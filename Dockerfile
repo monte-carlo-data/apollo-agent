@@ -402,7 +402,7 @@ CMD [ "apollo.interfaces.lambda_function.handler.lambda_handler" ]
 # `4-python3.14` is Ubuntu 24.04 LTS instead, and Azure Functions supports Python
 # 3.14 (GA, end-of-support October 2030). This is the only apollo stage not on
 # python:3.13-slim; the deps that needed cp314 wheels for it are floored in
-# requirements.in.
+# requirements/*.in.
 FROM mcr.microsoft.com/azure-functions/python:4-python3.14 AS azure
 
 ENV AzureWebJobsScriptRoot=/home/site/wwwroot \
