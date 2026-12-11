@@ -23,6 +23,15 @@ RESULT = "@@IMAGE-CHECK-RESULT@@"
 HARNESS_RESULT = "@@HARNESS-RESULT@@"
 SECRETS = json.loads(os.environ.get("FAKE_DOCKER_SECRETS", "[]"))
 MODE = os.environ.get("FAKE_DOCKER_MODE", "")
+SELECTION = os.environ.get("FAKE_DOCKER_SELECTION", "postgres").split(",")
+INTEGRATIONS = {  # integration: (connection types, driver modules)
+    "postgres": (["postgres", "redshift"], ["psycopg2"]),
+    "mysql": (["mysql"], ["pymysql"]),
+    "oracle": (["oracle"], ["oracledb"]),
+    "bigquery": (["bigquery"], ["googleapiclient"]),
+    "looker": (["looker"], ["looker_sdk"]),
+}
+SERVED = {t for name in SELECTION for t in INTEGRATIONS[name][0]}
 
 
 def emit(marker: str, data: dict) -> None:
@@ -35,9 +44,9 @@ def probe(request: dict) -> None:
         emit(
             RESULT,
             {
-                "selection": "postgres",
-                "integrations": {"postgres": ["psycopg2"], "mysql": ["pymysql"]},
-                "marker": {"exists": True, "content": "postgres\n"},
+                "selection": ",".join(SELECTION),
+                "integrations": {k: v[1] for k, v in INTEGRATIONS.items()},
+                "marker": {"exists": True, "content": ",".join(SELECTION) + "\n"},
             },
         )
     elif mode == "imports":
@@ -68,12 +77,9 @@ def harness(mode: str, stdin: str) -> None:
         emit(
             HARNESS_RESULT,
             {
-                "selection": "postgres",
+                "selection": ",".join(SELECTION),
                 "core": ["http", "storage"],
-                "integrations": {
-                    "postgres": ["postgres", "redshift"],
-                    "mysql": ["mysql"],
-                },
+                "integrations": {k: v[0] for k, v in INTEGRATIONS.items()},
             },
         )
         return
@@ -88,19 +94,30 @@ def harness(mode: str, stdin: str) -> None:
             "build": "1",
             "platform_info": {
                 "custom_build": True,
-                "custom_build_integrations": ["postgres"],
+                "custom_build_integrations": sorted(SELECTION),
             },
-            "env": {"MCD_INTEGRATIONS": "postgres"},
+            "env": {"MCD_INTEGRATIONS": ",".join(SELECTION)},
             "warnings": [],
         }
         if MODE == "health-empty":
             body = {}
-    elif "/mysql/" in path:
+    elif path.split("/")[-2] not in SERVED:
         body = {
-            "__mcd_error__": "mysql is not available in this agent image",
+            "__mcd_error__": "not available in this agent image",
             "__mcd_error_type__": "IntegrationNotAvailableError",
         }
         if MODE == "refusal-succeeds":
+            body = {"__mcd_result__": {"ok": True}}
+    elif path.split("/")[-2] in ("bigquery", "looker"):
+        # Lazy clients: building one succeeds whatever the credentials; only an
+        # authenticated call (bigquery's projects().list) finds them wrong.
+        commands = json.dumps(request["body"]["operation"]["commands"])
+        if '"projects"' in commands:
+            body = {
+                "__mcd_error__": "invalid_grant: Invalid grant: account not found",
+                "__mcd_error_type__": "RefreshError",
+            }
+        else:
             body = {"__mcd_result__": {"ok": True}}
     else:
         credentials = request["body"]["credentials"]

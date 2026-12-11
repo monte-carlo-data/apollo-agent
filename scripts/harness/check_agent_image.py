@@ -69,44 +69,102 @@ VALIDATE_COMMANDS = [
     {"target": "__utils", "method": "build_dict", "kwargs": {"ok": True}}
 ]
 VALIDATE_RESULT = {"ok": True}
-# Credential values under these keys are shown in output; every other value is a secret.
-# Values read with {"$env": ...} or {"$file": ...} are secrets whatever their key.
+# Connection types whose client authenticates when it is built (a driver's connect, or a login
+# in the agent's credential transforms): the no-op above fails on wrong credentials.
+AUTHENTICATED_ON_BUILD = frozenset(
+    {
+        "snowflake",
+        "databricks",
+        "postgres",
+        "redshift",
+        "sql-server",
+        "azure-sql-database",
+        "azure-dedicated-sql-pool",
+        "microsoft-fabric",
+        "oracle",
+        "db2",
+        "teradata",
+        "sap-hana",
+        "motherduck",
+        "mysql",
+        "clickhouse",
+        "salesforce-crm",
+        "informatica",
+        "informatica-v2",
+        "mulesoft",
+    }
+)
+# Types whose client authenticates lazily, with a cheap call that needs no permission beyond
+# being authenticated; it runs after the no-op. BigQuery: list at most one project the
+# credentials can see (an empty list is fine).
+AUTHENTICATED_CALLS: dict[str, list[dict[str, Any]]] = {
+    "bigquery": [
+        {
+            "method": "projects",
+            "next": {
+                "method": "list",
+                "kwargs": {"maxResults": 1},
+                "next": {"method": "execute"},
+            },
+        }
+    ],
+}
+# Secrecy is decided by key. Credential values under these keys are connection settings, shown
+# in output whatever their length; every other value is a secret: redacted from the output, and
+# refused when too short to redact reliably. Keys are compared without case, "_", "-" or ".", so
+# "trust_server_certificate" and "TrustServerCertificate" are the same key. Values read with
+# {"$env": ...} or {"$file": ...} are secrets whatever their key. Listed in docs/image-harness.md.
 NON_SECRET_KEYS = frozenset(
     {
+        # where
         "host",
         "hostname",
+        "server",
         "port",
-        "user",
-        "username",
+        "account",
+        "region",
+        "location",
+        "projectid",
+        "project",
+        "httppath",
+        "catalog",
         "db",
         "dbname",
         "database",
-        "db_name",
         "schema",
         "warehouse",
-        "account",
-        "role",
-        "region",
-        "ssl_mode",
-        "sslmode",
-        "connect_timeout",
-        "login_timeout",
-        "http_path",
-        "project_id",
-        "server",
-        "driver",
+        # who (an identity, not a secret)
+        "user",
+        "username",
         "uid",
+        "role",
+        # how
+        "driver",
+        "protocol",
+        "authenticator",
+        "sslmode",
+        "ssl",
+        "usessl",
+        "tls",
+        "encrypt",
+        "trustservercertificate",
+        "verify",
+        "verifyssl",
+        "autocommit",
+        "keepalives",
+        "applicationname",
+        "type",
     }
 )
-# Keys whose values are secrets even when short or numeric; a value too short to redact
-# reliably under one of these is refused.
-# Short words (key, pin, pw) only as a whole part of the key ("api_key", "apiKey", "pin"),
-# so "ping_interval" or "keyspace" are not taken for secrets.
-SENSITIVE_KEY_RE = re.compile(
-    r"pass|pwd|secret|token|credential|auth|private|cert"
-    r"|(?:^|[_.-])(?:key|pin|pw)(?:$|[_.-])|key$",
-    re.IGNORECASE,
-)
+# ... and keys ending with one of these (timeouts, retries, intervals).
+NON_SECRET_KEY_SUFFIXES = ("timeout", "seconds", "retries", "interval", "idle", "count")
+
+
+def is_secret_key(key: str | None) -> bool:
+    name = re.sub(r"[_\-.\s]", "", (key or "").lower())
+    return not (name in NON_SECRET_KEYS or name.endswith(NON_SECRET_KEY_SUFFIXES))
+
+
 # Key/value pairs inside a secret string (ODBC or JDBC connection strings, query strings).
 SECRET_PART_RE = re.compile(r"(?:^|[;&?\s])([A-Za-z_][\w.-]*)=([^;&\s]+)")
 URL_PASSWORD_RE = re.compile(r"://[^/:@\s]+:([^@/\s]+)@")
@@ -150,7 +208,7 @@ class Redactor:
         pieces = {secret, secret.strip()}
         pieces |= {line.strip() for line in secret.splitlines()}
         for key, value in SECRET_PART_RE.findall(secret):
-            if key.lower() not in NON_SECRET_KEYS:
+            if is_secret_key(key):
                 pieces.add(value.strip("{}'\""))
         pieces |= set(URL_PASSWORD_RE.findall(secret))
         try:
@@ -337,17 +395,12 @@ def _resolve(
             _resolve(v, f"{where}[{i}]", base, environ, redact, key)
             for i, v in enumerate(value)
         ]
-    name = (key or "").lower()
-    if name in NON_SECRET_KEYS:
+    if not is_secret_key(key) or value is None or isinstance(value, bool):
         return value
-    sensitive = bool(SENSITIVE_KEY_RE.search(name))
     if isinstance(value, str):
-        if len(value) < MIN_SECRET_LENGTH and not sensitive:
-            return value  # too short to be a credential (a flag such as "on"): shown
         return _secret(value, where, redact)
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and sensitive:
-        # A numeric password keeps its type for the driver; other numbers (ports, timeouts)
-        # are not secrets.
+    if isinstance(value, (int, float)):
+        # A numeric secret keeps its type for the driver.
         _secret(str(value), where, redact)
     return value
 
@@ -667,13 +720,15 @@ class AgentContainer:
             self.container = None
 
 
-def execute_body(credentials: dict[str, Any]) -> dict[str, Any]:
+def execute_body(
+    credentials: dict[str, Any], commands: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     return {
         "credentials": credentials,
         "operation": {
             "trace_id": str(uuid.uuid4()),
             "skip_cache": True,
-            "commands": VALIDATE_COMMANDS,
+            "commands": commands or VALIDATE_COMMANDS,
         },
     }
 
@@ -808,10 +863,28 @@ class AgentChecks:
         )
         problems: list[str] = []
         warnings: list[str] = []
-        if self.expected_given and self.expected != self.selection:
-            wanted = "all" if self.expected is None else ",".join(self.expected)
+        unknown_expected = [
+            n for n in self.expected or [] if n not in self.integrations
+        ]
+        if unknown_expected:
             problems.append(
-                f"expected {SELECTION_ENV}={wanted}, the image serves {label}"
+                f"--integrations: unknown integration {', '.join(unknown_expected)}"
+                f" (known: {', '.join(sorted(self.integrations))})"
+            )
+        elif self.expected_given and self.expected != self.selection:
+            wanted = "all" if self.expected is None else ",".join(self.expected)
+            difference = ""
+            if self.expected is not None and self.selection is not None:
+                missing = sorted(set(self.expected) - set(self.selection))
+                extra = sorted(set(self.selection) - set(self.expected))
+                parts = []
+                if missing:
+                    parts.append(f"missing: {', '.join(missing)}")
+                if extra:
+                    parts.append(f"not expected: {', '.join(extra)}")
+                difference = f" ({'; '.join(parts)})"
+            problems.append(
+                f"expected {SELECTION_ENV}={wanted}, the image serves {label}{difference}"
             )
         unknown = [n for n in self.selection or [] if n not in self.integrations]
         if unknown:
@@ -887,32 +960,40 @@ class AgentChecks:
                 self.out,
             )
             return
-        name, connection_type = left_out[0]
-        response = self.agent.http(
-            "POST",
-            f"/api/v1/agent/execute/{connection_type}/harness_refusal_check",
-            execute_body({}),
-            timeout=60,
-        )
-        error_type, message = agent_error(response)
-        if error_type == INTEGRATION_NOT_AVAILABLE:
+        # One type per left-out integration: the refusal is decided per integration, from the
+        # image's manifest, so each one is checked.
+        refused: list[str] = []
+        problems: list[str] = []
+        for name, connection_type in left_out:
+            response = self.agent.http(
+                "POST",
+                f"/api/v1/agent/execute/{connection_type}/harness_refusal_check",
+                execute_body({}),
+                timeout=60,
+            )
+            error_type, message = agent_error(response)
+            if error_type == INTEGRATION_NOT_AVAILABLE:
+                refused.append(name)
+            else:
+                got = error_type or "success"
+                problems.append(
+                    f"{connection_type} ({name}, left out) was not refused with"
+                    f" {INTEGRATION_NOT_AVAILABLE} (got {got})"
+                    + (f": {message}" if message else "")
+                )
+        if problems:
+            check = Check(
+                "agent.refusal", "static", FAIL, problems[0], "\n".join(problems[1:])
+            )
+        else:
             check = Check(
                 "agent.refusal",
                 "static",
                 PASS,
-                f"{connection_type} ({name}, left out) is refused with {error_type}",
-                message,
+                f"every left-out integration is refused with {INTEGRATION_NOT_AVAILABLE}:"
+                f" {', '.join(refused)}",
             )
-        else:
-            got = error_type or "success"
-            check = Check(
-                "agent.refusal",
-                "static",
-                FAIL,
-                f"{connection_type} ({name}, left out) was not refused with"
-                f" {INTEGRATION_NOT_AVAILABLE} (got {got})",
-                message,
-            )
+        check.extra["refused"] = refused
         self.results.add(check, self.out)
 
     def connection(self, connection: Connection) -> None:
@@ -923,11 +1004,14 @@ class AgentChecks:
             "connection_type": connection.connection_type,
             "integration": owner,
         }
+        connection_type = connection.connection_type
         started = time.monotonic()
         response = self.agent.http(
             "POST",
-            f"/api/v1/agent/execute/{connection.connection_type}/harness_validate_connection",
-            execute_body(connection.credentials),
+            f"/api/v1/agent/execute/{connection_type}/harness_validate_connection",
+            execute_body(
+                connection.credentials, AUTHENTICATED_CALLS.get(connection_type)
+            ),
             timeout=self.timeout,
         )
         elapsed = time.monotonic() - started
@@ -936,13 +1020,30 @@ class AgentChecks:
         if check_id in self.connection_ids:  # two names alike once redacted
             check_id = f"{check_id}.{len(self.connection_ids) + 1}"
         self.connection_ids.add(check_id)
-        if error_type is None:
+        if error_type is None and connection_type in AUTHENTICATED_CALLS:
             check = Check(
                 check_id,
                 "connection",
                 PASS,
-                f"{connection.connection_type}: the agent's connection test passed in"
+                f"{connection_type}: credentials verified with an authenticated call in"
                 f" {elapsed:.1f}s",
+            )
+        elif error_type is None and connection_type in AUTHENTICATED_ON_BUILD:
+            check = Check(
+                check_id,
+                "connection",
+                PASS,
+                f"{connection_type}: connected and authenticated in {elapsed:.1f}s",
+            )
+        elif error_type is None:
+            check = Check(
+                check_id,
+                "connection",
+                WARN,
+                f"{connection_type}: client built; credentials not verified",
+                f"the {connection_type} client authenticates on its first real call, which"
+                " the harness doesn't make: the image can build the client, but wrong"
+                " credentials would only show once Monte Carlo uses the connection",
             )
         else:
             hint = ""
@@ -1081,7 +1182,9 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
                     "image.health",
                     "static",
                     SKIP,
-                    "Azure Functions host not started (use --azure-functions-host)",
+                    "the Azure Functions host's health (check_image.py runs it by default) was"
+                    " not checked: it pulls the Azurite storage emulator and needs network;"
+                    " run again with --azure-functions-host to include it",
                 ),
                 out,
             )
@@ -1141,6 +1244,9 @@ def summarize(results: Results, out: Output) -> None:
         f"==> {data['result'].upper()}: {counts[PASS]} passed, {counts[WARN]} warnings,"
         f" {counts[FAIL]} failed, {counts[SKIP]} skipped"
     )
+    for check in data["checks"]:
+        if check["status"] == SKIP:
+            out.print(f"    skipped: {check['id']}: {check['summary']}")
 
 
 def write_json(path: str, results: Results, out: Output) -> bool:

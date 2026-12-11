@@ -435,7 +435,10 @@ def test_left_out_type_that_is_served_fails_refusal(tmp_path):
         tmp_path, "--image", "x", "--target", "generic", mode="refusal-succeeds"
     )
     assert proc.returncode == 1
-    assert "FAIL  agent.refusal: mysql (mysql, left out) was not refused" in proc.stdout
+    assert (
+        "FAIL  agent.refusal: bigquery (bigquery, left out) was not refused"
+        in proc.stdout
+    )
 
 
 def test_host_network_is_refused(tmp_path):
@@ -521,3 +524,150 @@ def test_redaction_keeps_response_keys_and_unique_ids(tmp_path):
     )
     ids = [c["id"] for c in json.loads((work / "r.json").read_text())["checks"]]
     assert len(ids) == len(set(ids))
+
+
+def test_secrecy_is_decided_by_key(tmp_path):
+    entry = pg_entry("fake-password")
+    entry["connection_type"] = "sql-server"
+    args = entry["credentials"]["connect_args"]
+    # Connection flags, in either spelling, are shown whatever their length.
+    args.update(
+        {
+            "trust_server_certificate": "yes",
+            "encrypt": "no",
+            "TrustServerCertificate": "no",
+            "Encrypt": "yes",
+            "UID": "sa",
+            "SERVER": "db,1433",
+            "port": 1433,
+            "login_timeout": 15,
+            "ssl": True,
+        }
+    )
+    entry["credentials"]["client_id"] = "fake-client-0001"
+    path = write_connections(tmp_path / "c.json", [entry])
+    redact = harness.Redactor()
+    [conn] = harness.load_connections(str(path), redact, {})
+    assert conn.credentials["connect_args"]["trust_server_certificate"] == "yes"
+    assert redact("yes no sa db,1433 1433 15") == "yes no sa db,1433 1433 15"
+    # Everything not on the list is a secret: client_id included.
+    assert redact("id fake-client-0001") == "id [REDACTED]"
+    # A short value under any other key can't be redacted reliably: refused.
+    for key, value in (("authkey", "ab"), ("pin", 12), ("whatever", "x1")):
+        entry = pg_entry("fake-password")
+        entry["credentials"]["connect_args"][key] = value
+        path = write_connections(tmp_path / "c.json", [entry])
+        with pytest.raises(harness.ConfigError, match=f"{key}: a value shorter"):
+            harness.load_connections(str(path), harness.Redactor(), {})
+
+
+def test_selection_mismatch_names_missing_and_extra(tmp_path):
+    proc, _ = run_harness(
+        tmp_path,
+        "--image",
+        "my-agent:generic",
+        "--target",
+        "generic",
+        "--integrations",
+        "mysql",
+        "--skip-image-checks",
+    )
+    assert proc.returncode == 1
+    assert "missing: mysql; not expected: postgres" in proc.stdout
+
+
+def test_unknown_expected_integration_is_named_with_the_known_list(tmp_path):
+    proc, _ = run_harness(
+        tmp_path,
+        "--image",
+        "my-agent:generic",
+        "--target",
+        "generic",
+        "--integrations",
+        "postgres,oracel",
+        "--skip-image-checks",
+    )
+    assert proc.returncode == 1
+    assert (
+        "unknown integration oracel (known: bigquery, looker, mysql, oracle, postgres)"
+        in proc.stdout
+    )
+
+
+def test_refusal_is_checked_once_per_left_out_integration(tmp_path):
+    proc, _ = run_harness(
+        tmp_path, "--image", "my-agent:generic", "--target", "generic"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    line = next(l for l in proc.stdout.splitlines() if "agent.refusal" in l)
+    assert "mysql" in line and "oracle" in line
+
+
+def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
+    work = tmp_path / "w"
+    work.mkdir()
+    entries = [
+        {
+            "name": "bq",
+            "connection_type": "bigquery",
+            "credentials": {"connect_args": {"private_key": {"$env": "PG_PASSWORD"}}},
+        },
+        {
+            "name": "lk",
+            "connection_type": "looker",
+            "credentials": {"client_secret": {"$env": "PG_PASSWORD"}},
+        },
+    ]
+    connections = write_connections(tmp_path / "c.json", entries)
+    proc, _ = run_harness(
+        work,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--connections",
+        str(connections),
+        "--skip-image-checks",
+        env={"FAKE_DOCKER_SELECTION": "bigquery,looker"},
+    )
+    # bigquery: an authenticated call runs, and bad credentials fail it.
+    assert "FAIL  connection.bq: bigquery: " in proc.stdout
+    assert "invalid_grant" in proc.stdout
+    # looker: building the client proves nothing about the credentials.
+    assert (
+        "WARN  connection.lk: looker: client built; credentials not verified"
+        in proc.stdout
+    )
+    assert proc.returncode == 1
+
+
+def test_summary_names_skipped_checks_and_how_to_run_them(tmp_path):
+    proc, _ = run_harness(tmp_path, "--image", "my-agent:azure", "--target", "azure")
+    last = proc.stdout.strip().splitlines()[-1]
+    assert "1 skipped" in proc.stdout
+    assert last.startswith("    skipped: image.health")
+    assert "--azure-functions-host" in last
+
+
+def test_example_connections_file_loads(tmp_path):
+    example = HARNESS.parent / "connections.example.json"
+    copy = tmp_path / "connections.json"
+    copy.write_text(example.read_text())
+    (tmp_path / "bq-private-key.pem").write_text("fake-private-key-material\n")
+    environ = {
+        name: f"fake-value-for-{name.lower()}"
+        for name in (
+            "WAREHOUSE_PASSWORD",
+            "ORDERS_MYSQL_PASSWORD",
+            "MSSQL_PASSWORD",
+            "BQ_PRIVATE_KEY_ID",
+            "BQ_CLIENT_ID",
+        )
+    }
+    connections = harness.load_connections(str(copy), harness.Redactor(), environ)
+    assert [c.connection_type for c in connections] == [
+        "postgres",
+        "mysql",
+        "sql-server",
+        "bigquery",
+    ]
