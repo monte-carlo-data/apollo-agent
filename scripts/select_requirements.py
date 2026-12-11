@@ -2,7 +2,7 @@
 """Print the locked requirements for a selection of integrations.
 
     python scripts/select_requirements.py snowflake,postgres > selected.txt
-    pip install -r selected.txt
+    pip install --no-deps -r selected.txt && pip check
 
 The output is the subset of requirements.txt (the one lock, compiled from every integration)
 that core plus the selected integrations need: the same pinned lines, in the same order, with no
@@ -14,7 +14,15 @@ Versions never drift from the full lock, so what a selection installs is always 
 what the full image installs. Equivalent install without this script:
 ``pip install -r requirements/core.in -r requirements/<name>.in -c requirements.txt``.
 
-Exits 2 on an integration name the manifest does not list.
+Exits 2 on an integration name the manifest does not list, also next to ``all``.
+
+There is no core-only selection: every agent runs at least one integration, and an empty
+selection means ``all`` (as ``MCD_INTEGRATIONS`` does). ``select(packages, [])`` gives the core
+set to Python callers such as the tests.
+
+Install the output with ``pip install --no-deps -r selected.txt`` and then ``pip check``: the
+subset is already dependency-closed (tests/test_requirements.py checks it), so pip has nothing
+to resolve, and a gap fails ``pip check`` instead of being filled from the index unpinned.
 
 Standard library only: it runs in the image build before anything is installed.
 """
@@ -70,10 +78,12 @@ def parse_lock(text: str) -> list[LockedPackage]:
         if current is None or not raw.startswith(" "):
             continue  # header comments
         token = raw.strip().lstrip("#").strip()
-        if token.startswith("via"):
-            token = token[len("via") :].strip()
+        if token == "via":
+            continue  # a multi-line `# via` block: the parents follow, one per line
+        if token.startswith("via "):
+            token = token[len("via ") :].strip()
         if not token:
-            continue
+            continue  # a bare `#` line
         if token.startswith("-r "):
             current.files.add(token[len("-r ") :].strip())
         elif not token.startswith(("-c ", "--")):
@@ -88,13 +98,13 @@ def integration_names(manifest_path: Path = DEFAULT_MANIFEST) -> list[str]:
 def parse_selection(selection: str, known: list[str]) -> list[str] | None:
     """Integration names in ``selection`` (comma-separated); None means every integration."""
     names = [n.strip().lower() for n in selection.split(",") if n.strip()]
-    if not names or ALL_INTEGRATIONS in names:
-        return None
-    unknown = sorted(set(names) - set(known))
+    unknown = sorted(set(names) - set(known) - {ALL_INTEGRATIONS})
     if unknown:
         raise ValueError(
             f"unknown integration(s): {', '.join(unknown)}. Known: {', '.join(known)}"
         )
+    if not names or ALL_INTEGRATIONS in names:
+        return None
     return list(dict.fromkeys(names))
 
 

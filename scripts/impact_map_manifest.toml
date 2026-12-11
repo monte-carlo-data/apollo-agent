@@ -220,6 +220,7 @@ msal = { scope = "direct", connection_types = ["power-bi"] }
 numpy = { scope = "transitive" }
 oracledb = { scope = "direct", connection_types = ["oracle"], areas = ["metadata_collection", "monitors"], manual = [{ area = "other", reason = "Oracle runs in thin and thick mode: validate a thick-mode Oracle connection (with TLS) on the AWS and Azure test agents and a thin-mode one on the GCP test agent" }] }
 orjson = { scope = "transitive" }
+packaging = { scope = "direct" }  # apollo/agent/upgrade_validation.py (version comparison); listed in core.in
 tzlocal = { scope = "transitive" }  # optional for clickhouse-connect (local time zone); listed in clickhouse.in so a ClickHouse-only selection has it
 presto-python-client = { scope = "direct", imports = ["prestodb"], connection_types = ["presto"], areas = ["monitors"] }
 trino = { scope = "direct", connection_types = ["starburst-galaxy", "starburst-enterprise"], areas = ["metadata_collection", "monitors"] }
