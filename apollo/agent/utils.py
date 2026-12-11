@@ -3,6 +3,10 @@ import traceback
 from typing import Optional, Dict, Tuple
 from urllib.parse import SplitResult, urlunsplit, urlparse
 
+from apollo.agent.custom_build import (
+    REMOTE_UPGRADE_NOT_SUPPORTED_ERROR_TYPE,
+    RemoteUpgradeNotSupportedError,
+)
 from apollo.agent.integrations import (
     INTEGRATION_NOT_AVAILABLE_ERROR_TYPE,
     IntegrationNotAvailableError,
@@ -86,6 +90,8 @@ class AgentUtils(BaseAgentUtils):
     ) -> Tuple[Optional[str], Optional[Dict]]:
         if isinstance(error, IntegrationNotAvailableError):
             return INTEGRATION_NOT_AVAILABLE_ERROR_TYPE, error.error_attrs
+        if isinstance(error, RemoteUpgradeNotSupportedError):
+            return REMOTE_UPGRADE_NOT_SUPPORTED_ERROR_TYPE, None
         if client:
             return client.get_error_type(error), client.get_error_extra_attributes(
                 error
