@@ -85,18 +85,21 @@ PASS  connection.warehouse: postgres: connected and authenticated in 0.4s
 ```
 
 A wrong password, an unreachable host or an integration the image was built without fail. The
-harness says what kind of failure it was, in its own words, and the exception class the agent
-reported:
+harness says what kind of failure it was, in its own words, plus the error type when the agent
+reports one of the types it is known to use:
 
 ```
-FAIL  connection.warehouse: postgres: authentication rejected (OperationalError)
+FAIL  connection.warehouse: postgres: authentication rejected
 FAIL  connection.sales: snowflake: the image was built without snowflake (IntegrationNotAvailableError)
 ```
 
 The categories are: authentication rejected, host unreachable or no answer in time, TLS or
 certificate problem, driver or native library missing, integration not built into this image,
-permission denied, and other error. The harness picks one from the agent's error text in
-memory, but doesn't print that text: it can contain your credentials in forms no redaction can
+permission denied, and other error. The harness picks one from the error type the agent
+reports when that decides it, and otherwise from the agent's error text, read in memory and
+never printed. Words that text happens to echo can steer the category (a database named
+`timeout_db` may read as "no answer in time"); use `--show-agent-errors` to see the text. The
+harness doesn't print that text by default: it can contain your credentials in forms no redaction can
 recognise (see "How your credentials are handled"). To see it, run again with
 `--show-agent-errors`: it goes to stderr only, never to the JSON result.
 
@@ -195,12 +198,17 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
   cancelled). If the harness is killed outright, the agent stops by itself after the longest the
   run could take, and Docker removes the container.
 - **What is printed by default.** The harness prints, and writes to `--json`, only its own
-  words and facts it parsed: check statuses, connection names and types, integration names,
-  versions, elapsed times and, for a failed connection, a failure category and the exception
-  class name. It never prints the agent's or a driver's text (error messages, stack traces,
-  logs, health payloads): a driver can echo a credential decoded, re-encoded or in pieces, and no
-  pattern-matching can recognise every form. This is the guarantee: by default no credential
-  reaches the output, because no text that could contain one is printed.
+  words and facts it parsed: check statuses, connection names (your labels, as written) and
+  types, integration names, elapsed times and, for a failed connection, a failure category and
+  an error type from the fixed set the agent uses (any other value is shown as `other`). From the
+  agent's health answer, which it reads before any credential is sent, it also shows the version,
+  build, selection and warnings as the agent reports them. It never prints the agent's or a
+  driver's text after credentials are sent (error messages, stack traces, logs, results): a
+  driver can echo a credential decoded, re-encoded or in pieces, and no pattern-matching can
+  recognise every form. This is the guarantee: by default no credential reaches the output,
+  because no text that could contain one is printed. Nothing printed by default goes through
+  redaction, so a password equal to a word the harness prints (`postgres`, `PASS`) changes
+  nothing in the output.
 - **Which values are secrets.** Decided by key. Values under these keys are connection
   settings, not secrets, and may appear in output (for example in a failure the agent reports,
   with `--show-agent-errors`): `host`, `hostname`, `server`, `port`, `account`, `region`,
@@ -210,8 +218,9 @@ For BigQuery, `connect_args` holds the fields of the service account's JSON key 
   `verify`, `verify_ssl`, `autocommit`, `keepalives`, `keepalives_count`, `application_name`,
   `type`, and keys ending in `timeout`, `seconds`, `retries`, `interval` or `idle`. Keys are
   compared without case, `_`, `-` or `.`, so `TrustServerCertificate` is
-  `trust_server_certificate`. Don't put a secret under one of these keys (a URL with a password
-  in `host`, for example). Every other value is a secret (strings and numbers; `true`, `false`
+  `trust_server_certificate`. A value under one of these keys that embeds a credential (a URL
+  with a password, or a `PWD=...` / `password=...` part) is refused: put the secret under its own
+  key, or read the whole value with `$env`. Every other value is a secret (strings and numbers; `true`, `false`
   and `null` are not), and so is every value read with `$env` or `$file`, whatever its key. A
   secret shorter than 4 characters can't be redacted reliably, so the harness refuses to run
   with one: a short value under a key not listed above (`"pin": 12`) is refused, while
@@ -238,8 +247,9 @@ credentials. What that proves depends on the type:
   credentials fail the check: `snowflake`, `databricks`, `postgres`, `redshift`, `sql-server`,
   `azure-sql-database`, `azure-dedicated-sql-pool`, `microsoft-fabric`, `oracle`, `db2`,
   `teradata`, `sap-hana`, `motherduck`, `mysql`, `clickhouse`, `salesforce-crm`, `informatica`,
-  `informatica-v2`, `mulesoft`; except when the credentials carry a ready `session_id`, which
-  these clients use without logging in (that gives `warn`). The check proves the image's driver works and that your network,
+  `informatica-v2`, `mulesoft`; except when the credentials carry a ready-made session or token
+  that these clients use without logging in (`session_id` for `salesforce-crm`, `informatica`
+  and `informatica-v2`, `token` for `mulesoft`), which gives `warn`. The check proves the image's driver works and that your network,
   host, port, TLS settings and credentials are right. No query runs; the only permission it
   needs is the right to connect and log in (for example `CONNECT` on a Postgres database, which
   every role has by default; for MySQL, if you set a default database with `db`, at least one
@@ -300,7 +310,7 @@ have: put the credentials themselves in the connections file to test the connect
   "checks": [
     {"id": "image.imports", "kind": "static", "status": "pass", "summary": "..."},
     {"id": "agent.selection", "kind": "static", "status": "pass", "summary": "the image serves mysql, postgres", "integrations": ["mysql", "postgres"]},
-    {"id": "connection.warehouse", "kind": "connection", "status": "fail", "summary": "postgres: authentication rejected (OperationalError)", "connection": "warehouse", "connection_type": "postgres", "integration": "postgres", "category": "authentication", "error_type": "OperationalError"}
+    {"id": "connection.warehouse", "kind": "connection", "status": "fail", "summary": "postgres: authentication rejected", "connection": "warehouse", "connection_type": "postgres", "integration": "postgres", "category": "authentication", "error_type": null}
   ]
 }
 ```
@@ -311,7 +321,10 @@ have: put the credentials themselves in the connections file to test the connect
   example the refusal check on a full image).
 - `checks[].category` and `checks[].error_type` (failed connection checks): the failure
   category (`authentication`, `network`, `tls`, `driver`, `not_built`, `permission`, `other`)
-  and the exception class the agent reported. There is no agent text in the result.
+  and the error type the agent reported: one of the agent's known types, `other`, or `null`
+  when it reported none. There is no agent text in the result after credentials are sent; the
+  `agent` block holds the version, build, selection and warnings from the health answer, read
+  before any credential is sent.
 - `checks[].id`: `image.<check>` (contract checks), `agent.health`, `agent.selection`,
   `agent.refusal` (one request per integration the image left out), `connection.<name>`
   (`connection.<name>.<n>` when two names would be alike once redacted), and `harness` when the

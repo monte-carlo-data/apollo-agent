@@ -4,7 +4,7 @@
 Usage:
     python3 scripts/harness/check_agent_image.py --image my-agent:generic --target generic \\
         [--integrations snowflake,postgres] [--connections connections.json] \\
-        [--network NAME] [--json result.json] [--verbose]
+        [--network NAME] [--json result.json] [--show-agent-errors] [--verbose]
 
 Runs on your machine or CI with Docker and Python 3.9+ (stdlib only). Needs no Monte Carlo
 account and sends nothing to Monte Carlo. See docs/image-harness.md.
@@ -17,11 +17,13 @@ selection it was built with (``--integrations``, when given, must match it) and 
 connection type it was built without.
 
 Connection checks (optional, ``--connections``): for each connection in the file, the agent
-running in the image opens a connection to your data source with your credentials, the same
-first step Monte Carlo's connection validation runs, and the result is reported with the
-agent's error. Credentials are read from the environment or files the connections file points
-to, sent only to the local container over its loopback interface, never written to disk, and
-redacted from every output.
+running in the image builds its client with your credentials, the same first step Monte Carlo's
+connection validation runs (plus a cheap authenticated call for some lazily authenticating
+types). A failure is reported in the harness's own words: a category and, when the agent
+reports one from its known set, an error type. The agent's own text is never printed or written
+by default (``--show-agent-errors`` prints it to stderr, redacted best-effort). Credentials are
+read from the environment or files the connections file points to, sent only to the local
+container on the standard input of ``docker exec``, and never written to disk.
 
 Exit status: 0 when nothing failed (warnings allowed), 1 when a check failed, 2 for a usage or
 configuration error.
@@ -94,8 +96,14 @@ AUTHENTICATED_ON_BUILD = frozenset(
         "mulesoft",
     }
 )
-# ... except with a ready-made session, which these clients use without logging in.
-SESSION_KEYS = ("session_id",)
+# ... except with a ready-made session or token, which these clients use without logging in
+# (the agent's credential transforms skip the login when one is given).
+PRESHAPED_KEYS: dict[str, tuple[str, ...]] = {
+    "salesforce-crm": ("session_id",),
+    "informatica": ("session_id",),
+    "informatica-v2": ("session_id",),
+    "mulesoft": ("token",),
+}
 
 
 def verifies_on_build(connection_type: str, credentials: dict[str, Any]) -> bool:
@@ -104,7 +112,7 @@ def verifies_on_build(connection_type: str, credentials: dict[str, Any]) -> bool
         return False
     args = credentials.get("connect_args")
     fields = {**credentials, **(args if isinstance(args, dict) else {})}
-    return not any(fields.get(key) for key in SESSION_KEYS)
+    return not any(fields.get(key) for key in PRESHAPED_KEYS.get(connection_type, ()))
 
 
 # Types whose client authenticates lazily, with a cheap call that needs no permission beyond
@@ -124,6 +132,18 @@ AUTHENTICATED_CALLS: dict[str, list[dict[str, Any]]] = {
 }
 # An upper bound on the integrations in an image's manifest, for the container's time limit.
 MAX_INTEGRATIONS = 64
+# What a successful answer looks like, per connection type (default: the no-op's result).
+EXPECTED_RESULTS: dict[str, Callable[[Any], bool]] = {
+    "bigquery": lambda result: isinstance(result, dict),  # a projects.list page
+}
+
+
+def expected_result(connection_type: str) -> Callable[[Any], bool]:
+    return EXPECTED_RESULTS.get(
+        connection_type, lambda result: result == VALIDATE_RESULT
+    )
+
+
 # Secrecy is decided by key. Credential values under these keys are connection settings, shown
 # in output whatever their length; every other value is a secret: redacted from the output, and
 # refused when too short to redact reliably. Keys are compared without case, "_", "-" or ".", so
@@ -181,6 +201,16 @@ def is_secret_key(key: str | None) -> bool:
     return not (name in NON_SECRET_KEYS or name.endswith(NON_SECRET_KEY_SUFFIXES))
 
 
+SECRET_NAME_RE = re.compile(r"pwd|pass|secret|token|key|auth|credential", re.IGNORECASE)
+
+
+def embeds_credential(value: str) -> bool:
+    """A value under a non-secret key that carries a credential (shown otherwise)."""
+    if URL_PASSWORD_RE.search(value):
+        return True
+    return any(SECRET_NAME_RE.search(k) for k, _ in SECRET_PART_RE.findall(value))
+
+
 # Key/value pairs inside a secret string (ODBC or JDBC connection strings, query strings).
 SECRET_PART_RE = re.compile(r"(?:^|[;&?\s])([A-Za-z_][\w.-]*)=([^;&\s]+)")
 URL_PASSWORD_RE = re.compile(r"://[^/:@\s]+:([^@/\s]+)@")
@@ -189,9 +219,6 @@ ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 REDACTED = "[REDACTED]"
 
 PASS, WARN, FAIL, SKIP = "pass", "warn", "fail", "skip"
-# Check fields the harness sets from its own vocabulary (ids embed connection names that are
-# redacted when the check is made).
-STRUCTURAL_FIELDS = frozenset({"id", "kind", "status"})
 
 
 class ConfigError(Exception):
@@ -291,12 +318,57 @@ CATEGORY_MARKERS = [  # first match wins; matched without case
         ),
     ),
 ]
-ERROR_CLASS_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]{0,79}$")
+# The error types the agent reports (``__mcd_error_type__``): a fixed vocabulary from its code
+# (tests/test_image_checks_harness.py checks this set against it). Any other value is shown
+# as "other": it is agent-controlled text.
+AGENT_ERROR_TYPES = frozenset(
+    {
+        "IntegrationNotAvailableError",
+        "RemoteUpgradeNotSupportedError",
+        "ProgrammingError",
+        "DatabaseError",
+        "HTTPError",
+        "ObjectNotFound",
+        "InsufficientPrivilege",
+        "DeadlockError",
+        "QueryCanceled",
+        "NotFound",
+        "Permissions",
+        # MCP
+        "agent_timeout",
+        "auth_config",
+        "auth_failed",
+        "aws_access_denied",
+        "bad_request",
+        "connection_error",
+        "internal_error",
+        "server_error",
+        "server_not_allowed",
+        "session_expired",
+    }
+)
+# The harness's own error types (from agent_error, not the agent).
+HARNESS_ERROR_TYPES = frozenset({"HarnessError", "HTTPError", "UnexpectedResult"})
+# Categories decided by the error type alone, before any text is read.
+TYPE_CATEGORIES = {
+    "InsufficientPrivilege": "permission",
+    "Permissions": "permission",
+    "aws_access_denied": "permission",
+    "server_not_allowed": "permission",
+    "auth_failed": "authentication",
+    "auth_config": "authentication",
+    "session_expired": "authentication",
+    "connection_error": "network",
+    "agent_timeout": "network",
+}
 
 
 def failure_category(error_type: str | None, message: str) -> str:
+    """From the error type first; from the agent's text (in memory) only as a fallback."""
     if error_type == INTEGRATION_NOT_AVAILABLE:
         return "not_built"
+    if error_type in TYPE_CATEGORIES:
+        return TYPE_CATEGORIES[error_type]
     text = f"{error_type or ''} {message}".lower()
     for category, markers in CATEGORY_MARKERS:
         if any(marker in text for marker in markers):
@@ -305,10 +377,12 @@ def failure_category(error_type: str | None, message: str) -> str:
 
 
 def error_class(error_type: str | None) -> str | None:
-    """The exception class the agent reported, if it looks like one (never free text)."""
-    if error_type and ERROR_CLASS_RE.match(error_type):
+    """The error type to show: one of the known names, "other", or None when none was given."""
+    if not error_type or error_type == "Error":  # "Error": the agent gave no type
+        return None
+    if error_type in AGENT_ERROR_TYPES or error_type in HARNESS_ERROR_TYPES:
         return error_type
-    return None
+    return "other"
 
 
 # -- redaction ---------------------------------------------------------------------------------
@@ -385,19 +459,6 @@ class Redactor:
         if self._pattern is None:
             return text
         return self._pattern.sub(REDACTED, text)
-
-    def deep(self, value: Any) -> Any:
-        """``value`` with every string value in it redacted; keys and structure unchanged.
-
-        Keys are the agent's field names (``__mcd_error__``), never credentials.
-        """
-        if isinstance(value, str):
-            return self(value)
-        if isinstance(value, dict):
-            return {k: self.deep(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [self.deep(v) for v in value]
-        return value
 
 
 def _decoded(value: str) -> set[str]:
@@ -597,6 +658,12 @@ def _resolve(
             for i, v in enumerate(value)
         ]
     if not is_secret_key(key) or value is None or isinstance(value, bool):
+        if isinstance(value, str) and embeds_credential(value):
+            raise ConfigError(
+                f"{where}: this value embeds a credential (a URL password or a"
+                " password=... part); the harness shows values under this key, so put the"
+                " secret under its own key or read the whole value with $env"
+            )
         return value
     if isinstance(value, str):
         return _secret(value, where, redact)
@@ -652,21 +719,19 @@ class Results:
 
     def add(self, check: Check, out: Output) -> None:
         self.checks.append(check)
-        out.print(
-            f"{check.status.upper():4}  " + out.redact(f"{check.id}: {check.summary}")
-        )
+        # Only the harness's words and parsed facts: never through the redactor, which would
+        # rewrite them when a secret equals one of them.
+        out.print(f"{check.status.upper():4}  {check.id}: {check.summary}")
         if check.details and (check.status in (FAIL, WARN) or out.verbose):
-            for line in out.redact(check.details).splitlines()[:40]:
+            for line in check.details.splitlines()[:40]:
                 out.print(f"        {line}")
 
     @property
     def failed(self) -> bool:
         return any(c.status == FAIL for c in self.checks)
 
-    def to_json(self, redact: Redactor) -> dict[str, Any]:
-        """The result; text that came from outside is redacted field by field, never in the
-        serialised JSON, so a secret such as "true" or "fail" can't change its structure.
-        """
+    def to_json(self) -> dict[str, Any]:
+        """The result: the harness's own words and parsed facts only, no agent text."""
         counts = {
             s: sum(c.status == s for c in self.checks) for s in (PASS, WARN, FAIL, SKIP)
         }
@@ -676,14 +741,8 @@ class Results:
             "target": self.target,
             "result": FAIL if self.failed else PASS,
             "counts": counts,
-            "agent": redact.deep(self.agent),
-            "checks": [
-                {
-                    k: v if k in STRUCTURAL_FIELDS else redact.deep(v)
-                    for k, v in c.to_json().items()
-                }
-                for c in self.checks
-            ],
+            "agent": self.agent,
+            "checks": [c.to_json() for c in self.checks],
         }
 
 
@@ -729,7 +788,9 @@ class Docker:
                 f"docker {args[0]} timed out after {timeout:.0f}s"
             ) from None
         if check and proc.returncode != 0:
-            stderr = tail(self.out.redact(proc.stderr))
+            stderr = tail(
+                proc.stderr
+            )  # Docker's own messages: no credential is on its side
             raise DockerError(f"docker {args[0]} exited {proc.returncode}: {stderr}")
         return proc
 
@@ -771,11 +832,11 @@ def run_image_checks(
             super().fail(what, detail)
             failure = self.failures[-1]
             text = failure.headline + (f"\n{failure.detail}" if failure.detail else "")
-            self.fails.setdefault(self.current, []).append(out.redact(text))
+            self.fails.setdefault(self.current, []).append(text)
 
         def ok(self, message: str) -> None:
             super().ok(message)
-            self.oks.setdefault(self.current, []).append(out.redact(message))
+            self.oks.setdefault(self.current, []).append(message)
 
     checker = check_image.Checker(target, image, None)
     report = RecordingReport(target)
@@ -877,7 +938,7 @@ class AgentContainer:
             }
         try:
             result = parse_result(proc.stdout)
-        except ValueError:
+        except (ValueError, RecursionError):  # not JSON, or nested too deep to read
             result = None
         if result is None:
             return {
@@ -945,7 +1006,10 @@ def execute_body(
     }
 
 
-def agent_error(response: dict[str, Any]) -> tuple[str | None, str]:
+def agent_error(
+    response: dict[str, Any],
+    expected: Callable[[Any], bool] = lambda result: result == VALIDATE_RESULT,
+) -> tuple[str | None, str]:
     """(error type, message) from an agent response; (None, "") when it succeeded."""
     """(error type, message) from an agent response; (None, "") when it succeeded.
 
@@ -965,7 +1029,7 @@ def agent_error(response: dict[str, Any]) -> tuple[str | None, str]:
         return str(body.get("__mcd_error_type__") or "Error"), str(
             body["__mcd_error__"]
         )
-    if "__mcd_result__" not in body:
+    if "__mcd_result__" not in body or not expected(body["__mcd_result__"]):
         return "UnexpectedResult", json.dumps(body)
     return None, ""
 
@@ -1191,7 +1255,7 @@ class AgentChecks:
                 execute_body({}),
                 timeout=60,
             )
-            error_type, message = agent_error(response)
+            error_type, message = agent_error(response, lambda result: True)
             if error_type == INTEGRATION_NOT_AVAILABLE:
                 refused.append(name)
             else:
@@ -1220,7 +1284,7 @@ class AgentChecks:
 
     def connection(self, connection: Connection) -> None:
         owner = self.owner(connection.connection_type)
-        name = self.out.redact(connection.name)  # a label, but the customer's text
+        name = connection.name  # the customer's label, shown as written
         extra: dict[str, Any] = {
             "connection": name,
             "connection_type": connection.connection_type,
@@ -1237,7 +1301,7 @@ class AgentChecks:
             timeout=self.timeout,
         )
         elapsed = time.monotonic() - started
-        error_type, message = agent_error(response)
+        error_type, message = agent_error(response, expected_result(connection_type))
         check_id = f"connection.{name}"
         if check_id in self.connection_ids:  # two names alike once redacted
             check_id = f"{check_id}.{len(self.connection_ids) + 1}"
@@ -1284,7 +1348,8 @@ class AgentChecks:
                 check_id,
                 "connection",
                 FAIL,
-                f"{connection_type}: {what}" + (f" ({cls})" if cls else ""),
+                f"{connection_type}: {what}"
+                + (f" ({cls})" if cls and cls != "other" else ""),
             )
             extra["category"] = category
             extra["error_type"] = cls
@@ -1461,31 +1526,22 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
                 checks.connection(connection)
         if out.show_agent_errors:
             out.agent_text("agent log", agent.logs())
-    except (
-        DockerError,
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-    ) as exc:
-        # Report what ran so far, with this as a failed check, rather than nothing.
-        results.add(
-            Check(
-                "harness",
-                "static",
-                FAIL,
-                f"{type(exc).__name__}: {out.redact(str(exc))}",
-            ),
-            out,
+    except ConfigError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report what ran so far, and the JSON
+        # Its text may quote agent data: shown only on request, like the agent's own text.
+        summary = f"{type(exc).__name__}" + (
+            f": {exc}" if isinstance(exc, DockerError) else ""
         )
+        results.add(Check("harness", "static", FAIL, summary), out)
+        out.agent_text("harness", str(exc))
     finally:
         agent.stop()
     return results
 
 
 def summarize(results: Results, out: Output) -> None:
-    data = results.to_json(out.redact)
+    data = results.to_json()
     counts = data["counts"]
     out.print(
         f"==> {data['result'].upper()}: {counts[PASS]} passed, {counts[WARN]} warnings,"
@@ -1498,7 +1554,7 @@ def summarize(results: Results, out: Output) -> None:
 
 def write_json(path: str, results: Results, out: Output) -> bool:
     # Redacted as data (Results.to_json), never by replacing text in the serialised JSON.
-    text = json.dumps(results.to_json(out.redact), indent=2) + "\n"
+    text = json.dumps(results.to_json(), indent=2) + "\n"
     try:
         Path(path).write_text(text, encoding="utf-8")
     except OSError as exc:
@@ -1535,9 +1591,8 @@ def main(
         out.error("interrupted")
         return 130
     except Exception as exc:  # report it, redacted, rather than a raw traceback
-        out.error(
-            f"error: the harness failed: {type(exc).__name__}: {out.redact(str(exc))}"
-        )
+        out.error(f"error: the harness failed: {type(exc).__name__}")
+        out.agent_text("harness", str(exc))
         out.debug(traceback.format_exc())
         return 1
     summarize(results, out)

@@ -180,6 +180,16 @@ def harness(mode: str, stdin: str) -> None:
             body = {"__mcd_result__": {"ok": True}}
     elif MODE == "hostile":
         body = hostile(request["body"]["credentials"])
+    elif MODE == "error-type-echo":  # an agent-chosen error type carrying the secret
+        secret = request["body"]["credentials"]["connect_args"]["password"]
+        body = {"__mcd_error__": "x", "__mcd_error_type__": str(secret)[:30]}
+    elif MODE == "plain-error":  # a stock agent's error: no error type
+        body = {"__mcd_error__": "something went wrong"}
+    elif MODE == "result-not-ok":
+        body = {"__mcd_result__": {"ok": False}}
+    elif MODE == "deep" and request["body"]["credentials"].get("deep"):
+        print(HARNESS_RESULT + "[" * 100000 + "]" * 100000)
+        return
     else:
         credentials = request["body"]["credentials"]
         body = {

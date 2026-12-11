@@ -323,6 +323,8 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
             if key == "status":  # the harness's own word, checked above
                 continue
             for secret in secrets:
+                if secret in ("true", "fail"):  # words: also in labels and statuses
+                    continue
                 assert secret not in json.dumps(value), (check["id"], secret[:8])
     by_id = {c["id"]: c for c in result["checks"]}
     assert by_id["image.imports"]["status"] == "pass"
@@ -333,9 +335,9 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
     conn = by_id["connection.plain"]
     assert conn["status"] == "fail"
     assert conn["kind"] == "connection"
-    assert conn["error_type"] == "OperationalError"
+    assert conn["error_type"] == "other"  # not in the agent's vocabulary
     assert conn["integration"] == "postgres"
-    assert conn["summary"] == "postgres: other error (OperationalError)"
+    assert conn["summary"] == "postgres: other error"
     assert conn["category"] == "other"
     # credentials travel on stdin of `docker exec -i`, and the container has the network
     assert any(c[:2] == ["exec", "-i"] and c[-1] == "request" for c in calls)
@@ -516,11 +518,6 @@ def test_words_containing_secret_names_are_not_secret_keys(tmp_path):
 
 
 def test_redaction_keeps_response_keys_and_unique_ids(tmp_path):
-    redact = harness.Redactor()
-    redact.add("error")
-    assert redact.deep({"__mcd_error__": "error here"}) == {
-        "__mcd_error__": "[REDACTED] here"
-    }
     work = tmp_path / "w"
     work.mkdir()
     entries = [
@@ -648,10 +645,7 @@ def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
         env={"FAKE_DOCKER_SELECTION": "bigquery,looker"},
     )
     # bigquery: an authenticated call runs, and bad credentials fail it.
-    assert (
-        "FAIL  connection.bq: bigquery: authentication rejected (RefreshError)"
-        in proc.stdout
-    )
+    assert "FAIL  connection.bq: bigquery: authentication rejected\n" in proc.stdout
     # looker: building the client proves nothing about the credentials.
     assert (
         "WARN  connection.lk: looker: client built; credentials not verified"
@@ -808,7 +802,7 @@ def test_default_mode_prints_no_agent_text_for_a_hostile_agent(tmp_path):
     assert len(connection_checks) == len(entries), [c["id"] for c in connection_checks]
     assert all(c["status"] == "fail" for c in connection_checks)
     assert all(c.get("category") in harness.CATEGORIES for c in connection_checks)
-    assert all(c.get("error_type") == "OperationalError" for c in connection_checks)
+    assert all(c.get("error_type") == "other" for c in connection_checks)
     assert all("details" not in c for c in connection_checks)
     assert result["counts"]["fail"] == len(entries)
     assert result["result"] == "fail"
@@ -897,3 +891,136 @@ def test_opt_in_agent_text_goes_to_stderr_redacted_best_effort(tmp_path):
     for form in fake.echo_forms(secret):
         assert form not in proc.stderr, form
     assert proc.returncode == 1
+
+
+def _run_one(tmp_path, entries, mode, *extra, env=None):
+    work = tmp_path / "w"
+    work.mkdir()
+    connections = write_connections(tmp_path / "c.json", entries)
+    proc, _ = run_harness(
+        work,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--skip-image-checks",
+        "--connections",
+        str(connections),
+        "--json",
+        "r.json",
+        *extra,
+        mode=mode,
+        env=env,
+        secrets=[v for v in (env or {}).values() if v not in ("postgres", "other")],
+    )
+    path = work / "r.json"
+    return proc, (json.loads(path.read_text()) if path.exists() else None)
+
+
+def test_agent_chosen_error_type_is_never_printed(tmp_path):
+    token = "fakeTok" + "3b8a1c62f3e8" * 4
+    proc, result = _run_one(
+        tmp_path, [pg_entry({"$env": "TOK"})], "error-type-echo", env={"TOK": token}
+    )
+    [conn] = [c for c in result["checks"] if c["kind"] == "connection"]
+    assert conn["error_type"] == "other"
+    text = proc.stdout + proc.stderr + json.dumps(result)
+    for piece in (token[:30], token[:12], token[-12:]):
+        assert piece not in text
+
+
+def test_error_types_are_the_agents_vocabulary():
+    """The allow-list holds exactly what the agent can report, read from its code."""
+    import ast
+
+    found: set[str] = set()
+    for path in (ROOT / "apollo").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        constants = {
+            target.id: node.value.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            for target in node.targets
+            if isinstance(target, ast.Name)
+        }
+        for name, value in constants.items():
+            if name.endswith("_ERROR_TYPE"):
+                found.add(value)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == "McpErrorCode":
+                found |= {
+                    n.value.value
+                    for n in node.body
+                    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+                }
+            if isinstance(node, ast.FunctionDef) and node.name == "get_error_type":
+                for ret in ast.walk(node):
+                    if not isinstance(ret, ast.Return) or ret.value is None:
+                        continue
+                    if isinstance(ret.value, ast.Constant) and isinstance(
+                        ret.value.value, str
+                    ):
+                        found.add(ret.value.value)
+                    elif isinstance(ret.value, ast.Name) and ret.value.id in constants:
+                        found.add(constants[ret.value.id])
+    assert found == harness.AGENT_ERROR_TYPES
+
+
+def test_password_equal_to_harness_words_changes_no_field(tmp_path):
+    proc, result = _run_one(
+        tmp_path,
+        [pg_entry({"$env": "PW"})],
+        "plain-error",
+        env={"PW": "postgres"},
+    )
+    [conn] = [c for c in result["checks"] if c["kind"] == "connection"]
+    assert conn["connection_type"] == "postgres"
+    assert conn["integration"] == "postgres"
+    assert conn["category"] == "other"
+    assert "connection.orders: postgres: other error" in proc.stdout
+    assert "[REDACTED]" not in proc.stdout + json.dumps(result)
+
+
+def test_deeply_nested_answer_fails_that_check_only(tmp_path):
+    deep = {**pg_entry({"$env": "PG_PASSWORD"}), "name": "deep"}
+    deep["credentials"] = {**deep["credentials"], "deep": True}
+    after = {**pg_entry({"$env": "PG_PASSWORD"}), "name": "after"}
+    proc, result = _run_one(tmp_path, [deep, after], "deep")
+    assert result is not None, proc.stderr
+    statuses = {c["id"]: c["status"] for c in result["checks"]}
+    assert statuses["connection.deep"] == "fail"
+    assert "connection.after" in statuses
+    assert proc.returncode == 1
+
+
+def test_unexpected_result_is_not_a_pass(tmp_path):
+    proc, result = _run_one(
+        tmp_path, [pg_entry({"$env": "PG_PASSWORD"})], "result-not-ok"
+    )
+    [conn] = [c for c in result["checks"] if c["kind"] == "connection"]
+    assert conn["status"] == "fail"
+    assert proc.returncode == 1
+
+
+def test_values_under_setting_keys_that_embed_credentials_are_refused(tmp_path):
+    for key, value in (
+        ("host", "https://svc:fake-embedded-pw@db.example.com"),
+        ("server", "tcp:h,1433;PWD=fake-embedded-pw"),
+        ("database", "postgresql://u:fake-embedded-pw@h/db"),
+    ):
+        entry = pg_entry("fake-password")
+        entry["credentials"]["connect_args"][key] = value
+        path = write_connections(tmp_path / "c.json", [entry])
+        with pytest.raises(harness.ConfigError, match="embeds a credential") as exc:
+            harness.load_connections(str(path), harness.Redactor(), {})
+        assert "fake-embedded-pw" not in str(exc.value)
+
+
+def test_ready_made_tokens_are_not_taken_as_authenticated():
+    assert not harness.verifies_on_build("mulesoft", {"token": "fake-token"})
+    assert not harness.verifies_on_build(
+        "mulesoft", {"connect_args": {"token": "fake-token"}}
+    )
+    assert harness.verifies_on_build("mulesoft", {"client_id": "fake-client"})
