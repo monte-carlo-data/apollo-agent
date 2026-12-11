@@ -883,6 +883,7 @@ def test_list_prints_the_manifest_names():
     assert result.stdout.split() == KNOWN
 
 
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
 def test_make_image_check_with_image_checks_that_tag_without_building():
     out = subprocess.run(
         ["make", "-n", "image-check", "TARGET=lambda", "IMAGE=my-agent:lambda"],

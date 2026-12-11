@@ -51,7 +51,9 @@ ifneq ($(origin IMAGE),command line)
 override IMAGE:=
 endif
 # A tag of this run's own, so runs sharing a Docker daemon don't overwrite each other's image.
+ifneq ($(filter image-check,$(MAKECMDGOALS)),)
 CHECK_TAG:=apollo-check:$(TARGET)-$(shell date +%Y%m%d%H%M%S)-$(shell echo $$$$)
+endif
 image-check:
 ifeq ($(IMAGE),)
 	docker buildx build --platform linux/amd64 --target $(TARGET) \

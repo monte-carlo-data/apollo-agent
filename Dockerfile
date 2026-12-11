@@ -356,8 +356,12 @@ RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; 
     && pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" ${SUBSET:+--no-deps} \
     -r requirements.txt \
     -r requirements-lambda.txt \
+    # `pip check` from a throwaway venv, so only these packages count (see the azure stage).
     && if [ -n "$SUBSET" ]; then \
-         PYTHONPATH="${LAMBDA_TASK_ROOT}" pip check --disable-pip-version-check; fi \
+         python -m venv /tmp/pip-check \
+         && PYTHONPATH="${LAMBDA_TASK_ROOT}" \
+            /tmp/pip-check/bin/python -m pip check --disable-pip-version-check \
+         && rm -rf /tmp/pip-check; fi \
     # Bundled test suites with fake keys and credentials, see the base stage.
     && rm -rf "${LAMBDA_TASK_ROOT}/Crypto/SelfTest" "${LAMBDA_TASK_ROOT}/pandas/tests" \
               "${LAMBDA_TASK_ROOT}/impala/tests"
