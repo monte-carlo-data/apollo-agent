@@ -4,16 +4,19 @@ SHA-256 before use, so a new or changed download can't land unverified.
 A regression guard, not a shell parser. Every `curl` or `wget` word in a `RUN`, in any form,
 must be one of the allow-listed uses below or a download in one fixed shape:
 
-    ... && curl -fsSLo <path> <url> && ... && ( <expected lines> | sha256sum -c --strict
+    ... && curl -fsSLo <path> <url> && ... && (echo "${ARG}  <path>" | sha256sum -c --strict
     --quiet - || { echo "ERROR: ..." >&2; exit 1; }) && <first use of <path>> ...
 
-with the download and its check joined to each other and to their neighbours only by `&&`,
-at the top level of the `RUN`, and the check naming the path and its own pinned build
-argument. Anything else that mentions `curl`/`wget` fails, so a download inside `if`/`for`,
-`$(...)`, behind `timeout`/`xargs`, in exec form or after `RUN --mount` fails too.
+or, for several files, `(cd <dir> && printf '%s  %s\\n' "${ARG}" <name> ... | sha256sum ...)`.
+Nothing else may sit inside the parentheses. The download and its check are joined to each
+other and to their neighbours only by `&&`, at the top level of the `RUN`, and the check names
+the path and its own pinned build argument, which no `RUN` may assign. Anything else that
+mentions `curl`/`wget` fails, so a download inside `if`/`for`, `$(...)`, behind
+`timeout`/`xargs`, in exec form or after `RUN --mount` fails too.
 It also fails on an install or `git clone` from a URL, `ADD <url>` and `COPY --from=<image>`.
 It cannot see downloads made by other tools (for example a Python one-liner or a copied-in
-script).
+script). It guards against accidental edits, not a deliberate bypass (such as redefining
+`sha256sum` as a shell function), which review covers.
 
 Skips in the Docker `tests` image, which has no Dockerfile.
 """
@@ -57,9 +60,21 @@ CHECKSUM_ARGS = tuple(sorted(set(EXPECTED_CHECKSUM.values())))
 
 TOOL = re.compile(r"(?<![\w-])(?:curl|wget)(?![\w-])")
 DOWNLOAD = re.compile(r"^curl -fsSLo (\S+) (\S+)$")
+# The whole check, with nothing else in it: one `echo "${VAR}  path"`, or one
+# `printf '%s  %s\n' "${VAR}" name ...` after `cd dir`, piped into sha256sum.
+# (Spaces are collapsed before matching.)
 CHECK = re.compile(
-    r"^\((?:cd (\S+) && )?(.*) \| sha256sum -c --strict --quiet - "
+    r"^\((?:cd (/[\w./-]+) && )?"
+    r"(echo \"\$\{\w+\} +[^\s\"$()`;|&]*(?:\$\{\w+\}[^\s\"$()`;|&]*)*\""
+    r"|printf '%s +%s\\n'(?: \"\$\{\w+\}\" [\w.-]+)+)"
+    r" \| sha256sum -c --strict --quiet - "
     r"\|\| \{ echo \"ERROR: [^\"]+\" >&2; exit 1; \}\)$"
+)
+# Assigning a checksum argument in a RUN would replace the pinned value:
+# `NAME=`, `NAME+=`, `NAME[i]=`, or the `${NAME:=...}` / `${NAME=...}` expansions.
+ASSIGNS_CHECKSUM = re.compile(
+    rf"(?:(?<![\w$]{{])|\$\{{)(?:{'|'.join(CHECKSUM_ARGS)})"
+    r"(?:(?:\[[^]]*\])?\+?=|:=)"
 )
 URL = r"https?://[^\s\"']+"
 
@@ -187,6 +202,7 @@ def _check_problems(run: str) -> list[str]:
     """Why `run` has a download that is not properly checked (empty when all are)."""
     chain = _chain(run)
     problems = [f"unrecognised curl/wget: {t}" for t in _unrecognised_mentions(run)]
+    problems += [f"assigns {m.group(0)}" for m in ASSIGNS_CHECKSUM.finditer(run)]
     for k in _downloads(run):
         path = DOWNLOAD.match(chain[k][2]).group(1)  # type: ignore[union-attr]
         name = path.rsplit("/", 1)[-1]
@@ -208,7 +224,9 @@ def _check_problems(run: str) -> list[str]:
                     problems.append(f"{path}: `{chain[j][3]}` after the check")
                 break
             if re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])", chain[j][2]):
-                problems.append(f"{path}: used before a SHA-256 check")
+                problems.append(
+                    f"{path}: used before a SHA-256 check, or the check is not exact"
+                )
                 break
         else:
             problems.append(f"{path}: no SHA-256 check after the download")
@@ -294,7 +312,7 @@ GOOD_JARS = (
     "RUN M=https://repo1.maven.org/maven2"
     " && curl -fsSLo /opt/oracle-pki/lib/oraclepki.jar $M/a.jar"
     " && curl -fsSLo /opt/oracle-pki/lib/osdt_core.jar $M/b.jar"
-    " && (cd /opt/oracle-pki/lib && printf '%s %s\\n'"
+    " && (cd /opt/oracle-pki/lib && printf '%s  %s\\n'"
     ' "${ORACLE_PKI_SHA256}" oraclepki.jar "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar'
     ' | sha256sum -c --strict --quiet - || { echo "ERROR: bad jar" >&2; exit 1; })'
 )
@@ -338,6 +356,26 @@ def test_rules_accept_a_proper_check(run: str):
         GOOD_JARS.replace(' "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar', ""),
         GOOD_JARS.replace('"${ORACLE_OSDT_CORE_SHA256}" ', '"" '),
         GOOD_JARS.replace("ORACLE_OSDT_CORE_SHA256", "ORACLE_PKI_SHA256"),
+        # the check's input edited so the pinned value is never compared
+        GOOD_ZIP.replace('(echo "', '(true || echo "'),
+        GOOD_ZIP.replace(
+            '(echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" |',
+            '(echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" >/dev/null;'
+            " sha256sum /tmp/${ORACLE_IC_ZIP} |",
+        ),
+        GOOD_ZIP.replace(
+            '(echo "',
+            "(ORACLE_IC_SHA256=$(sha256sum /tmp/${ORACLE_IC_ZIP} | cut -c1-64);"
+            ' echo "',
+        ),
+        GOOD_ZIP.replace('(echo "${ORACLE_IC_SHA256}', '(echo "${ORACLE_IC_SHA256:-0}'),
+        GOOD_JARS.replace("printf '%s  %s\\n'", "printf '%s  %s\\n' $(true)"),
+        # the pinned value reassigned in the RUN
+        GOOD_ZIP.replace("RUN mkdir", "RUN ORACLE_IC_SHA256=$(cat /x) && mkdir"),
+        GOOD_ZIP.replace("RUN mkdir", "RUN export ORACLE_IC_SHA256=0 && mkdir"),
+        GOOD_JARS.replace("RUN M=", "RUN ORACLE_PKI_SHA256=0 M="),
+        GOOD_ZIP.replace("RUN mkdir", "RUN : ${ORACLE_IC_SHA256:=0} && mkdir"),
+        GOOD_ZIP.replace("RUN mkdir", "RUN : ${ORACLE_IC_SHA256=0} && mkdir"),
         # the file used before the check, or a download with no check
         GOOD_ZIP.replace(
             f"&& {ZIP_CHECK} && unzip -q /tmp/${{ORACLE_IC_ZIP}} -d /opt/oracle",
