@@ -5,7 +5,8 @@ Usage:
     python3 scripts/image_checks/check_image.py --target lambda --image apollo-check:lambda \\
         [--expected-version 1.2.3,456] [--checks version,selection,imports,ldd,health]
 
-Runs on the CI host (stdlib only, Python >= 3.9) and drives ``docker``. Each check
+Runs on the CI host (stdlib only, Python >= 3.11: it reads the lock with
+scripts/select_requirements.py, which needs tomllib) and drives ``docker``. Each check
 runs in a fresh container with no network, using the image's own interpreter.
 Every failure is printed as one line,
 ``IMAGE CHECK FAILED: <what> in the <target> image``, followed by the underlying
@@ -329,6 +330,20 @@ def parse_result(stdout: str) -> dict[str, Any] | None:
         if line.startswith(RESULT_MARKER):
             return json.loads(line[len(RESULT_MARKER) :])
     return None
+
+
+MIN_PYTHON = (3, 11)
+
+
+def require_python(version: Any = sys.version_info) -> None:
+    """Exit with one line on a Python too old for these checks: never run a weaker check."""
+    if tuple(version[:2]) < MIN_PYTHON:
+        found = ".".join(str(part) for part in version[:3])
+        wanted = ".".join(str(part) for part in MIN_PYTHON)
+        raise SystemExit(
+            f"check_image.py needs Python {wanted} or newer (this is {found}): run it with a"
+            " newer python3"
+        )
 
 
 def normalize(name: str) -> str:
@@ -709,11 +724,11 @@ class Checker:
             if not item["ok"]:
                 self.report.fail(f"{item['name']} failed to load", item["error"])
         shipped = selection_packages(selection) if selection is not None else None
-        shared = 0
+        shared = []
         for item in result.get("absent", []):
             verdict = judge_absent(item, shipped)
             if verdict == "shipped":
-                shared += 1
+                shared.append(item["name"])
                 if item.get("import_error"):
                     self.report.fail(
                         f"{item['name']} import failed", item["import_error"]
@@ -721,11 +736,18 @@ class Checker:
             elif verdict == "present":
                 owner = plan.absent.get(item["name"], "?")
                 providers = ", ".join(item.get("providers") or []) or "unknown package"
+                if shipped is None:
+                    why = (
+                        f"from {providers}; could not read this checkout's requirements.txt"
+                        " with scripts/select_requirements.py to tell whether the selection"
+                        " installs it"
+                    )
+                else:
+                    why = f"from {providers}, which the selection's locked requirements do not install"
                 self.report.fail(
                     f"{item['name']} ({owner}) is not absent although"
                     f" {SELECTION_ENV}={raw} leaves {owner} out",
-                    f"{item['error']} (from {providers}, which the selection's locked"
-                    " requirements do not install)",
+                    f"{item['error']} ({why})",
                 )
         checked = [i for i in result["imports"] if not i.get("skipped")]
         passed = sum(i["ok"] for i in checked + result["probes"])
@@ -738,7 +760,10 @@ class Checker:
                 f" {gone}/{len(plan.absent)} driver modules of the other integrations absent"
             )
             if shared:
-                message += f", {shared} shipped by the selection's packages"
+                message += (
+                    f", {len(shared)} shipped by the selection's packages"
+                    f" ({', '.join(sorted(shared))})"
+                )
             if shipped is None:
                 message += (
                     " (requirements.txt not available: shared modules not allowed)"
@@ -957,6 +982,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    require_python()
     args = parse_args(sys.argv[1:] if argv is None else argv)
     image = args.image or f"apollo-check:{args.target}"
     report = Checker(args.target, image, args.expected_version).run(args.checks)

@@ -23,7 +23,12 @@ Fails (exit 2, one line on stderr) on an empty selection, an unknown integration
 ``all`` combined with names, so a typo fails the build instead of building an image without
 the integration someone asked for.
 
-Standard library only: it runs in a build stage before anything is installed.
+    python scripts/select_integrations.py --list
+
+prints the integration names, one per line.
+
+Standard library only (Python >= 3.11, for tomllib): it runs in a build stage before anything
+is installed.
 """
 
 from __future__ import annotations
@@ -31,10 +36,17 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
-import tomllib
 from pathlib import Path
 
-import select_requirements
+if sys.version_info < (3, 11):
+    sys.exit(
+        "select_integrations.py needs Python 3.11 or newer (this is"
+        f" {'.'.join(str(p) for p in sys.version_info[:3])}): run it with a newer python3"
+    )
+
+import tomllib  # noqa: E402 (needs the version check above)
+
+import select_requirements  # noqa: E402
 
 ALL_INTEGRATIONS = select_requirements.ALL_INTEGRATIONS
 ENV_NAME = "MCD_INTEGRATIONS"
@@ -127,17 +139,26 @@ def write_outputs(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument(
-        "selection", help=f'{ENV_NAME}: comma-separated names, or "all"'
+        "selection", nargs="?", help=f'{ENV_NAME}: comma-separated names, or "all"'
     )
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--list", action="store_true", help="print the integration names and exit"
+    )
     parser.add_argument("--lock", type=Path, default=select_requirements.DEFAULT_LOCK)
     parser.add_argument(
         "--manifest", type=Path, default=select_requirements.DEFAULT_MANIFEST
     )
     args = parser.parse_args(argv)
     manifest = tomllib.loads(args.manifest.read_text())
+    known = list(manifest["integrations"])
+    if args.list:
+        print("\n".join(known))
+        return 0
+    if args.selection is None or args.out is None:
+        parser.error("a selection and --out are required (or --list)")
     try:
-        names = canonical_selection(args.selection, list(manifest["integrations"]))
+        names = canonical_selection(args.selection, known)
         selection = write_outputs(names, args.lock, args.out, manifest)
     except SelectionError as error:
         print(f"select_integrations: {error}", file=sys.stderr)

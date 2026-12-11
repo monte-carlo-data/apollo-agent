@@ -3,7 +3,27 @@
 By default every agent image ships the Python packages of every integration. If you only use a
 few integrations, you can build your own image with core plus those integrations: fewer
 packages to install, scan and audit. Pass the integrations as the `MCD_INTEGRATIONS` build
-argument:
+argument.
+
+## Before you build
+
+- **Source.** Clone the agent repository and check out the version you want to run. Agent
+  version `X.Y.Z` is built from the git tag `vX.Y.Z`:
+
+  ```shell
+  git clone https://github.com/monte-carlo-data/apollo-agent.git
+  cd apollo-agent
+  git checkout v1.15.7
+  ```
+
+- **Docker** with BuildKit (the default builder since Docker 23). Images are `linux/amd64`. On
+  an ARM machine (Apple Silicon, Graviton) Docker emulates amd64, and a build takes several
+  times longer than on an amd64 host: expect tens of minutes for a first, uncached build.
+- **Python 3.11 or newer** on the build host, only to list the integration names and to run
+  the image checks below; the build itself runs its scripts inside Docker. With an older
+  Python they stop with one line saying so (macOS ships 3.9: install a newer `python3`).
+
+Then build, from the checkout's root:
 
 ```shell
 docker build --platform linux/amd64 --target lambda \
@@ -16,7 +36,11 @@ docker build --platform linux/amd64 --target lambda \
 `[integrations.<name>]` tables of `apollo/integrations/integrations.toml`, the same names the
 agent's `MCD_INTEGRATIONS` environment variable takes (see [integrations.md](integrations.md)).
 For example `snowflake`, `bigquery`, `databricks`, `postgres`, `sql-server`, `looker`,
-`tableau`. Names are case-insensitive.
+`tableau`. Names are case-insensitive. To list every name the checkout knows:
+
+```shell
+python3 scripts/select_integrations.py --list
+```
 
 Some names cover more than one connection type, and some products have two names:
 
@@ -25,9 +49,10 @@ Some names cover more than one connection type, and some products have two names
   separate `databricks-rest`.
 - `sql-server` serves SQL Server, Azure SQL and Fabric connections.
 - `looker` serves the Looker API connection. `looker-git` serves the Git connection Monte Carlo
-  uses to read a Looker project's LookML from its repository. Neither needs the other to work:
-  select `looker` alone if you only connect Looker's API, and add `looker-git` if you also
-  connect the project's Git repository.
+  uses to read a Looker project's LookML from its repository, as part of Looker view
+  collection, so it is only useful together with `looker`. `looker` works without it: select
+  `looker` alone if you only connect Looker's API, and `looker,looker-git` if you also connect
+  the project's Git repository.
 - `salesforce-crm` (Salesforce CRM) and `salesforce-data-cloud` (Salesforce Data Cloud) are
   separate integrations with separate packages; select the ones you connect.
 
@@ -61,6 +86,9 @@ agent report its version (the defaults are `local` and `0`).
 - Only the system packages core and the listed integrations need (see
   [System packages](#system-packages)): a Snowflake-only image has no ODBC driver, no Oracle
   Instant Client and no Kerberos tools.
+- The subset installs without resolving anything (`pip install --no-deps`) and the build runs
+  `pip check`, so a subset missing a dependency fails the build instead of pulling an unpinned
+  package from the index.
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
@@ -151,7 +179,7 @@ same selection's Python packages (`pip install "mcd-agent[snowflake,postgres]"`,
 
 ## Errors
 
-The build fails, before installing anything, when `MCD_INTEGRATIONS` is empty, names an
+The build fails, in its first stage, when `MCD_INTEGRATIONS` is empty, names an
 integration the manifest doesn't list, or combines `all` with names:
 
 ```
@@ -160,20 +188,32 @@ select_integrations: MCD_INTEGRATIONS='snowflak': unknown integration(s): snowfl
 
 ## Checking an image
 
-With Docker and Python 3 on the build host, `make image-check` builds a target and runs the
-same image contract checks the agent's CI runs ([image-contract-tests.md](image-contract-tests.md)):
-the selected integrations' drivers import, the others are absent (except modules of a package
-the selection itself needs), the selected integrations' system packages are there and work (the
+With Docker and Python 3.11+ on the build host, `make image-check` runs the same image
+contract checks the agent's CI runs ([image-contract-tests.md](image-contract-tests.md)): the
+selected integrations' drivers import, the others are absent (except modules of a package the
+selection itself needs), the selected integrations' system packages are there and work (the
 ODBC driver loads, `kinit` runs, `orapki` creates a wallet, Oracle thick mode starts, `ssh`
 runs) and the others' are absent, every native library resolves, the marker matches, the
-entrypoint answers health.
+entrypoint answers health. Run the checks from the checkout the image was built from: they
+compare the image with that checkout's lock.
+
+To build a target and check it (the image gets a tag of its own, printed at the end, so runs
+sharing a Docker daemon don't overwrite each other):
 
 ```shell
 make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 ```
 
-To check an image you built yourself:
+To check an image you already built, without building:
 
 ```shell
-python3 scripts/image_checks/check_image.py --target lambda --image my-agent:lambda
+make image-check TARGET=lambda IMAGE=my-agent:lambda
 ```
+
+or `python3 scripts/image_checks/check_image.py --target lambda --image my-agent:lambda`. Only
+values given on make's command line count: an `MCD_INTEGRATIONS` or `IMAGE` exported in your
+shell is ignored.
+
+The checks run each image with no network, except for `azure`: its health check pulls the
+Azurite storage emulator (`mcr.microsoft.com/azure-storage/azurite`) and starts the Functions
+host, so it needs access to that registry.
