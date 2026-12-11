@@ -231,8 +231,8 @@ class AwsPlatformProvider(AgentPlatformProvider):
                 ) from exc
             if error_code == "AccessDeniedException":
                 raise LogSourceNotDeployedError(
-                    f"{source} is not deployed: the agent role has no read access to its "
-                    "log group (the collector's stack grants it)"
+                    f"{source} is not deployed, or the agent role cannot read the {source} "
+                    "log group: set the agent role on the collector stack"
                 ) from exc
             raise
 

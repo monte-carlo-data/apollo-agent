@@ -214,7 +214,9 @@ class TestAwsPlatformLogSource(TestCase):
         client.start_query.side_effect = _access_denied("StartQuery")
         provider = AwsPlatformProvider()
         with self.assertRaisesRegex(
-            LogSourceNotDeployedError, "^sfdc-run-events is not deployed"
+            LogSourceNotDeployedError,
+            "^sfdc-run-events is not deployed, or the agent role cannot read the "
+            "sfdc-run-events log group: set the agent role on the collector stack$",
         ):
             provider.filter_log_events(
                 pattern=None,
