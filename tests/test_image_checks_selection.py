@@ -178,10 +178,10 @@ def test_every_shipped_stage_gets_the_marker_and_the_env(stage, agent_dir):
 @pytest.mark.parametrize("stage", ["base", "azure"])
 def test_teradata_trim_still_asserts_the_driver_in_full_images(stage):
     body = _stages()[stage]
-    assert 'if [ -d "$TD" ] || [ "$MCD_INTEGRATIONS" = all ]; then' in body
+    # SUBSET is empty for the full lock (canonical: --build-arg MCD_INTEGRATIONS=ALL is full too)
+    assert 'if [ -d "$TD" ] || [ -z "$SUBSET" ]; then' in body
     assert "test -f $TD/teradatasql.so" in body
-    # the ARG must be in scope for the install RUN
-    assert body.index("ARG MCD_INTEGRATIONS") < body.index("TD=")
+    assert body.index("SUBSET=1") < body.index("TD=")
 
 
 def test_images_install_the_selection_stage_requirements_only():
@@ -725,3 +725,241 @@ def test_providers_skip_distributions_without_a_name(tmp_path, monkeypatch):
     )
     spec = importlib.util.spec_from_file_location("mod", module_file)
     assert in_image._providers(spec) == ["pkg"]
+
+
+# -- review round 3: host Python, independent expectations, --list, make, Dockerfile ----------
+
+
+def _old_python():
+    """A Python older than 3.11 on this host, to run the scripts under (macOS ships 3.9)."""
+    for candidate in ("/usr/bin/python3", "python3.9", "python3.10"):
+        path = shutil.which(candidate)
+        if not path:
+            continue
+        version = subprocess.run(
+            [path, "-c", "import sys; print(sys.version_info >= (3, 11))"],
+            capture_output=True,
+            text=True,
+        )
+        if version.returncode == 0 and version.stdout.strip() == "False":
+            return path
+    return None
+
+
+def test_check_image_requires_python_3_11():
+    with pytest.raises(
+        SystemExit, match=r"needs Python 3\.11 or newer \(this is 3\.9\.6\)"
+    ):
+        check_image.require_python((3, 9, 6, "final", 0))
+    check_image.require_python((3, 11, 0, "final", 0))
+
+
+@pytest.mark.parametrize(
+    "script, args",
+    [
+        (ROOT / "scripts" / "image_checks" / "check_image.py", ["--target", "generic"]),
+        (SELECT_SCRIPT, ["snowflake", "--out", "/nonexistent"]),
+    ],
+    ids=["check_image", "select_integrations"],
+)
+def test_host_scripts_fail_at_start_on_an_old_python(script, args):
+    """One clear line, not a traceback and not a silently weaker check."""
+    python = _old_python()
+    if python is None:
+        pytest.skip("no Python older than 3.11 on this host")
+    result = subprocess.run(
+        [python, str(script), *args], capture_output=True, text=True
+    )
+    assert result.returncode != 0
+    lines = result.stderr.strip().splitlines()
+    assert len(lines) == 1, result.stderr
+    assert "needs Python 3.11 or newer" in lines[0]
+
+
+def test_a_present_module_without_the_lock_says_the_lock_was_not_read(monkeypatch):
+    monkeypatch.setattr(check_image, "selection_packages", lambda selection: None)
+    imports = {
+        "imports": [],
+        "probes": [],
+        "absent": [
+            {
+                "name": "pyarrow.flight",
+                "ok": False,
+                "error": "installed at /var/task/pyarrow/flight.py",
+                "providers": ["pyarrow"],
+            }
+        ],
+    }
+    checker = FakeChecker(
+        _info("databricks", {"exists": True, "content": "databricks"}), imports
+    )
+    checker.check_imports()
+    [failure] = checker.report.failures
+    assert "could not read" in failure.detail
+    assert "do not install" not in failure.detail
+
+
+def test_the_ok_line_names_the_shared_modules(capsys):
+    imports = {
+        "imports": [],
+        "probes": [],
+        "absent": [
+            {
+                "name": "pyarrow.flight",
+                "ok": False,
+                "error": "installed at /var/task/pyarrow/flight.py",
+                "providers": ["pyarrow"],
+            }
+        ],
+    }
+    FakeChecker(
+        _info("databricks", {"exists": True, "content": "databricks"}), imports
+    ).check_imports()
+    assert (
+        "1 shipped by the selection's packages (pyarrow.flight)"
+        in capsys.readouterr().out
+    )
+
+
+# Written by hand, not computed with select(): which distribution provides some left-out
+# driver modules, and whether a selection's locked subset installs it.
+INDEPENDENT_PROVIDERS = {
+    "pyarrow.flight": "pyarrow",
+    "snowflake.connector": "snowflake-connector-python",
+    "pyodbc": "pyodbc",
+    "oracledb": "oracledb",
+    "psycopg2": "psycopg2-binary",
+}
+INDEPENDENT_TOLERATED = {
+    ("databricks",): {"pyarrow.flight"},
+    ("salesforce-data-cloud",): {"pyarrow.flight"},
+    ("snowflake",): set(),
+    ("postgres",): set(),
+    ("sql-server",): set(),
+    ("databricks", "dremio"): set(),  # dremio is selected: nothing of it is "left out"
+}
+
+
+@pytest.mark.parametrize("selection", INDEPENDENT_TOLERATED, ids=",".join)
+def test_tolerated_modules_match_a_hand_written_expectation(selection):
+    shipped = check_image.selection_packages(list(selection))
+    if shipped is None:
+        pytest.skip("select_requirements.py needs tomllib")
+    plan = check_image.import_plan(list(selection), INTEGRATIONS, ())
+    tolerated = {
+        module
+        for module, provider in INDEPENDENT_PROVIDERS.items()
+        if module in plan.absent
+        and check_image.judge_absent(
+            {"name": module, "ok": False, "providers": [provider]}, shipped
+        )
+        == "shipped"
+    }
+    assert tolerated == INDEPENDENT_TOLERATED[selection]
+
+
+def test_only_pyarrow_flight_is_ever_tolerated_with_the_real_providers():
+    """Across every single selection, with the providers this environment reports."""
+    providers = _installed_driver_providers()
+    if providers is None:
+        pytest.skip("the agent's drivers are not installed here")
+    tolerated = set()
+    for name in INTEGRATIONS:
+        shipped = _shipped([name])
+        for module in check_image.import_plan([name], INTEGRATIONS, ()).absent:
+            item = {"name": module, "ok": False, "providers": providers[module]}
+            if check_image.judge_absent(item, shipped) == "shipped":
+                tolerated.add((module, tuple(providers[module])))
+    assert tolerated == {("pyarrow.flight", ("pyarrow",))}
+
+
+def test_list_prints_the_manifest_names():
+    result = subprocess.run(
+        [sys.executable, str(SELECT_SCRIPT), "--list"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == KNOWN
+
+
+def test_make_image_check_with_image_checks_that_tag_without_building():
+    out = subprocess.run(
+        ["make", "-n", "image-check", "TARGET=lambda", "IMAGE=my-agent:lambda"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={k: v for k, v in os.environ.items() if k not in ("IMAGE", "MAKEFLAGS")},
+    ).stdout
+    assert "docker" not in out.split("check_image.py")[0]
+    assert "--image my-agent:lambda" in out
+
+
+def _make_dry_run_text(*args, env=None):
+    base = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("IMAGE", "MCD_INTEGRATIONS", "MAKEFLAGS")
+    }
+    return subprocess.run(
+        ["make", "-n", *args],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**base, **(env or {})},
+    ).stdout
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+def test_make_image_check_builds_under_a_tag_of_its_own():
+    """Two runs on one Docker daemon don't overwrite each other's image; the check runs on the
+    image the same run built."""
+    first = _make_dry_run_text("image-check")
+    second = _make_dry_run_text("image-check")
+    [tag] = re.findall(r"--tag (\S+)", first)
+    assert tag != "apollo-check:generic"
+    assert re.findall(r"--tag (\S+)", second) != [tag]
+    assert f"--image {tag} " in first
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+def test_make_e_does_not_let_the_environment_select():
+    out = _make_dry_run_text(
+        "-e", "image-check", env={"MCD_INTEGRATIONS": "snowflake", "IMAGE": "x:y"}
+    )
+    assert re.findall(r'MCD_INTEGRATIONS="([^"]*)"', out) == ["all"]
+    assert "--image x:y" not in out
+
+
+def test_a_selection_installs_without_resolving_and_runs_pip_check():
+    """A subset missing a dependency must fail the build, not pull it unpinned from the index."""
+    installs = [
+        line for line in DOCKERFILE.splitlines() if "${SUBSET:+--no-deps}" in line
+    ]
+    assert len(installs) == 3, installs  # base, lambda-builder, azure
+    assert DOCKERFILE.count("pip check") >= 3
+    assert DOCKERFILE.count(SUBSET_DETECT) == 3
+    assert (
+        '[ "$MCD_INTEGRATIONS" = all ]' not in DOCKERFILE
+    )  # canonical, not the raw argument
+
+
+SUBSET_DETECT = "grep -q '^# Locked requirements for MCD_INTEGRATIONS='"
+
+
+def test_the_subset_header_the_dockerfile_detects_is_what_select_requirements_writes(
+    tmp_path,
+):
+    select_integrations.write_outputs(
+        ["snowflake"], ROOT / "requirements.txt", tmp_path
+    )
+    first = (tmp_path / "requirements.txt").read_text().splitlines()[0]
+    assert first.startswith("# Locked requirements for MCD_INTEGRATIONS=")
+    select_integrations.write_outputs(None, ROOT / "requirements.txt", tmp_path / "all")
+    assert (
+        not (tmp_path / "all" / "requirements.txt")
+        .read_text()
+        .startswith("# Locked requirements")
+    )

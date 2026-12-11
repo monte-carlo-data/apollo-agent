@@ -206,9 +206,14 @@ ARG MCD_INTEGRATIONS
 # - Secret scanners flag the public test keys in pycryptodome's self-tests as HIGH
 #   "private key" findings, and pandas'/impyla's test URLs and tokens as
 #   credentials. None of these suites run here.
+# - A selection's subset (scripts/select_integrations.py; its first line names the selection)
+#   installs with --no-deps and is checked with `pip check`: a subset missing a dependency fails
+#   the build instead of pulling it unpinned from the index. The full lock installs as before.
 RUN python -m venv $VENV_DIR \
     && . $VENV_DIR/bin/activate \
-    && pip install --no-cache-dir -r requirements.txt \
+    && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir ${SUBSET:+--no-deps} -r requirements.txt \
+    && if [ -n "$SUBSET" ]; then pip check --disable-pip-version-check; fi \
     && pip install --no-cache-dir -U pip setuptools \
     && ls -d $VENV_DIR/lib/python*/site-packages/setuptools/_vendor/platformdirs-*.dist-info \
     && rm -rf $VENV_DIR/lib/python*/site-packages/pip/_vendor/bom.cdx.json \
@@ -225,7 +230,7 @@ RUN python -m venv $VENV_DIR \
     # flag the vendored Go modules in every copy, so keep only the native ones. An image
     # built without Teradata (MCD_INTEGRATIONS) has no driver to trim; a full one must have it.
     && TD=$(echo $VENV_DIR/lib/python*/site-packages/teradatasql) \
-    && if [ -d "$TD" ] || [ "$MCD_INTEGRATIONS" = all ]; then \
+    && if [ -d "$TD" ] || [ -z "$SUBSET" ]; then \
          rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
          && if [ "$(uname -m)" = x86_64 ]; then \
               rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi; fi
@@ -289,9 +294,13 @@ RUN dnf install -y libxcrypt-compat
 # requirements.txt or the selection's subset, see the base stage.
 COPY --from=integration-selection /out/requirements.txt ./
 COPY requirements-lambda.txt ./
-RUN pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" \
+# A selection's subset: --no-deps and `pip check`, see the base stage.
+RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" ${SUBSET:+--no-deps} \
     -r requirements.txt \
     -r requirements-lambda.txt \
+    && if [ -n "$SUBSET" ]; then \
+         PYTHONPATH="${LAMBDA_TASK_ROOT}" pip check --disable-pip-version-check; fi \
     # Bundled test suites with fake keys and credentials, see the base stage.
     && rm -rf "${LAMBDA_TASK_ROOT}/Crypto/SelfTest" "${LAMBDA_TASK_ROOT}/pandas/tests" \
               "${LAMBDA_TASK_ROOT}/impala/tests"
@@ -564,9 +573,18 @@ ARG MCD_INTEGRATIONS
 # protobuf and the worker's bundled protobuf co-load and SIGSEGV the worker on py3.13+.
 # No setuptools/pkg_resources needed here (opentelemetry moved off it; remaining users
 # guard the import) — except for distutils, installed separately below.
-RUN pip install --no-cache-dir \
+# A selection's subset: --no-deps and `pip check`, see the base stage.
+RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' /requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir ${SUBSET:+--no-deps} \
     --target=/home/site/wwwroot/.python_packages/lib/site-packages \
     -r /requirements.txt -r /requirements-azure.txt \
+    # `pip check` from a throwaway venv that sees only pip and these packages: the base image's
+    # own Python has packages with unmet requirements of its own (viztracer -> objprint).
+    && if [ -n "$SUBSET" ]; then \
+         python -m venv /tmp/pip-check \
+         && PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages \
+            /tmp/pip-check/bin/python -m pip check --disable-pip-version-check \
+         && rm -rf /tmp/pip-check; fi \
     && chown -R mcdagent:mcdagent /home/site/wwwroot/.python_packages \
     # Drop the SBOM the azure-functions-durable wheel bundles at the site-packages
     # root: it lists stale versions that aren't installed, tripping scout false positives.
@@ -577,7 +595,7 @@ RUN pip install --no-cache-dir \
               /home/site/wwwroot/.python_packages/lib/site-packages/impala/tests \
     # The Teradata driver ships its Go library for every OS/CPU; see the base stage.
     && TD=/home/site/wwwroot/.python_packages/lib/site-packages/teradatasql \
-    && if [ -d "$TD" ] || [ "$MCD_INTEGRATIONS" = all ]; then \
+    && if [ -d "$TD" ] || [ -z "$SUBSET" ]; then \
          rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
          && if [ "$(uname -m)" = x86_64 ]; then \
               rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi; fi
