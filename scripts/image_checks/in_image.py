@@ -11,6 +11,7 @@ else on stdout (log lines from imported modules) is ignored by the caller.
 import concurrent.futures
 import glob
 import importlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -172,6 +173,32 @@ def _locate(module: str) -> tuple[Any, str | None]:
         return None, _error_text(exc)
 
 
+_FILE_OWNERS: dict[str, set[str]] | None = None
+
+
+def _file_owners() -> dict[str, set[str]]:
+    """Installed file (real path) -> the distributions that list it; built once per probe."""
+    global _FILE_OWNERS
+    if _FILE_OWNERS is None:
+        owners: dict[str, set[str]] = {}
+        for dist in importlib.metadata.distributions():
+            name = dist.metadata["Name"]
+            if not name:  # broken metadata: it can't be matched against the lock anyway
+                continue
+            for file in dist.files or ():
+                path = os.path.realpath(str(dist.locate_file(file)))
+                owners.setdefault(path, set()).add(name)
+        _FILE_OWNERS = owners
+    return _FILE_OWNERS
+
+
+def _providers(spec: Any) -> list[str]:
+    """The distributions whose installed files include ``spec``'s module file."""
+    if not spec.origin or not os.path.exists(spec.origin):
+        return []
+    return sorted(_file_owners().get(os.path.realpath(spec.origin), ()))
+
+
 def _import(module: str) -> dict[str, Any]:
     try:
         importlib.import_module(module)
@@ -199,9 +226,18 @@ def run_imports(request: dict[str, Any]) -> dict[str, Any]:
         elif spec is None:
             absent.append({"name": module, "ok": True})
         else:
-            absent.append(
-                {"name": module, "ok": False, "error": f"installed at {spec.origin}"}
-            )
+            # Present. The caller decides whether a selected integration's package ships it
+            # (pyarrow.flight with pyarrow); then it must also import.
+            item = {
+                "name": module,
+                "ok": False,
+                "error": f"installed at {spec.origin}",
+                "providers": _providers(spec),
+            }
+            imported = _import(module)
+            if not imported["ok"]:
+                item["import_error"] = imported["error"]
+            absent.append(item)
     probes = []
     for name in request.get("probes", []):
         try:

@@ -23,8 +23,10 @@ absent for the others. An image built with ``all`` must have every one of them.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -327,6 +329,64 @@ def parse_result(stdout: str) -> dict[str, Any] | None:
         if line.startswith(RESULT_MARKER):
             return json.loads(line[len(RESULT_MARKER) :])
     return None
+
+
+def normalize(name: str) -> str:
+    """PEP 503 distribution name."""
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def load_select_requirements() -> Any:
+    """scripts/select_requirements.py of this checkout, or None when it can't be loaded (the
+    checks copied elsewhere, or a host Python without tomllib)."""
+    path = HERE.parents[1] / "scripts" / "select_requirements.py"
+    if not path.exists():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_image_check_select", path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    except Exception:  # an older host Python: fall back to the strict check
+        return None
+
+
+def selection_packages(selection: list[str]) -> set[str] | None:
+    """Normalized names of the packages the selection's locked subset installs (the same
+    subset the build installs, from this checkout's requirements.txt); None if unknown.
+
+    The lock is the checkout's, so check an image from the checkout it was built from: another
+    version's lock may give the selection other packages.
+    """
+    select_requirements = load_select_requirements()
+    lock = HERE.parents[1] / "requirements.txt"
+    if select_requirements is None or not lock.exists():
+        return None
+    try:
+        packages = select_requirements.parse_lock(lock.read_text())
+        selected = select_requirements.select(packages, selection)
+    except Exception:  # an unreadable lock: fall back to the strict check
+        return None
+    return {normalize(p.name) for p in selected}
+
+
+def judge_absent(item: dict[str, Any], shipped: set[str] | None) -> str:
+    """``absent``, ``shipped`` (present, but every distribution providing it is one the
+    selection installs, e.g. dremio's pyarrow.flight in a databricks image, which needs
+    pyarrow) or ``present`` (a failure)."""
+    if item["ok"]:
+        return "absent"
+    providers = item.get("providers") or []
+    if (
+        shipped is not None
+        and providers
+        and all(normalize(p) in shipped for p in providers)
+    ):
+        return "shipped"
+    return "present"
 
 
 def parse_selection(value: str | None, known: list[str] | None) -> list[str] | None:
@@ -647,13 +707,24 @@ class Checker:
         for item in result["probes"]:
             if not item["ok"]:
                 self.report.fail(f"{item['name']} failed to load", item["error"])
+        shipped = selection_packages(selection) if selection is not None else None
+        shared = 0
         for item in result.get("absent", []):
-            if not item["ok"]:
+            verdict = judge_absent(item, shipped)
+            if verdict == "shipped":
+                shared += 1
+                if item.get("import_error"):
+                    self.report.fail(
+                        f"{item['name']} import failed", item["import_error"]
+                    )
+            elif verdict == "present":
                 owner = plan.absent.get(item["name"], "?")
+                providers = ", ".join(item.get("providers") or []) or "unknown package"
                 self.report.fail(
                     f"{item['name']} ({owner}) is not absent although"
                     f" {SELECTION_ENV}={raw} leaves {owner} out",
-                    item["error"],
+                    f"{item['error']} (from {providers}, which the selection's locked"
+                    " requirements do not install)",
                 )
         checked = [i for i in result["imports"] if not i.get("skipped")]
         passed = sum(i["ok"] for i in checked + result["probes"])
@@ -665,6 +736,12 @@ class Checker:
                 f"{SELECTION_ENV}={raw}: {message} ({skipped} not shipped),"
                 f" {gone}/{len(plan.absent)} driver modules of the other integrations absent"
             )
+            if shared:
+                message += f", {shared} shipped by the selection's packages"
+            if shipped is None:
+                message += (
+                    " (requirements.txt not available: shared modules not allowed)"
+                )
         self.report.ok(message)
 
     def check_ldd(self) -> None:

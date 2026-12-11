@@ -39,7 +39,11 @@ publish-docs: generate-docs
 # make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 IMAGE_TARGETS=generic cloudrun lambda azure
 TARGET?=generic
-MCD_INTEGRATIONS?=all
+# Only a value given on make's command line selects: an MCD_INTEGRATIONS exported in the shell
+# (the agent's run-time variable) must not turn the full checks into slim ones.
+ifneq ($(origin MCD_INTEGRATIONS),command line)
+MCD_INTEGRATIONS:=all
+endif
 image-check:
 	docker buildx build --platform linux/amd64 --target $(TARGET) \
 		--build-arg code_version=0.0.0-local --build-arg build_number=0 \

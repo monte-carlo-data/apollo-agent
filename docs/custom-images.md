@@ -15,9 +15,25 @@ docker build --platform linux/amd64 --target lambda \
 `MCD_INTEGRATIONS` takes a comma-separated list of integration names: the
 `[integrations.<name>]` tables of `apollo/integrations/integrations.toml`, the same names the
 agent's `MCD_INTEGRATIONS` environment variable takes (see [integrations.md](integrations.md)).
-For example `snowflake`, `bigquery`, `databricks`, `postgres` (Postgres and Redshift),
-`sql-server` (SQL Server, Azure SQL, Fabric), `looker`, `tableau`. Names are case-insensitive.
-The default, `all`, builds the full image, exactly as without the argument.
+For example `snowflake`, `bigquery`, `databricks`, `postgres`, `sql-server`, `looker`,
+`tableau`. Names are case-insensitive.
+
+Some names cover more than one connection type, and some products have two names:
+
+- `postgres` serves Postgres and Redshift connections; there is no separate `redshift`.
+- `databricks` serves both Databricks connection types (SQL warehouse and REST); there is no
+  separate `databricks-rest`.
+- `sql-server` serves SQL Server, Azure SQL and Fabric connections.
+- `looker` serves the Looker API connection. `looker-git` serves the Git connection Monte Carlo
+  uses to read a Looker project's LookML from its repository. Neither needs the other to work:
+  select `looker` alone if you only connect Looker's API, and add `looker-git` if you also
+  connect the project's Git repository.
+- `salesforce-crm` (Salesforce CRM) and `salesforce-data-cloud` (Salesforce Data Cloud) are
+  separate integrations with separate packages; select the ones you connect.
+
+The default, `all`, builds the full image: the same packages and files as without the
+argument. Its environment sets `MCD_INTEGRATIONS=all`, which the agent treats like an unset
+variable: it serves every integration.
 
 ## Targets
 
@@ -48,13 +64,16 @@ agent report its version (the defaults are `local` and `0`).
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
-- A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent
-  reports a custom build in its health response and refuses remote upgrades: an upgrade would
-  replace your image with a full one. To upgrade, build a new image from the new agent version
-  and redeploy it.
+- A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent's
+  health response reports `platform_info.custom_build: true` and the integrations
+  (`platform_info.custom_build_integrations`), and the agent refuses every remote update
+  request (new image, new parameters, restart) with `RemoteUpgradeNotSupportedError`, whatever
+  `MCD_AGENT_IS_REMOTE_UPGRADABLE` says: an upgrade would replace your image with a full one.
+  To upgrade, build a new image from the new agent version and redeploy it
+  ([integrations.md](integrations.md#custom-images-and-remote-upgrades)).
 
-An image built with `all` has neither the marker nor a selection, and behaves like the images
-Monte Carlo publishes.
+An image built with `all` has no marker, its environment says `MCD_INTEGRATIONS=all`, and it
+behaves like the images Monte Carlo publishes.
 
 ## System packages
 
@@ -128,10 +147,11 @@ select_integrations: MCD_INTEGRATIONS='snowflak': unknown integration(s): snowfl
 
 With Docker and Python 3 on the build host, `make image-check` builds a target and runs the
 same image contract checks the agent's CI runs ([image-contract-tests.md](image-contract-tests.md)):
-the selected integrations' drivers import, the others are absent, the selected integrations'
-system packages are there and work (the ODBC driver loads, `kinit` runs, `orapki` creates a
-wallet, Oracle thick mode starts) and the others' are absent, every native library resolves,
-the marker matches, the entrypoint answers health.
+the selected integrations' drivers import, the others are absent (except modules of a package
+the selection itself needs), the selected integrations' system packages are there and work (the
+ODBC driver loads, `kinit` runs, `orapki` creates a wallet, Oracle thick mode starts, `ssh`
+runs) and the others' are absent, every native library resolves, the marker matches, the
+entrypoint answers health.
 
 ```shell
 make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
