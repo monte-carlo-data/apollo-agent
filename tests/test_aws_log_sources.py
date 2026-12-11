@@ -34,6 +34,18 @@ def _not_found(operation: str) -> ClientError:
     )
 
 
+def _access_denied(operation: str) -> ClientError:
+    return ClientError(
+        {
+            "Error": {
+                "Code": "AccessDeniedException",
+                "Message": "not authorized to perform this action",
+            }
+        },
+        operation,
+    )
+
+
 class TestLogSourceResolution(TestCase):
     def test_validate_defaults_to_agent(self):
         self.assertEqual("agent", validate_log_source(None))
@@ -192,6 +204,42 @@ class TestAwsPlatformLogSource(TestCase):
                 end_time_str=None,
                 limit=5,
                 source="sfdc-run-events",
+            )
+
+    def test_sfdc_access_denied_is_clear_error(self, mock_boto_client):
+        # No collector stack means no read policy on the agent role, so CloudWatch
+        # answers AccessDenied rather than ResourceNotFound.
+        client = self._client(mock_boto_client)
+        client.filter_log_events.side_effect = _access_denied("FilterLogEvents")
+        client.start_query.side_effect = _access_denied("StartQuery")
+        provider = AwsPlatformProvider()
+        with self.assertRaisesRegex(
+            LogSourceNotDeployedError, "^sfdc-run-events is not deployed"
+        ):
+            provider.filter_log_events(
+                pattern=None,
+                start_time_str=None,
+                end_time_str=None,
+                limit=10,
+                source="sfdc-run-events",
+            )
+        with self.assertRaisesRegex(
+            LogSourceNotDeployedError, "^sfdc-run-events is not deployed"
+        ):
+            provider.start_logs_query(
+                query="q",
+                start_time_str=None,
+                end_time_str=None,
+                limit=10,
+                source="sfdc-run-events",
+            )
+
+    def test_default_access_denied_error_unchanged(self, mock_boto_client):
+        client = self._client(mock_boto_client)
+        client.filter_log_events.side_effect = _access_denied("FilterLogEvents")
+        with self.assertRaises(ClientError):
+            AwsPlatformProvider().filter_log_events(
+                pattern=None, start_time_str=None, end_time_str=None, limit=10
             )
 
     def test_default_missing_group_error_unchanged(self, mock_boto_client):

@@ -210,22 +210,29 @@ class AwsPlatformProvider(AgentPlatformProvider):
         return resolve_log_group(source, log_group_id)
 
     @staticmethod
-    def _call_logs_api(source: str, method: Callable[..., Dict], **kwargs: Any) -> Dict:
+    def _call_logs_api(
+        source: str, method: Callable[..., dict[str, Any]], **kwargs: Any
+    ) -> dict[str, Any]:
         """
-        Calls a CloudWatch Logs API method; for a source other than the agent's own logs, a
-        missing log group raises ``LogSourceNotDeployedError`` instead of the AWS error.
+        Calls a CloudWatch Logs API method. For a source other than the agent's own logs, a
+        missing log group, or one the agent role has no read access to (the collector's stack
+        grants it), raises ``LogSourceNotDeployedError`` instead of the AWS error.
         """
         try:
             return method(**kwargs)
         except ClientError as exc:
+            if source == AWS_LOG_SOURCE_AGENT:
+                raise
             error_code = exc.response.get("Error", {}).get("Code")
-            if (
-                source != AWS_LOG_SOURCE_AGENT
-                and error_code == "ResourceNotFoundException"
-            ):
+            if error_code == "ResourceNotFoundException":
                 raise LogSourceNotDeployedError(
                     f"{source} is not deployed: its log group was not found in the "
                     "agent's account and region"
+                ) from exc
+            if error_code == "AccessDeniedException":
+                raise LogSourceNotDeployedError(
+                    f"{source} is not deployed: the agent role has no read access to its "
+                    "log group (the collector's stack grants it)"
                 ) from exc
             raise
 
