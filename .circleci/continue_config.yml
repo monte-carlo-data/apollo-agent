@@ -224,13 +224,15 @@ jobs:
             . .venv/bin/activate
             black --check .
             pyright
-      # Needs the agent's dependencies installed (it maps each integration's driver modules
+      # Needs the agent's dependencies installed (they map each integration's driver modules
       # to their distributions), and the requirements/ files the Docker test images don't copy.
+      # test_image_checks_selection.py also runs in the bare venv below; here its tests that
+      # need every driver installed run too.
       - run:
           name: Run requirements layout tests
           command: |
             . .venv/bin/activate
-            python -m pytest -p no:cacheprovider tests/test_requirements.py
+            python -m pytest -p no:cacheprovider tests/test_requirements.py tests/test_image_checks_selection.py
       # The `tests` Docker stages don't copy scripts/ or the .in files, so the CI scripts' tests
       # run here, in a bare venv with only pytest (+ boto3 for scripts/layer3/agent_lease.py):
       # the other scripts must work with the stdlib alone.

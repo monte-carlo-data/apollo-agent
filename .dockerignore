@@ -1,1 +1,3 @@
 apollo/interfaces/azure/local.settings.json
+# A local custom build marker must never reach an image: the build writes it (Dockerfile).
+apollo/agent/custom_build

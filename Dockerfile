@@ -15,6 +15,15 @@ ARG ORACLE_IC_URL=https://download.oracle.com/otn_software/linux/instantclient/2
 # are not published at the Instant Client version, so they are pinned separately.
 ARG ORACLE_PKI_VERSION=23.8.0.25.04
 ARG ORACLE_OSDT_VERSION=21.11.0.0
+
+# MCD_INTEGRATIONS: the integrations whose Python packages an image ships. `all` (the
+# default) builds the full image. A comma-separated list of integration names from
+# apollo/integrations/integrations.toml (e.g. `snowflake,postgres`) builds a custom image
+# with core plus those integrations only, at the versions pinned in requirements.txt. Such an
+# image refuses the other integrations' connections and remote upgrades. System packages
+# (ODBC driver, Oracle Instant Client, kinit) are installed either way. See
+# docs/custom-images.md.
+ARG MCD_INTEGRATIONS=all
 FROM amazoncorretto:21-al2023 AS oracle-pki-builder
 ARG ORACLE_PKI_VERSION
 ARG ORACLE_OSDT_VERSION
@@ -32,6 +41,20 @@ RUN dnf install -y binutils \
 # system-base is amd64-only.
 FROM scratch AS oracle-pki
 COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
+
+# integration-selection — validates MCD_INTEGRATIONS (an empty value or an unknown name
+# fails the build here) and writes what the image stages copy, under /out:
+#   requirements.txt  requirements.txt itself for `all`; for a selection, its locked subset
+#                     for core plus those integrations (scripts/select_requirements.py)
+#   marker/           empty for `all`; for a selection, `custom_build` with the canonical
+#                     names, copied into apollo/agent/ (the agent's custom build marker)
+# Nothing from this stage ships except those files.
+FROM python:3.13.18-slim AS integration-selection
+ARG MCD_INTEGRATIONS
+COPY requirements.txt /src/requirements.txt
+COPY apollo/integrations/integrations.toml /src/apollo/integrations/integrations.toml
+COPY scripts/select_requirements.py scripts/select_integrations.py /src/scripts/
+RUN python /src/scripts/select_integrations.py "$MCD_INTEGRATIONS" --out /out
 
 # system-base — system-level dependencies only (apt packages, no venv).
 # Published as `<version>-system-base` so downstream consumers (e.g. hermes-agent)
@@ -165,7 +188,9 @@ RUN groupadd --gid 1000 mcdagent \
 
 USER mcdagent
 
-COPY --chown=mcdagent:mcdagent requirements.txt ./
+# requirements.txt as is for MCD_INTEGRATIONS=all, the selection's subset otherwise.
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/requirements.txt ./
+ARG MCD_INTEGRATIONS
 
 # Everything below runs in one RUN so the deleted files never land in any layer:
 # Scout indexes each layer, not just the final filesystem.
@@ -181,9 +206,14 @@ COPY --chown=mcdagent:mcdagent requirements.txt ./
 # - Secret scanners flag the public test keys in pycryptodome's self-tests as HIGH
 #   "private key" findings, and pandas'/impyla's test URLs and tokens as
 #   credentials. None of these suites run here.
+# - A selection's subset (scripts/select_integrations.py; its first line names the selection)
+#   installs with --no-deps and is checked with `pip check`: a subset missing a dependency fails
+#   the build instead of pulling it unpinned from the index. The full lock installs as before.
 RUN python -m venv $VENV_DIR \
     && . $VENV_DIR/bin/activate \
-    && pip install --no-cache-dir -r requirements.txt \
+    && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir ${SUBSET:+--no-deps} -r requirements.txt \
+    && if [ -n "$SUBSET" ]; then pip check --disable-pip-version-check; fi \
     && pip install --no-cache-dir -U pip setuptools \
     && ls -d $VENV_DIR/lib/python*/site-packages/setuptools/_vendor/platformdirs-*.dist-info \
     && rm -rf $VENV_DIR/lib/python*/site-packages/pip/_vendor/bom.cdx.json \
@@ -197,14 +227,20 @@ RUN python -m venv $VENV_DIR \
     # teradatasql bundles its Go driver for every OS/CPU (Windows, macOS, AIX, POWER,
     # 32-bit, ARM) but loads only the one for the running platform: teradatasql.so,
     # or teradatasql.fips.so on FIPS hosts (see teradatasql/__init__.py). Scanners
-    # flag the vendored Go modules in every copy, so keep only the native ones.
+    # flag the vendored Go modules in every copy, so keep only the native ones. An image
+    # built without Teradata (MCD_INTEGRATIONS) has no driver to trim; a full one must have it.
     && TD=$(echo $VENV_DIR/lib/python*/site-packages/teradatasql) \
-    && rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
-    && if [ "$(uname -m)" = x86_64 ]; then \
-         rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi
+    && if [ -d "$TD" ] || [ -z "$SUBSET" ]; then \
+         rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
+         && if [ "$(uname -m)" = x86_64 ]; then \
+              rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi; fi
 
 # copy sources in the last step so we don't install python libraries due to a change in source code
 COPY --chown=mcdagent:mcdagent apollo/ ./apollo
+# The custom build marker, for a selection only (see integration-selection), and the
+# selection itself, which the agent reads at run time to refuse the other integrations.
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ ./apollo/agent/
+ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 
 ARG code_version="local"
 ARG build_number="0"
@@ -255,11 +291,20 @@ RUN dnf install git -y
 # install libxcrypt-compat for IBM DB2 ibm-db package compatibility (requires libcrypt.so.1)
 RUN dnf install -y libxcrypt-compat
 
-COPY requirements.txt ./
+# requirements.txt or the selection's subset, see the base stage.
+COPY --from=integration-selection /out/requirements.txt ./
 COPY requirements-lambda.txt ./
-RUN pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" \
+# A selection's subset: --no-deps and `pip check`, see the base stage.
+RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" ${SUBSET:+--no-deps} \
     -r requirements.txt \
     -r requirements-lambda.txt \
+    # `pip check` from a throwaway venv, so only these packages count (see the azure stage).
+    && if [ -n "$SUBSET" ]; then \
+         python -m venv /tmp/pip-check \
+         && PYTHONPATH="${LAMBDA_TASK_ROOT}" \
+            /tmp/pip-check/bin/python -m pip check --disable-pip-version-check \
+         && rm -rf /tmp/pip-check; fi \
     # Bundled test suites with fake keys and credentials, see the base stage.
     && rm -rf "${LAMBDA_TASK_ROOT}/Crypto/SelfTest" "${LAMBDA_TASK_ROOT}/pandas/tests" \
               "${LAMBDA_TASK_ROOT}/impala/tests"
@@ -352,6 +397,10 @@ RUN dnf clean all && rm -rf /var/cache/yum
 
 COPY --chown=mcdagent:mcdagent apollo "${LAMBDA_TASK_ROOT}/apollo"
 COPY --chown=mcdagent:mcdagent resources/lambda/openssl ${LAMBDA_TASK_ROOT}
+# Custom build marker and selection, see the base stage.
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ "${LAMBDA_TASK_ROOT}/apollo/agent/"
+ARG MCD_INTEGRATIONS
+ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 ARG code_version="local"
 ARG build_number="0"
 RUN echo $code_version,$build_number > ./apollo/agent/version
@@ -366,7 +415,7 @@ CMD [ "apollo.interfaces.lambda_function.handler.lambda_handler" ]
 # `4-python3.14` is Ubuntu 24.04 LTS instead, and Azure Functions supports Python
 # 3.14 (GA, end-of-support October 2030). This is the only apollo stage not on
 # python:3.13-slim; the deps that needed cp314 wheels for it are floored in
-# requirements.in.
+# requirements/*.in.
 FROM mcr.microsoft.com/azure-functions/python:4-python3.14 AS azure
 
 ENV AzureWebJobsScriptRoot=/home/site/wwwroot \
@@ -517,8 +566,10 @@ RUN pkgs=""; \
     && find / -xdev -type f -perm /6000 -exec chmod ug-s {} + \
     && test -z "$(find / -xdev -type f -perm /6000)"
 
-COPY requirements.txt /
+# requirements.txt or the selection's subset, see the base stage.
+COPY --from=integration-selection /out/requirements.txt /
 COPY requirements-azure.txt /
+ARG MCD_INTEGRATIONS
 # Azure Functions host puts BOTH wwwroot (app code) and .python_packages/lib/site-packages (deps) on
 # sys.path — these two roots must stay separate; consolidating them would silently break imports.
 # Install deps into the Functions app-package dir (not system site-packages) so the
@@ -526,9 +577,18 @@ COPY requirements-azure.txt /
 # protobuf and the worker's bundled protobuf co-load and SIGSEGV the worker on py3.13+.
 # No setuptools/pkg_resources needed here (opentelemetry moved off it; remaining users
 # guard the import) — except for distutils, installed separately below.
-RUN pip install --no-cache-dir \
+# A selection's subset: --no-deps and `pip check`, see the base stage.
+RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' /requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir ${SUBSET:+--no-deps} \
     --target=/home/site/wwwroot/.python_packages/lib/site-packages \
     -r /requirements.txt -r /requirements-azure.txt \
+    # `pip check` from a throwaway venv that sees only pip and these packages: the base image's
+    # own Python has packages with unmet requirements of its own (viztracer -> objprint).
+    && if [ -n "$SUBSET" ]; then \
+         python -m venv /tmp/pip-check \
+         && PYTHONPATH=/home/site/wwwroot/.python_packages/lib/site-packages \
+            /tmp/pip-check/bin/python -m pip check --disable-pip-version-check \
+         && rm -rf /tmp/pip-check; fi \
     && chown -R mcdagent:mcdagent /home/site/wwwroot/.python_packages \
     # Drop the SBOM the azure-functions-durable wheel bundles at the site-packages
     # root: it lists stale versions that aren't installed, tripping scout false positives.
@@ -539,9 +599,10 @@ RUN pip install --no-cache-dir \
               /home/site/wwwroot/.python_packages/lib/site-packages/impala/tests \
     # The Teradata driver ships its Go library for every OS/CPU; see the base stage.
     && TD=/home/site/wwwroot/.python_packages/lib/site-packages/teradatasql \
-    && rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
-    && if [ "$(uname -m)" = x86_64 ]; then \
-         rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi
+    && if [ -d "$TD" ] || [ -z "$SUBSET" ]; then \
+         rm -f $TD/*.dll $TD/*.dylib $TD/teradatasql.aix.so $TD/teradatasql.power.so $TD/teradatasql.x86.so \
+         && if [ "$(uname -m)" = x86_64 ]; then \
+              rm -f $TD/teradatasql.arm.so $TD/teradatasql.arm.fips.so && test -f $TD/teradatasql.so; fi; fi
 
 # distutils for lambda-git, whose `git` module (imported by GitCloneClient for Looker
 # view collection) does `from distutils.spawn import find_executable`. distutils left
@@ -585,6 +646,9 @@ COPY --chown=mcdagent:mcdagent apollo /home/site/wwwroot/apollo
 
 # the files under apollo/interfaces/azure like function_app.py must be in the root folder of the app
 COPY --chown=mcdagent:mcdagent apollo/interfaces/azure /home/site/wwwroot
+# Custom build marker and selection, see the base stage.
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ /home/site/wwwroot/apollo/agent/
+ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 
 ARG code_version="local"
 ARG build_number="0"

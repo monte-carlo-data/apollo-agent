@@ -13,6 +13,9 @@ packaging_paths = [
   "Dockerfile",
   ".dockerignore",
   "resources/*",
+  # Run by the image build to pick each image's requirements (Dockerfile MCD_INTEGRATIONS).
+  "scripts/select_integrations.py",
+  "scripts/select_requirements.py",
 ]
 
 # A change to any of these affects every image: all targets and all platforms (fail-open).
@@ -20,6 +23,9 @@ fail_open_paths = [
   "Dockerfile",
   ".dockerignore",
   "resources/*",
+  # Run by the image build to pick each image's requirements (Dockerfile MCD_INTEGRATIONS).
+  "scripts/select_integrations.py",
+  "scripts/select_requirements.py",
 ]
 
 # Image target -> platforms its standing test agent runs on. `aws_proxied` is `generic` with a
