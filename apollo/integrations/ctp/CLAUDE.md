@@ -112,6 +112,25 @@ URL (case-insensitive, no backslashes or dot segments), else it is rejected.
 ignoring case. The DC uses it to drop webhook alerts for another factory without reading the secret.
 It returns a dict because the agent turns a falsy result into `{}`.
 
+**Postgres Azure managed identity** (`postgres` with `auth_type: azure_managed_identity`, YET-4055) —
+the reference for **minting a token at CTP time**. `auth_type` selects the second `oneof_schema`
+variant in `defaults/postgres.py`: no password, and `client_id` is an optional GUID (a user-assigned
+identity; absent or empty means the system-assigned one). The `resolve_azure_managed_identity_token`
+step gets a new Entra ID token with `ManagedIdentityCredential` for the fixed Azure Database for
+PostgreSQL scope (`https://ossrdbms-aad.database.windows.net/.default`) on every pipeline run, never
+cached, and the step's `field_map` puts it in `password`. The token is a credential of the agent
+host's own identity, valid on every server that identity can log in to, so the step only sends it to
+a single hostname under `.postgres.database.azure.com`, `.postgres.database.chinacloudapi.cn` or
+`.postgres.database.usgovcloudapi.net` (a comma-separated libpq host list is rejected), and `sslmode`
+is at least `require` (`verify-ca` / `verify-full` are kept). The host check is needed because
+`require` does not verify the server certificate. Unlike Power BI / ADF, which defer to the proxy
+client, the token is minted at CTP time here: the audience is fixed and known then, and the token
+only has to last for login (psycopg2 connects in the proxy client's constructor and Azure checks the
+token only at login). Power BI / ADF pick the audience per request, and their clients make many
+requests over a long time. Managed identity works only with the default Postgres CTP: a custom
+`ctp_config` replaces its steps, so the token is never fetched and the mapper fails for the missing
+password. The data-collector refuses managed identity on a connection with a custom `ctp_config`.
+
 ## Security note
 
 Jinja2 templates are sandboxed (see `template.py`). Do not use `Environment()` directly —
