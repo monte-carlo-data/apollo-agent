@@ -92,6 +92,21 @@ installs. An image installs core's and those of the listed integrations, and not
 | `libcrypt` | `libcrypt.so.1` | `db2` |
 | `openssh-client` | `ssh` | `looker-git` (SSH clones); the Lambda image has it anyway, as a dependency of `git` there |
 
+What to expect in size: leaving out the system packages of `sql-server` and `oracle` saves
+about 0.44 GB per image (0.48 GB for `lambda`), whatever else the selection has. That is most of
+what a custom image saves: Python packages are a smaller share, so an image with three
+integrations is only a little bigger than one with a single one. Measured on linux/amd64 (GB):
+
+| Target | `all` | `snowflake` | `snowflake,databricks,bigquery` |
+|---|---|---|---|
+| `system-base` | 0.73 | 0.29 | 0.29 |
+| `generic` | 1.76 | 0.47 | 0.87 |
+| `cloudrun` | 1.76 | 0.48 | 0.88 |
+| `lambda` | 2.81 | 1.21 | 1.60 |
+| `azure` | 3.76 | 2.49 | 2.89 |
+
+The `azure` figures include the Azure Functions base image, about 2.4 GB on its own.
+
 Notes:
 
 - Of the integrations, only the Microsoft ODBC driver links the Kerberos (GSSAPI) libraries; no
