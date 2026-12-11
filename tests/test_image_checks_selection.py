@@ -660,3 +660,35 @@ def test_make_image_checks_ignore_an_exported_selection():
     assert _make_dry_run(
         "image-check", "MCD_INTEGRATIONS=postgres", env_value="snowflake"
     ) == ["postgres"]
+
+
+# -- the marker round trip (scripts/select_integrations.py -> apollo/agent/custom_build.py) --
+
+MARKER_ROUND_TRIP = [[name] for name in KNOWN] + [
+    KNOWN,
+    ["Snowflake", " postgres ", "snowflake"],
+    ["looker-git", "looker"],
+]
+
+
+@pytest.mark.parametrize("value", MARKER_ROUND_TRIP, ids=lambda v: ",".join(v)[:60])
+def test_the_agent_reads_the_marker_as_the_built_selection(
+    value, tmp_path, monkeypatch
+):
+    """The marker the build writes is read back by the agent as the same integrations, with no
+    problem reported. Needs the agent's dependencies (run-linter's full venv)."""
+    custom_build = pytest.importorskip("apollo.agent.custom_build")
+    names = select_integrations.canonical_selection(",".join(value), KNOWN)
+    select_integrations.write_outputs(names, ROOT / "requirements.txt", tmp_path)
+    marker = tmp_path / select_integrations.MARKER_DIR / select_integrations.MARKER_NAME
+    monkeypatch.setattr(custom_build, "CUSTOM_BUILD_MARKER_PATH", marker)
+    build = custom_build.get_custom_build()
+    assert build == custom_build.CustomBuild(integrations=tuple(names))
+
+
+def test_a_full_build_has_no_marker_for_the_agent(tmp_path, monkeypatch):
+    custom_build = pytest.importorskip("apollo.agent.custom_build")
+    select_integrations.write_outputs(None, ROOT / "requirements.txt", tmp_path)
+    marker = tmp_path / select_integrations.MARKER_DIR / select_integrations.MARKER_NAME
+    monkeypatch.setattr(custom_build, "CUSTOM_BUILD_MARKER_PATH", marker)
+    assert custom_build.get_custom_build() is None
