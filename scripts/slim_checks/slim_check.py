@@ -574,14 +574,20 @@ def _agent_imports(root: Path) -> set[str]:
     found: set[str] = set()
     for path in (root / "apollo").rglob("*.py"):
         relative = path.relative_to(root).parts
-        if relative[1] in ("integrations", "interfaces") or "__pycache__" in relative:
+        if len(relative) < 3 or relative[1] in ("integrations", "interfaces"):
+            continue
+        if "__pycache__" in relative:
             continue
         if path == root / "apollo" / "agent" / "proxy_client_factory.py":
             continue  # loads each client lazily for its own connection type
+        package = list(relative[:-1])  # the file's package, as dotted parts
         for node in ast.walk(ast.parse(path.read_text(), str(path))):
-            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
-                found.add(node.module)
-                found.update(f"{node.module}.{alias.name}" for alias in node.names)
+            if isinstance(node, ast.ImportFrom):
+                # `from ..integrations.aws import kms_proxy_client`: relative to the package.
+                base = package[: len(package) - node.level + 1] if node.level else []
+                module = ".".join(base + ([node.module] if node.module else []))
+                found.add(module)
+                found.update(f"{module}.{alias.name}" for alias in node.names)
             elif isinstance(node, ast.Import):
                 found.update(alias.name for alias in node.names)
     return {m for m in found if m.startswith("apollo.integrations.")}

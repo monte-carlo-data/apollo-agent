@@ -607,3 +607,46 @@ def test_run_sh_builds_the_wheel_from_a_clean_copy(tmp_path, with_git):
     listing = (venvs / "listing").read_text().split()
     assert "./setup.py" in listing and "./apollo/x.py" in listing  # untracked files too
     assert not [f for f in listing if f.startswith(("./build", "./mcd_agent.egg-info"))]
+
+
+def test_agent_imports_resolve_relative_imports_and_skip_the_factory(tmp_path):
+    _write(tmp_path / "apollo" / "__init__.py", "")  # directly under apollo/: skipped
+    _write(
+        tmp_path / "apollo" / "credentials" / "loader.py",
+        "from ..integrations.aws import kms_proxy_client\n"
+        "from apollo.integrations.db.mysql_proxy_client import MySqlProxyClient\n"
+        "import json\n",
+    )
+    _write(
+        tmp_path / "apollo" / "agent" / "proxy_client_factory.py",
+        "def f():\n    from apollo.integrations.snowflake import snowflake_proxy_client\n",
+    )
+    _write(
+        tmp_path / "apollo" / "integrations" / "x.py", "import apollo.integrations.y\n"
+    )
+    found = slim_check._agent_imports(tmp_path)
+    assert "apollo.integrations.aws.kms_proxy_client" in found
+    assert "apollo.integrations.db.mysql_proxy_client" in found
+    assert not [m for m in found if "snowflake" in m or m == "apollo.integrations.y"]
+
+
+def test_run_sh_copy_skips_deleted_files_and_the_venvs(tmp_path):
+    root = tmp_path / "checkout"
+    _write(root / "setup.py", "")
+    _write(root / "zz_last.py", "")
+    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "add", "setup.py", "zz_last.py"], check=True
+    )
+    (root / "zz_last.py").unlink()  # tracked, deleted, and last in the listing
+    venvs = root / "slim-venvs"
+    _write(venvs / "old" / "junk.py", "")
+    proc = _bash(
+        f'ROOT="{root}"; copy_source "{tmp_path / "src"}"', SLIM_VENVS=str(venvs)
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    copied = sorted(
+        p.relative_to(tmp_path / "src").as_posix()
+        for p in (tmp_path / "src").rglob("*")
+    )
+    assert copied == ["setup.py"]

@@ -40,7 +40,8 @@ copy_source() {
   rm -rf "$dest" && mkdir -p "$dest" || return 1
   if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     (cd "$ROOT" && git ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; do
-      [ -e "$f" ] && printf '%s\0' "$f"
+      case "$ROOT/$f" in "$VENVS"/*) continue ;; esac  # SLIM_VENVS inside the checkout
+      if [ -e "$f" ]; then printf '%s\0' "$f"; fi  # a deleted tracked file is not copied
     done | tar --null -cf - -T -) | tar -xf - -C "$dest"
   else
     cp -R "$ROOT/." "$dest" && rm -rf "$dest/build" "$dest"/*.egg-info
