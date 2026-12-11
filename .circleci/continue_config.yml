@@ -242,11 +242,14 @@ jobs:
       # to their distributions), and the requirements/ files the Docker test images don't copy.
       # test_image_checks_selection.py also runs in the bare venv below; here its tests that
       # need every driver installed run too.
+      # tests/test_packages.py: every code directory under apollo/ ships in the pip package
+      # (needs setup.py, which the Docker test images don't copy, and setuptools).
       - run:
-          name: Run requirements layout tests
+          name: Run requirements layout and package tests
           command: |
             . .venv/bin/activate
-            MCD_REQUIRE_ALL_DRIVERS=1 python -m pytest -p no:cacheprovider tests/test_requirements.py tests/test_image_checks_selection.py
+            MCD_REQUIRE_ALL_DRIVERS=1 python -m pytest -p no:cacheprovider tests/test_requirements.py \
+              tests/test_image_checks_selection.py tests/test_packages.py
       # The `tests` Docker stages don't copy scripts/ or the .in files, so the CI scripts' tests
       # run here, in a bare venv with only pytest (+ boto3 for scripts/layer3/agent_lease.py):
       # the other scripts must work with the stdlib alone.
