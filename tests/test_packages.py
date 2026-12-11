@@ -2,8 +2,8 @@
 
 setup.py lists the packages with setuptools' find_packages, which skips a directory without an
 __init__.py: its modules work from a checkout or an image (the Dockerfile copies apollo/) but
-are missing from `pip install mcd-agent[...]`. Runs in run-linter (the agent's dependencies,
-setuptools among them, are installed there).
+are missing from `pip install mcd-agent[...]`. Runs in run-linter, whose venv installs a pinned
+setuptools for it; setuptools missing is a failure, not a skip.
 
 apollo/interfaces/ is intentionally not packaged: it holds the images' entry points, which the
 Dockerfile copies with the rest of apollo/; it has no __init__.py, so find_packages skips it.
@@ -24,7 +24,8 @@ if not SETUP.is_file():
     # The `tests` Docker stages copy tests/ and apollo/ but not setup.py.
     pytest.skip("setup.py is not in this checkout", allow_module_level=True)
 
-setuptools = pytest.importorskip("setuptools")
+# A plain import: where setup.py is, a missing setuptools must fail the run, not skip.
+import setuptools  # noqa: E402
 
 
 def _find_packages_call() -> ast.Call:

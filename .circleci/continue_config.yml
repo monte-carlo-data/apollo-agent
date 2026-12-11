@@ -232,6 +232,9 @@ jobs:
             . .venv/bin/activate
             pip install --no-cache-dir --upgrade pip
             pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt -r requirements-cloudrun.txt -r requirements-lambda.txt -r requirements-azure.txt
+            # tests/test_packages.py reads setup.py's find_packages. A Python 3.13 venv has no
+            # setuptools, and pip-compile leaves it out of the requirements files: pinned here.
+            pip install --no-cache-dir "setuptools==84.2.1"
       - run:
           name: 'Run black / pyright'
           command: |

@@ -566,6 +566,27 @@ def _named_after(stem: str, own: Ownership) -> str | None:
     return own.names[max(matches, key=len)] if matches else None
 
 
+def _agent_imports(root: Path) -> set[str]:
+    """The apollo.integrations modules that agent code outside apollo/integrations/ imports
+    (apollo/agent/, apollo/credentials/, apollo/common/; not apollo/interfaces/, nor the proxy
+    client factory, which loads each client lazily): a change to one can break every extra,
+    whatever integration owns it."""
+    found: set[str] = set()
+    for path in (root / "apollo").rglob("*.py"):
+        relative = path.relative_to(root).parts
+        if relative[1] in ("integrations", "interfaces") or "__pycache__" in relative:
+            continue
+        if path == root / "apollo" / "agent" / "proxy_client_factory.py":
+            continue  # loads each client lazily for its own connection type
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                found.add(node.module)
+                found.update(f"{node.module}.{alias.name}" for alias in node.names)
+            elif isinstance(node, ast.Import):
+                found.update(alias.name for alias in node.names)
+    return {m for m in found if m.startswith("apollo.integrations.")}
+
+
 def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] | None:
     """Integrations whose extra a change to ``changed`` (repository paths) can break; None for
     all of them. Only client code and tests are narrowed down here; the CI setup decides on
@@ -573,7 +594,8 @@ def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] 
 
     - a module under apollo/integrations/: its owner; else the one owner of the client modules
       in its package (apollo/integrations/databricks/); shared code (apollo/integrations/db/
-      base classes) -> all;
+      base classes), core code (core storage in apollo/integrations/s3/, no integration's
+      client there), a module agent code imports (_agent_imports) and the CTP defaults -> all;
     - a test file: its owners (file_owners); a test helper or fixture -> all;
     - apollo/agent/proxy_client_factory.py and any other agent module the clients can import
       (apollo/**/*.py outside apollo/interfaces/, which slim-core covers) -> all;
@@ -586,12 +608,18 @@ def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] 
             return None
         if path.startswith("apollo/integrations/"):
             module = path.removesuffix(".py").replace("/", ".")
+            package = path.rsplit("/", 1)[0].replace("/", ".") + "."
+            owners = {o for m, o in own.modules.items() if m.startswith(package)}
+            if path.startswith("apollo/integrations/ctp/defaults/"):
+                return None  # the CTP registry loads every default
+            if path.endswith(".py") and module in _agent_imports(root):
+                return None  # also imported by agent code (apollo/agent/, apollo/credentials/)
             owner = _owned_by(module, own.modules) if path.endswith(".py") else None
-            if owner is None and path.endswith(".py"):
+            if owner is None and owners and path.endswith(".py"):
+                # Named after an integration, in a package of integration clients (core
+                # storage, apollo/integrations/s3/, is in none: no name match there).
                 owner = _named_after(Path(path).stem, own)
             if owner is None:
-                package = path.rsplit("/", 1)[0].replace("/", ".") + "."
-                owners = {o for m, o in own.modules.items() if m.startswith(package)}
                 if len(owners) != 1:
                     return None
                 owner = owners.pop()

@@ -30,12 +30,28 @@ test_tools() {
   grep -E '^(pytest|responses|python-box)==' "$ROOT/requirements-dev.txt"
 }
 
-# The agent's wheel, built once: every venv installs it with a different extra.
+# The agent's wheel, built once: every venv installs it with a different extra. Built from a
+# copy of the checkout without build/ and *.egg-info: setuptools reuses a stale build/lib, which
+# would hide a package that lost its __init__.py. With git, the copy is the tracked and the
+# untracked-but-not-ignored files; without it (a copied tree), everything but those two.
 WHEEL=""
+copy_source() {
+  local dest="$1" f
+  rm -rf "$dest" && mkdir -p "$dest" || return 1
+  if git -C "$ROOT" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    (cd "$ROOT" && git ls-files -z -co --exclude-standard | while IFS= read -r -d '' f; do
+      [ -e "$f" ] && printf '%s\0' "$f"
+    done | tar --null -cf - -T -) | tar -xf - -C "$dest"
+  else
+    cp -R "$ROOT/." "$dest" && rm -rf "$dest/build" "$dest"/*.egg-info
+  fi
+}
+
 build_wheel() {
   [ -n "$WHEEL" ] && return 0
   rm -rf "$VENVS/wheel" && mkdir -p "$VENVS/wheel" || return 1
-  (cd "$ROOT" && "$PYTHON" -m pip wheel --quiet --no-deps --wheel-dir "$VENVS/wheel" .) \
+  copy_source "$VENVS/src" || { echo "could not copy $ROOT to $VENVS/src"; return 1; }
+  (cd "$VENVS/src" && "$PYTHON" -m pip wheel --quiet --no-deps --wheel-dir "$VENVS/wheel" .) \
     2>"$VENVS/wheel.log" || {
     cat "$VENVS/wheel.log"
     return 1
