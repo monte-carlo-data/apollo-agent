@@ -497,10 +497,15 @@ def dedicated_owner(path: Path, own: Ownership) -> str | None:
     return owners.pop() if len(owners) == 1 else None
 
 
+# Connector templates and transforms, some of them per integration (resolve_databricks_oauth).
+_CTP = "apollo.integrations.ctp."
+
+
 def _named_in(module: str, own: Ownership) -> set[str]:
-    """Integrations named, as whole ``_``-separated words, in the last part of an agent
-    module no integration owns (``ctp.transforms.resolve_databricks_oauth`` -> databricks).
-    """
+    """Integrations named, as whole ``_``-separated words, in the last part of a CTP module
+    (``ctp.transforms.resolve_databricks_oauth`` -> databricks). Only CTP modules: core code
+    such as ``apollo.integrations.s3.s3_reader_writer`` (storage) names no integration even
+    when a word matches a connection type."""
     words = module.rsplit(".", 1)[-1].split("_")
     found: set[str] = set()
     for name, owner in own.names.items():
@@ -519,7 +524,7 @@ def file_owners(path: Path, own: Ownership) -> set[str]:
         owner = _owned_by(name, own.modules)
         if owner:
             owners.add(owner)
-        elif name.startswith("apollo.integrations."):
+        elif name.startswith(_CTP):
             owners.update(_named_in(name, own))
     dedicated = dedicated_owner(path, own)
     if dedicated:

@@ -328,13 +328,18 @@ def test_test_files_are_those_tied_to_only_this_integration(tmp_path):
         "import slim_fake_alpha_driver\n"
         "from apollo.integrations.ctp.transforms.resolve_beta_two_auth import f\n",
     )
+    # Core code whose name holds a connection type's name ties a file to nothing.
+    _write(
+        tmp_path / "test_storage.py",
+        "import slim_fake_alpha_driver\nimport apollo.integrations.s3.beta_reader_writer\n",
+    )
     _write(tmp_path / "helper.py", "import apollo.integrations.db.alpha_client\n")
 
     def names(integration):
         files = slim_check.test_files(integration, FAKE_OWN, tmp_path)
         return [p.relative_to(tmp_path).as_posix() for p in files]
 
-    assert names(FAKES[0]) == ["test_alpha_thing.py", "test_from.py"]
+    assert names(FAKES[0]) == ["test_alpha_thing.py", "test_from.py", "test_storage.py"]
     assert names(FAKES[1]) == ["sub/test_two.py", "test_beta_two_ctp.py"]
     assert names(FAKES[2]) == ["test_target.py"]
 
