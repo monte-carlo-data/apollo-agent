@@ -66,7 +66,8 @@ def test_slim_relevant_change_runs_both(path):
 @pytest.mark.parametrize(
     "path",
     [
-        "apollo/agent/agent.py",
+        "apollo/interfaces/generic/main.py",  # slim-core imports the entry points
+        "apollo/integrations/db/CLAUDE.md",
         "docs/slim-builds-ci.md",
         "scripts/impact_map.py",
         "tests/test_http_client.py",  # core's http client: no integration's
@@ -85,11 +86,12 @@ def test_other_changes_run_only_slim_core(path):
             [
                 "tests/test_snowflake_client.py",
                 "apollo/integrations/db/oracle_client_config.py",
-                "apollo/agent/agent.py",
+                "docs/x.md",
             ],
             ["oracle", "snowflake"],
         ),
         (["apollo/integrations/db/base_db_proxy_client.py"], None),
+        (["apollo/agent/agent.py"], None),
         (["tests/conftest.py"], None),
     ],
 )

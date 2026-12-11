@@ -84,8 +84,11 @@ When it runs, and for which integrations:
   (`requirements*`, `requirements/`, `setup.py`, the manifest, `Dockerfile`, `.dockerignore`,
   `resources/`, `scripts/select_*.py`, the image checks and the CI setup, `scripts/slim_checks/`,
   the slim tests, `.circleci/`), or when the setup cannot list the changed files (fail-open);
+- every integration, on a feature branch that changes other agent code the clients can import
+  (any `apollo/**/*.py` outside `apollo/integrations/` and `apollo/interfaces/`; slim-core
+  covers the entry points);
 - the integrations a feature branch's client code or tests belong to, when it changes files
-  under `apollo/integrations/` or `tests/` and nothing above (`slim_check.py affected`: a
+  under `apollo/integrations/` or `tests/` and nothing above (Markdown files never count) (`slim_check.py affected`: a
   client module or a helper named after an integration, or a test file, maps to its
   integration; shared code such as `apollo/integrations/db/base_db_proxy_client.py`, the proxy
   client factory or a test helper maps to all of them);

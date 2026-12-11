@@ -126,10 +126,15 @@ def _completed(returncode, stdout="", stderr=""):
             "ModuleNotFoundError: No module named 'apollo'",
         ),
         (
+            _completed(0, "a log line\n"),
+            "slim-check core: the installed package check printed no result: a log line",
+        ),
+        (
             _completed(
                 0,
                 json.dumps(
                     {
+                        "type": "loaded",
                         "agent": str(ROOT / "apollo/agent/agent.py"),
                         "manifest": "/x",
                         "names": 3,
@@ -143,7 +148,12 @@ def _completed(returncode, stdout="", stderr=""):
             _completed(
                 0,
                 json.dumps(
-                    {"agent": "/site/a.py", "manifest": "/site/m.toml", "names": 0}
+                    {
+                        "type": "loaded",
+                        "agent": "/site/a.py",
+                        "manifest": "/site/m.toml",
+                        "names": 0,
+                    }
                 ),
             ),
             "slim-check core: the installed package's manifest lists no integration",
@@ -152,7 +162,12 @@ def _completed(returncode, stdout="", stderr=""):
             _completed(
                 0,
                 json.dumps(
-                    {"agent": "/site/a.py", "manifest": "/site/m.toml", "names": 3}
+                    {
+                        "type": "loaded",
+                        "agent": "/site/a.py",
+                        "manifest": "/site/m.toml",
+                        "names": 3,
+                    }
                 ),
             ),
             None,
@@ -396,7 +411,10 @@ def test_static_client_modules_match_the_factory():
         (["apollo/integrations/db/sql_server_kerberos_env.py"], {"sql-server"}),
         (["tests/test_snowflake_client.py"], {"snowflake"}),
         (["tests/ctp/test_fivetran_ctp.py"], {"fivetran"}),
-        (["tests/test_http_client.py", "apollo/agent/agent.py", "docs/x.md"], set()),
+        (["tests/test_http_client.py", "apollo/interfaces/generic/main.py"], set()),
+        (["docs/x.md", "apollo/integrations/db/CLAUDE.md", "tests/README.md"], set()),
+        (["apollo/agent/agent.py"], None),
+        (["apollo/common/agent/redact.py"], None),
         (["tests/test_deleted_file.py"], set()),
         (
             [
