@@ -107,14 +107,18 @@ run_extra() {
   fi
   # From outside the checkout, so the agent's modules come from the installed wheel. Not in a
   # subshell: check() records the failures in this shell's FAILURES.
-  cd "$VENVS" || return
+  if ! cd "$VENVS"; then
+    record "slim-check $name: cannot change to $VENVS to run the check outside the checkout"
+    return
+  fi
   check "$py" "$CHECK" extra "$name"
   cd "$ROOT" || return
-  if ! tests=$("$py" "$CHECK" tests "$name" 2>&1); then
+  if ! tests=$("$py" "$CHECK" tests "$name" 2>"$VENVS/tests.err"); then
     if [[ "$tests" == *"slim-check $name: "* ]]; then
       record "$(grep -m1 "^slim-check $name: " <<< "$tests")"
     else
       echo "$tests"
+      cat "$VENVS/tests.err"
       record "slim-check $name: could not list its unit tests (see above)"
     fi
   elif [ -n "$tests" ]; then

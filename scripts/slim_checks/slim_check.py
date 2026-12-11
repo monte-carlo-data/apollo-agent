@@ -195,7 +195,7 @@ def check_core(
 _LOAD_INSTALLED = """
 import json, tomllib
 from apollo.agent import agent, integrations
-print(json.dumps({"agent": agent.__file__, "manifest": str(integrations.MANIFEST_PATH),
+print(json.dumps({"type": "loaded", "agent": agent.__file__, "manifest": str(integrations.MANIFEST_PATH),
                   "names": len(tomllib.loads(integrations.MANIFEST_PATH.read_text())["integrations"])}))
 """
 
@@ -221,7 +221,10 @@ def check_installed_package(python: str = sys.executable) -> list[str]:
                 f"the installed package does not load apollo.agent.agent: {tail}",
             )
         ]
-    loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+    loaded = _last_json_line(proc.stdout)
+    if loaded is None or not {"agent", "manifest", "names"} <= set(loaded):
+        tail = (proc.stdout.strip().splitlines() or ["(no output)"])[-1]
+        return [fail("core", f"the installed package check printed no result: {tail}")]
     for what in ("agent", "manifest"):
         path = Path(loaded[what]).resolve()
         if ROOT in path.parents:
@@ -567,9 +570,13 @@ def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] 
       in its package (apollo/integrations/databricks/); shared code (apollo/integrations/db/
       base classes) -> all;
     - a test file: its owners (file_owners); a test helper or fixture -> all;
-    - apollo/agent/proxy_client_factory.py -> all; anything else: none."""
+    - apollo/agent/proxy_client_factory.py and any other agent module the clients can import
+      (apollo/**/*.py outside apollo/interfaces/, which slim-core covers) -> all;
+    - Markdown files and anything else: none."""
     result: set[str] = set()
     for path in changed:
+        if path.endswith(".md"):
+            continue
         if path == "apollo/agent/proxy_client_factory.py":
             return None
         if path.startswith("apollo/integrations/"):
@@ -584,6 +591,10 @@ def affected(changed: list[str], own: Ownership, root: Path = ROOT) -> set[str] 
                     return None
                 owner = owners.pop()
             result.add(owner)
+        elif path.startswith("apollo/") and not path.startswith("apollo/interfaces/"):
+            # Agent code the clients import (apollo/common/, apollo/agent/): any extra.
+            if path.endswith(".py"):
+                return None
         elif path.startswith("tests/"):
             file = root / path
             name = Path(path).name

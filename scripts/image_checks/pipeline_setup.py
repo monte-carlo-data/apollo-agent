@@ -187,9 +187,7 @@ def select_slim(
     slim_files = [f for f in changed_files if is_slim_file(f)]
     if slim_files:
         return Slim(list(SLIM_JOBS), f"changed: {_shown(slim_files)}")
-    code = [
-        f for f in changed_files if f.startswith(("apollo/integrations/", "tests/"))
-    ]
+    code = [f for f in changed_files if f.startswith(("apollo/", "tests/"))]
     if not code:
         return Slim([], "nothing slim installs depend on changed")
     try:
@@ -214,11 +212,13 @@ def select_slim(
 def affected_integrations(changed: list[str]) -> set[str] | None:
     """scripts/slim_checks/slim_check.py's ``affected``: what the slim-extras job itself runs,
     so the setup and the job agree on which test files belong to which integration."""
-    spec = importlib.util.spec_from_file_location("slim_check", SLIM_CHECK)
+    spec = importlib.util.spec_from_file_location(
+        "pipeline_setup_slim_check", SLIM_CHECK
+    )
     if not spec or not spec.loader:
         raise ImportError(f"cannot load {SLIM_CHECK}")
     module = importlib.util.module_from_spec(spec)
-    sys.modules.setdefault("slim_check", module)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     integrations = module.load_manifest()
     own = module.ownership(
