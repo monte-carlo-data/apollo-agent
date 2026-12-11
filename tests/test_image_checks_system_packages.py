@@ -381,6 +381,12 @@ def test_selection_rejects_an_undefined_piece():
     assert select.system_packages(broken, []) == ["git"]
 
 
+def test_the_system_packages_are_written_without_an_explicit_manifest(tmp_path):
+    select = _select_module()
+    select.write_outputs(["snowflake"], ROOT / "requirements.txt", tmp_path)
+    assert (tmp_path / "system-packages").read_text() == "curl\ngit\n"
+
+
 def test_a_broken_manifest_writes_nothing(tmp_path):
     select = _select_module()
     broken = {

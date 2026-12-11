@@ -96,11 +96,14 @@ def system_packages(manifest: dict, names: list[str] | None) -> list[str]:
 
 
 def write_outputs(
-    names: list[str] | None, lock: Path, out: Path, manifest: dict
+    names: list[str] | None, lock: Path, out: Path, manifest: dict | None = None
 ) -> str:
     """Write the requirements, the marker, the system packages and the selection file;
-    returns the selection. Writes nothing when the manifest's system packages are broken.
+    returns the selection. ``manifest`` defaults to the repository's; the system packages are
+    always written. Writes nothing when the manifest's system packages are broken.
     """
+    if manifest is None:
+        manifest = tomllib.loads(select_requirements.DEFAULT_MANIFEST.read_text())
     pieces = system_packages(manifest, names)
     out.mkdir(parents=True, exist_ok=True)
     marker_dir = out / MARKER_DIR
