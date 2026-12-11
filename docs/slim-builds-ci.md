@@ -92,7 +92,8 @@ When it runs, and for which integrations:
   client module or a helper named after an integration, or a test file, maps to its
   integration; shared code such as `apollo/integrations/db/base_db_proxy_client.py`, core code
   such as the storage readers in `apollo/integrations/s3/`, a client module that agent code
-  outside `apollo/integrations/` imports (the AWS secrets and KMS clients, for example), the
+  outside `apollo/integrations/` imports (the AWS secrets and KMS clients, for example), a
+  helper that code outside its own package or such a client imports (`aws/aws_utils.py`), the
   CTP defaults, the proxy client factory or a test helper maps to all of them);
 - every integration in the merge queue and on every merge to `main`.
 
