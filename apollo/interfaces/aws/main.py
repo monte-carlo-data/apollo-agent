@@ -14,6 +14,7 @@ from apollo.interfaces.aws.platform import (
     AwsGenericPlatformProvider,
 )
 from apollo.interfaces.lambda_function.log_sources import (
+    LogSourceNotAllowedError,
     UnknownLogSourceError,
     validate_log_source,
 )
@@ -94,6 +95,11 @@ def _perform_aws_operation(
     try:
         result = method(aws, **params)
         response = AgentUtils.agent_ok_response(result, trace_id=trace_id)
+    except LogSourceNotAllowedError as exc:
+        # The agent's owner hasn't enabled this source: a client error, not an agent failure.
+        response = AgentUtils.agent_response_for_error(
+            str(exc), status_code=403, trace_id=trace_id
+        )
     except Exception:
         response = AgentUtils.agent_response_for_last_exception(trace_id=trace_id)
 
@@ -136,7 +142,8 @@ def aws_logs_filter() -> Tuple[Dict, int]:
     - limit: number of log events to return, defaults to 1,000
     - source: the logs to read, "agent" (default, the agent's own logs) or "sfdc-run-events"
         (the Monte Carlo Salesforce Data Cloud run events collector deployed next to the agent).
-        Any other value returns a 400 error.
+        Any other value returns a 400 error. A source other than "agent" returns a 403 error unless
+        its log group is listed in the agent's MCD_ALLOWED_LOG_GROUPS environment variable.
     :return: a dictionary with an "events" attribute containing the events returned by CloudWatch, containing
         for example "message" and "timestamp" attributes, and a "source" attribute echoing the source read.
     """
@@ -180,7 +187,8 @@ def aws_logs_start_query() -> Tuple[Dict, int]:
     - limit: number of log events to return, defaults to 1,000
     - source: the logs to read, "agent" (default, the agent's own logs) or "sfdc-run-events"
         (the Monte Carlo Salesforce Data Cloud run events collector deployed next to the agent).
-        Any other value returns a 400 error.
+        Any other value returns a 400 error. A source other than "agent" returns a 403 error unless
+        its log group is listed in the agent's MCD_ALLOWED_LOG_GROUPS environment variable.
     :return: a dictionary with a "query_id" attribute that can be used to call aws/logs/query_results,
         and a "source" attribute echoing the source queried.
     """

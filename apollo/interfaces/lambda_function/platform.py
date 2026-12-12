@@ -11,7 +11,6 @@ from apollo.common.agent.env_vars import (
     AGENT_WRAPPER_TYPE_ENV_VAR,
     WRAPPER_TYPE_CLOUDFORMATION,
 )
-from apollo.common.agent.models import AgentConfigurationError
 from apollo.agent.platform import AgentPlatformProvider
 from apollo.agent.updater import AgentUpdater
 from apollo.interfaces.generic.utils import AgentPlatformUtils
@@ -22,7 +21,6 @@ from apollo.interfaces.lambda_function.log_sources import (
     AWS_LOG_SOURCE_AGENT,
     LogSourceNotDeployedError,
     resolve_log_group,
-    validate_log_source,
 )
 
 
@@ -198,16 +196,10 @@ class AwsPlatformProvider(AgentPlatformProvider):
     @staticmethod
     def _log_group_for_source(source: str) -> str:
         """
-        Returns the log group identifier for ``source``, validating it against the allow-list
-        first. Raises ``AgentConfigurationError`` if MCD_LOG_GROUP_ID is not set.
+        Returns the log group identifier for ``source``; ``resolve_log_group`` validates the
+        source, checks MCD_ALLOWED_LOG_GROUPS and MCD_LOG_GROUP_ID.
         """
-        source = validate_log_source(source)
-        log_group_id = os.getenv(CLOUDWATCH_LOG_GROUP_ID_ENV_VAR)
-        if not log_group_id:
-            raise AgentConfigurationError(
-                f"Missing {CLOUDWATCH_LOG_GROUP_ID_ENV_VAR} environment variable"
-            )
-        return resolve_log_group(source, log_group_id)
+        return resolve_log_group(source, os.getenv(CLOUDWATCH_LOG_GROUP_ID_ENV_VAR))
 
     @staticmethod
     def _call_logs_api(
