@@ -11,6 +11,8 @@ from apollo.common.agent.models import AgentConfigurationError
 from apollo.interfaces.aws.platform import AwsGenericPlatformProvider
 from apollo.interfaces.lambda_function.log_sources import (
     AWS_LOG_SOURCES,
+    LogSourceNotAllowedError,
+    get_allowed_log_groups,
     LogSourceNotDeployedError,
     UnknownLogSourceError,
     resolve_log_group,
@@ -20,6 +22,8 @@ from apollo.interfaces.lambda_function.platform import AwsPlatformProvider
 
 _AGENT_ARN = "arn:aws:logs:us-east-1:000000000000:log-group:/aws/lambda/agent-stack"
 _SFDC_ARN = "arn:aws:logs:us-east-1:000000000000:log-group:/montecarlo/sfdc-run-events"
+_SFDC_GROUP = "/montecarlo/sfdc-run-events"
+_ALLOW_SFDC = {"MCD_ALLOWED_LOG_GROUPS": _SFDC_GROUP}
 
 
 def _not_found(operation: str) -> ClientError:
@@ -46,6 +50,7 @@ def _access_denied(operation: str) -> ClientError:
     )
 
 
+@patch.dict(os.environ, _ALLOW_SFDC)
 class TestLogSourceResolution(TestCase):
     def test_validate_defaults_to_agent(self):
         self.assertEqual("agent", validate_log_source(None))
@@ -111,7 +116,7 @@ class TestLogSourceResolution(TestCase):
             resolve_log_group("/aws/lambda/other", _AGENT_ARN)
 
 
-@patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+@patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
 @patch("boto3.client")
 class TestAwsPlatformLogSource(TestCase):
     def _client(self, mock_boto_client: Mock) -> Mock:
@@ -282,7 +287,7 @@ class TestAwsGenericPlatformLogSource(TestCase):
         )
         mock_boto_client.assert_not_called()
 
-    @patch.dict(os.environ, {}, clear=True)
+    @patch.dict(os.environ, _ALLOW_SFDC, clear=True)
     def test_sfdc_without_log_group_is_error_not_none(self, mock_boto_client):
         provider = AwsGenericPlatformProvider(platform_info={})
         with self.assertRaises(AgentConfigurationError):
@@ -303,7 +308,7 @@ class TestAwsGenericPlatformLogSource(TestCase):
             )
         mock_boto_client.assert_not_called()
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": "agent-ecs-log-group"})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": "agent-ecs-log-group", **_ALLOW_SFDC})
     def test_sfdc_with_group_name_config(self, mock_boto_client):
         client = Mock()
         mock_boto_client.return_value = client
@@ -346,7 +351,7 @@ class TestAwsLogEndpoints(TestCase):
         response = self.client.post(path, json=body)
         return response.get_json(), response.status_code
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
     @patch("boto3.client")
     def test_filter_without_source_is_default(self, mock_boto_client):
         client = Mock()
@@ -362,7 +367,7 @@ class TestAwsLogEndpoints(TestCase):
             body[ATTRIBUTE_NAME_RESULT],
         )
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
     @patch("boto3.client")
     def test_filter_sfdc_source_echoed(self, mock_boto_client):
         client = Mock()
@@ -377,7 +382,7 @@ class TestAwsLogEndpoints(TestCase):
         )
         self.assertEqual("sfdc-run-events", body[ATTRIBUTE_NAME_RESULT]["source"])
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
     @patch("boto3.client")
     def test_filter_sfdc_source_via_get(self, mock_boto_client):
         client = Mock()
@@ -389,7 +394,7 @@ class TestAwsLogEndpoints(TestCase):
             logGroupIdentifier=_SFDC_ARN, limit=1000, startTime=ANY
         )
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
     @patch("boto3.client")
     def test_start_query_sfdc_source_echoed(self, mock_boto_client):
         client = Mock()
@@ -408,7 +413,7 @@ class TestAwsLogEndpoints(TestCase):
             [_SFDC_ARN], client.start_query.call_args.kwargs["logGroupIdentifiers"]
         )
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
     @patch("boto3.client")
     def test_unknown_source_is_400(self, mock_boto_client):
         for path, extra in [
@@ -421,7 +426,7 @@ class TestAwsLogEndpoints(TestCase):
                 self.assertIn("source", body[ATTRIBUTE_NAME_ERROR])
         mock_boto_client.assert_not_called()
 
-    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN})
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN, **_ALLOW_SFDC})
     @patch("boto3.client")
     def test_sfdc_missing_group_is_clear_error_not_500(self, mock_boto_client):
         client = Mock()
@@ -434,3 +439,130 @@ class TestAwsLogEndpoints(TestCase):
         self.assertTrue(
             body[ATTRIBUTE_NAME_ERROR].startswith("sfdc-run-events is not deployed")
         )
+
+
+_NOT_ALLOWED = (
+    "sfdc-run-events logs are not enabled on this agent: add "
+    "/montecarlo/sfdc-run-events to MCD_ALLOWED_LOG_GROUPS"
+)
+
+
+class TestAllowedLogGroups(TestCase):
+    """Log groups other than the agent's own are read only when the agent's owner allows them."""
+
+    def _resolve(self, env: dict[str, str]) -> str:
+        with patch.dict(os.environ, env, clear=True):
+            return resolve_log_group("sfdc-run-events", _AGENT_ARN)
+
+    def test_unset_rejects_sfdc(self):
+        with self.assertRaises(LogSourceNotAllowedError) as ctx:
+            self._resolve({})
+        self.assertEqual(_NOT_ALLOWED, str(ctx.exception))
+
+    def test_empty_rejects_sfdc(self):
+        for value in ["", " ", ",", " , ,"]:
+            with self.assertRaises(LogSourceNotAllowedError, msg=repr(value)):
+                self._resolve({"MCD_ALLOWED_LOG_GROUPS": value})
+
+    def test_set_without_group_rejects_sfdc(self):
+        for value in [
+            "/montecarlo/other",
+            "/montecarlo/sfdc-run-events-2",
+            "/montecarlo/*",
+            "/montecarlo/",
+            "/MONTECARLO/SFDC-RUN-EVENTS",
+            _SFDC_ARN,
+            "sfdc-run-events",
+        ]:
+            with self.assertRaises(LogSourceNotAllowedError, msg=value):
+                self._resolve({"MCD_ALLOWED_LOG_GROUPS": value})
+
+    def test_set_with_group_resolves(self):
+        for value in [
+            "/montecarlo/sfdc-run-events",
+            " /montecarlo/sfdc-run-events ",
+            "/montecarlo/other, /montecarlo/sfdc-run-events",
+            ",,/montecarlo/sfdc-run-events,",
+        ]:
+            self.assertEqual(
+                _SFDC_ARN, self._resolve({"MCD_ALLOWED_LOG_GROUPS": value}), value
+            )
+
+    def test_parsing_trims_and_drops_empty_entries(self):
+        with patch.dict(
+            os.environ, {"MCD_ALLOWED_LOG_GROUPS": " a , ,b,, "}, clear=True
+        ):
+            self.assertEqual({"a", "b"}, get_allowed_log_groups())
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(set(), get_allowed_log_groups())
+
+    def test_agent_source_ignores_env_var(self):
+        for env in [{}, {"MCD_ALLOWED_LOG_GROUPS": "/montecarlo/other"}]:
+            with patch.dict(os.environ, env, clear=True):
+                self.assertEqual(_AGENT_ARN, resolve_log_group("agent", _AGENT_ARN))
+
+    def test_not_allowed_checked_before_missing_agent_group(self):
+        # The owner's choice decides first: an AWS generic agent without
+        # MCD_LOG_GROUP_ID still gets the "not enabled" error.
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(LogSourceNotAllowedError):
+                AwsGenericPlatformProvider(platform_info={}).filter_log_events(
+                    pattern=None,
+                    start_time_str=None,
+                    end_time_str=None,
+                    limit=10,
+                    source="sfdc-run-events",
+                )
+
+    @patch("boto3.client")
+    def test_no_aws_call_when_not_allowed(self, mock_boto_client):
+        with patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN}, clear=True):
+            provider = AwsPlatformProvider()
+            with self.assertRaises(LogSourceNotAllowedError):
+                provider.filter_log_events(
+                    pattern=None,
+                    start_time_str=None,
+                    end_time_str=None,
+                    limit=10,
+                    source="sfdc-run-events",
+                )
+            with self.assertRaises(LogSourceNotAllowedError):
+                provider.start_logs_query(
+                    query="q",
+                    start_time_str=None,
+                    end_time_str=None,
+                    limit=10,
+                    source="sfdc-run-events",
+                )
+        mock_boto_client.assert_not_called()
+
+    @patch("boto3.client")
+    def test_default_works_without_env_var(self, mock_boto_client):
+        client = Mock()
+        mock_boto_client.return_value = client
+        client.filter_log_events.return_value = {"events": []}
+        with patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN}, clear=True):
+            result = AwsPlatformProvider().filter_log_events(
+                pattern=None, start_time_str=None, end_time_str=None, limit=10
+            )
+        self.assertEqual({"events": [], "source": "agent"}, result)
+
+
+class TestAllowedLogGroupsEndpoints(TestCase):
+    """Endpoint status and error body when a source is not enabled."""
+
+    setUp = TestAwsLogEndpoints.setUp
+    tearDown = TestAwsLogEndpoints.tearDown
+    _post = TestAwsLogEndpoints._post
+
+    @patch.dict(os.environ, {"MCD_LOG_GROUP_ID": _AGENT_ARN}, clear=True)
+    @patch("boto3.client")
+    def test_not_allowed_is_403_on_both_endpoints(self, mock_boto_client):
+        for path, extra in [
+            ("/api/v1/aws/logs/filter", {}),
+            ("/api/v1/aws/logs/start_query", {"query": "fields @message"}),
+        ]:
+            body, status = self._post(path, {**extra, "source": "sfdc-run-events"})
+            self.assertEqual(403, status, path)
+            self.assertEqual(_NOT_ALLOWED, body[ATTRIBUTE_NAME_ERROR])
+        mock_boto_client.assert_not_called()
