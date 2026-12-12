@@ -97,6 +97,7 @@ def _perform_aws_operation(
         response = AgentUtils.agent_ok_response(result, trace_id=trace_id)
     except LogSourceNotAllowedError as exc:
         # The agent's owner hasn't enabled this source: a client error, not an agent failure.
+        logger.warning(f"{operation} rejected: {exc}", extra={"mcd_trace_id": trace_id})
         response = AgentUtils.agent_response_for_error(
             str(exc), status_code=403, trace_id=trace_id
         )
