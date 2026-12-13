@@ -24,8 +24,8 @@ Fails (exit 2, one line on stderr) on an empty selection, an unknown integration
 the integration someone asked for.
 
 With ``--code-version`` and ``--build-number`` (the Dockerfile passes the image's), a list of
-integrations also fails when ``code_version`` is ``local`` or ``build_number`` is not a positive
-integer. Monte Carlo decides what an agent supports from its build number, so a custom image left
+integrations also fails when ``code_version`` is ``local`` (or has a comma or a space) or
+``build_number`` is not a positive integer. Monte Carlo decides what an agent supports from its build number, so a custom image left
 on the defaults (``local``, ``0``) is treated as the oldest agent and its connections are refused.
 ``all`` keeps the defaults working.
 
@@ -120,7 +120,12 @@ def check_version(
     """Raise SelectionError when a list of integrations is built without a release version."""
     if names is None:
         return
-    if code_version not in ("", "local") and re.fullmatch(r"[1-9][0-9]*", build_number):
+    # No comma or space: the agent reads its version file as "<code_version>,<build_number>".
+    if (
+        code_version != "local"
+        and re.fullmatch(r"[^\s,]+", code_version)
+        and re.fullmatch(r"[1-9][0-9]*", build_number)
+    ):
         return
     raise SelectionError(
         f"{ENV_NAME}={','.join(names)} is a custom build: pass --build-arg code_version=<release "
