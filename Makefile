@@ -37,6 +37,8 @@ publish-docs: generate-docs
 # linux/amd64 and runs the same checks CI runs: make image-check TARGET=lambda
 # MCD_INTEGRATIONS selects the integrations the image ships (docs/custom-images.md):
 # make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
+# The local build reports version 0.0.0-local, build 1: a selection must have a positive build
+# number (docs/custom-images.md); 1 is a stand-in, never a release's.
 # IMAGE checks an image you already built, without building:
 # make image-check TARGET=lambda IMAGE=my-agent:lambda
 IMAGE_TARGETS=generic cloudrun lambda azure
@@ -57,11 +59,11 @@ endif
 image-check:
 ifeq ($(IMAGE),)
 	docker buildx build --platform linux/amd64 --target $(TARGET) \
-		--build-arg code_version=0.0.0-local --build-arg build_number=0 \
+		--build-arg code_version=0.0.0-local --build-arg build_number=1 \
 		--build-arg MCD_INTEGRATIONS="$(MCD_INTEGRATIONS)" \
 		--tag $(CHECK_TAG) --load .
 	python3 scripts/image_checks/check_image.py --target $(TARGET) --image $(CHECK_TAG) \
-		--expected-version 0.0.0-local,0
+		--expected-version 0.0.0-local,1
 	@echo "checked $(CHECK_TAG); remove it with: docker rmi $(CHECK_TAG)"
 else
 	python3 scripts/image_checks/check_image.py --target $(TARGET) --image $(IMAGE)
