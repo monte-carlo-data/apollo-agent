@@ -24,10 +24,11 @@ Fails (exit 2, one line on stderr) on an empty selection, an unknown integration
 the integration someone asked for.
 
 With ``--code-version`` and ``--build-number`` (the Dockerfile passes the image's), a list of
-integrations also fails when ``code_version`` is ``local`` (or has a comma or a space) or
-``build_number`` is not a positive integer. Monte Carlo decides what an agent supports from its build number, so a custom image left
-on the defaults (``local``, ``0``) is treated as the oldest agent and its connections are refused.
-``all`` keeps the defaults working.
+integrations also fails when ``code_version`` is ``local``, starts with ``v`` or has a comma or a
+space, or ``build_number`` is not a positive integer. Monte Carlo decides what an agent supports
+from its build number, so a custom image left on the defaults (``local``, ``0``) is treated as
+the oldest agent and its connections are refused. Only the shape is checked, not that the values
+are the release's. ``all`` keeps the defaults working.
 
     python scripts/select_integrations.py --list
 
@@ -121,9 +122,10 @@ def check_version(
     if names is None:
         return
     # No comma or space: the agent reads its version file as "<code_version>,<build_number>".
+    # No leading v: the version is the git tag without it (1.15.9 for v1.15.9).
     if (
         code_version != "local"
-        and re.fullmatch(r"[^\s,]+", code_version)
+        and re.fullmatch(r"[^\s,v][^\s,]*", code_version)
         and re.fullmatch(r"[1-9][0-9]*", build_number)
     ):
         return

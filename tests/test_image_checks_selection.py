@@ -156,6 +156,7 @@ def test_invalid_selection_fails_with_one_readable_line(tmp_path, value):
         # the published image prints "<version>,<build>": pasted whole, the agent can't read it
         ("1.15.9,4339", "4339"),
         ("1.15.9 ", "4339"),
+        ("v1.15.9", "4339"),  # the git tag, not the version
     ],
 )
 def test_custom_build_without_a_release_version_fails(
@@ -402,6 +403,7 @@ def test_check_selection(info, failure, capsys):
     [
         ("snowflake", "local,0", "custom build reports"),
         ("snowflake", "1.15.9,0", "custom build reports"),
+        ("snowflake", "v1.15.9,4321", "custom build reports"),
         ("snowflake", "1.15.9,4321", None),
         ("all", "local,0", None),
     ],
@@ -432,6 +434,16 @@ def test_check_version_compares_even_when_the_selection_cannot_be_read(monkeypat
 
     monkeypatch.setattr(check_image, "docker", fake_docker)
     checker = FakeChecker(None)  # build-info unreadable: the selection check reports it
+    checker.check_version()
+    assert checker.report.failures == []
+
+
+def test_unreadable_selection_without_expected_version_adds_no_failure(monkeypatch):
+    monkeypatch.setattr(
+        check_image, "docker", lambda *a, **k: pytest.fail("no version read expected")
+    )
+    checker = FakeChecker(None)  # the selection check reports the unreadable build-info
+    checker.expected_version = None
     checker.check_version()
     assert checker.report.failures == []
 

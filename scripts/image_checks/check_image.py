@@ -477,11 +477,13 @@ def import_plan(
 
 
 def release_version(found: str) -> bool:
-    """Whether a version file (``<code_version>,<build_number>``) names a release: not the
-    Dockerfile's ``local`` default, and a positive integer build."""
+    """Whether a version file (``<code_version>,<build_number>``) is shaped like a release's:
+    not the Dockerfile's ``local`` default, no leading ``v``, and a positive integer build.
+    """
     code_version, _, build = found.partition(",")
     return (
-        code_version not in ("", "local")
+        code_version != "local"
+        and re.fullmatch(r"[^\s,v][^\s,]*", code_version) is not None
         and re.fullmatch(r"[1-9][0-9]*", build) is not None
     )
 
@@ -528,17 +530,12 @@ class Checker:
 
     def check_version(self) -> None:
         """The version file is the expected one, and a custom build's is a release's."""
-        if self.expected_version:
-            # compared whatever the selection; one the probe can't read fails its own check
-            try:
-                custom = self.selection()[1] is not None
-            except (DockerError, ValueError):
-                custom = False
-        else:
-            checked = self._checked_selection("version check")
-            if checked is None:
-                return
-            custom = checked[1] is not None
+        # A selection the probe can't read fails the selection check, once: here the image
+        # counts as full (compared when --expected-version is given, else skipped).
+        try:
+            custom = self.selection()[1] is not None
+        except (DockerError, ValueError):
+            custom = False
         if not custom and not self.expected_version:
             print("  skip: version (no --expected-version given)")
             return

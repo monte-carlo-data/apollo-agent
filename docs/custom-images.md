@@ -22,12 +22,15 @@ argument.
 - **Version and build number (required).** A custom image must report the version it was
   built from: pass `--build-arg code_version=<version> --build-arg build_number=<build_number>`
   with the release's own values. Monte Carlo decides which features and connection types an
-  agent supports from its build number; an image that reports a wrong or missing one is treated
-  as an older agent, and its connections fail with an "agent needs to be upgraded" error. A build
-  with `MCD_INTEGRATIONS` set to a list fails when `code_version` is missing (`local`) or
-  `build_number` is not a positive integer. `code_version` is the version without the `v`
-  (`1.15.9` for `v1.15.9`); the two values go in separate arguments. The build number is not in the repository: read both values from
-  Monte Carlo's published image of the same version, which prints `<version>,<build_number>`:
+  agent supports from its build number. A number that is too low (or missing) makes Monte Carlo
+  treat the agent as older, and its connections fail with an "agent needs to be upgraded" error;
+  one that is too high makes Monte Carlo use features the agent does not have. A build with
+  `MCD_INTEGRATIONS` set to a list fails when `code_version` is missing (`local`) or starts with
+  `v`, or `build_number` is not a positive integer, but it checks only that shape: it cannot tell
+  whether the number is the right one for that version. `code_version` is the version without
+  the `v` (`1.15.9` for `v1.15.9`); the two values go in separate arguments. The build number is
+  not in the repository: use the exact pair that Monte Carlo's published image of the same
+  version prints as `<version>,<build_number>`:
 
   ```shell
   docker run --rm --platform linux/amd64 --entrypoint python \
@@ -217,6 +220,15 @@ integration the manifest doesn't list, or combines `all` with names:
 ```
 select_integrations: MCD_INTEGRATIONS='snowflak': unknown integration(s): snowflak. Known: ...
 ```
+
+With a list of integrations, it also fails when `code_version` or `build_number` is missing or
+malformed (see [Before you build](#before-you-build)):
+
+```
+select_integrations: MCD_INTEGRATIONS=snowflake is a custom build: pass --build-arg code_version=<release version> and --build-arg build_number=<that release's build number> (found code_version='local', build_number='0'); ...
+```
+
+Read the pair from the published image of your version and pass both values.
 
 ## Checking an image
 
