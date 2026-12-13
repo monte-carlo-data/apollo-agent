@@ -79,7 +79,13 @@ ARG MCD_INTEGRATIONS
 COPY requirements.txt /src/requirements.txt
 COPY apollo/integrations/integrations.toml /src/apollo/integrations/integrations.toml
 COPY scripts/select_requirements.py scripts/select_integrations.py /src/scripts/
-RUN python /src/scripts/select_integrations.py "$MCD_INTEGRATIONS" --out /out
+# A selection also needs a release code_version and build_number (the version file every target
+# writes): Monte Carlo decides what an agent supports from its build number, and the defaults
+# below read as the oldest agent. Checked here once for every target; `all` keeps the defaults.
+ARG code_version="local"
+ARG build_number="0"
+RUN python /src/scripts/select_integrations.py "$MCD_INTEGRATIONS" --out /out \
+    --code-version "$code_version" --build-number "$build_number"
 
 # system-base — system-level dependencies only (apt packages, no venv).
 # Published as `<version>-system-base` so downstream consumers (e.g. hermes-agent)

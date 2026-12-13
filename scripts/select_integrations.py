@@ -23,6 +23,12 @@ Fails (exit 2, one line on stderr) on an empty selection, an unknown integration
 ``all`` combined with names, so a typo fails the build instead of building an image without
 the integration someone asked for.
 
+With ``--code-version`` and ``--build-number`` (the Dockerfile passes the image's), a list of
+integrations also fails when ``code_version`` is ``local`` or ``build_number`` is not a positive
+integer. Monte Carlo decides what an agent supports from its build number, so a custom image left
+on the defaults (``local``, ``0``) is treated as the oldest agent and its connections are refused.
+``all`` keeps the defaults working.
+
     python scripts/select_integrations.py --list
 
 prints the integration names, one per line.
@@ -34,6 +40,7 @@ is installed.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -107,6 +114,22 @@ def system_packages(manifest: dict, names: list[str] | None) -> list[str]:
     return sorted(pieces)
 
 
+def check_version(
+    names: list[str] | None, code_version: str, build_number: str
+) -> None:
+    """Raise SelectionError when a list of integrations is built without a release version."""
+    if names is None:
+        return
+    if code_version not in ("", "local") and re.fullmatch(r"[1-9][0-9]*", build_number):
+        return
+    raise SelectionError(
+        f"{ENV_NAME}={','.join(names)} is a custom build: pass --build-arg code_version=<release "
+        "version> and --build-arg build_number=<that release's build number> (found "
+        f"code_version={code_version!r}, build_number={build_number!r}); Monte Carlo decides "
+        "what the agent supports from its build number. See docs/custom-images.md"
+    )
+
+
 def write_outputs(
     names: list[str] | None, lock: Path, out: Path, manifest: dict | None = None
 ) -> str:
@@ -147,6 +170,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--lock", type=Path, default=select_requirements.DEFAULT_LOCK)
     parser.add_argument(
+        "--code-version", help="the image's code_version build argument"
+    )
+    parser.add_argument(
+        "--build-number", help="the image's build_number build argument"
+    )
+    parser.add_argument(
         "--manifest", type=Path, default=select_requirements.DEFAULT_MANIFEST
     )
     args = parser.parse_args(argv)
@@ -159,6 +188,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a selection and --out are required (or --list)")
     try:
         names = canonical_selection(args.selection, known)
+        if args.code_version is not None or args.build_number is not None:
+            check_version(names, args.code_version or "", args.build_number or "")
         selection = write_outputs(names, args.lock, args.out, manifest)
     except SelectionError as error:
         print(f"select_integrations: {error}", file=sys.stderr)

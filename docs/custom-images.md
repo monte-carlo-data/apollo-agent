@@ -19,6 +19,24 @@ argument.
   test -f docs/custom-images.md  # selections supported
   ```
 
+- **Version and build number (required).** A custom image must report the version it was
+  built from: pass `--build-arg code_version=<version> --build-arg build_number=<build_number>`
+  with the release's own values. Monte Carlo decides which features and connection types an
+  agent supports from its build number; an image that reports a wrong or missing one is treated
+  as an older agent, and its connections fail with an "agent needs to be upgraded" error. A build
+  with `MCD_INTEGRATIONS` set to a list fails when `code_version` is missing (`local`) or
+  `build_number` is not a positive integer. `code_version` is the version without the `v`
+  (`1.15.9` for `v1.15.9`). The build number is not in the repository: read both values from
+  Monte Carlo's published image of the same version, which prints `<version>,<build_number>`:
+
+  ```shell
+  docker run --rm --platform linux/amd64 --entrypoint python \
+    montecarlodata/agent:<version>-cloudrun apollo/agent/settings.py
+  # e.g. for 1.15.9 it prints 1.15.9,4339
+  ```
+
+  This pulls the published `cloudrun` image (about 600 MB to download, 1.8 GB on disk); remove
+  it afterwards with `docker rmi montecarlodata/agent:<version>-cloudrun`.
 - **Docker.** BuildKit (the default builder since Docker 23) builds only the stages a target
   needs; the legacy builder works but builds every stage. Images are `linux/amd64`. On
   an ARM machine (Apple Silicon, Graviton) Docker emulates amd64, and a build takes several
@@ -66,19 +84,21 @@ variable: it serves every integration.
 
 ## Targets
 
-Build from a checkout of the agent version you want to run. Every target takes the argument
-the same way; only the target and, for your own registry, the tag change:
+Build from a checkout of the agent version you want to run. Every target takes the arguments
+the same way; only the target and, for your own registry, the tag change. Each example needs
+the version and build number (see [Before you build](#before-you-build)), shown here as
+`$V` for `--build-arg code_version=<version> --build-arg build_number=<build_number>`:
 
 | Platform | Target | Example |
 |---|---|---|
-| AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake -t my-agent:lambda .` |
-| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake -t my-agent:generic .` |
-| AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake -t my-agent:aws-proxied .` |
-| GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake -t my-agent:cloudrun .` |
-| Azure Functions | `azure` | `docker build --platform linux/amd64 --target azure --build-arg MCD_INTEGRATIONS=snowflake -t my-agent:azure .` |
+| AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:lambda .` |
+| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:generic .` |
+| AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:aws-proxied .` |
+| GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:cloudrun .` |
+| Azure Functions | `azure` | `docker build --platform linux/amd64 --target azure --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:azure .` |
 
-Add `--build-arg code_version=<version> --build-arg build_number=<build_number>` to have the
-agent report its version (the defaults are `local` and `0`).
+A full image (`MCD_INTEGRATIONS=all`, the default) builds without them, but reports version
+`local`, build `0`: pass the release's values there too if you deploy it.
 
 ## What the image contains
 
@@ -171,11 +191,14 @@ Notes:
 
 The `system-base` target is the system layer alone (no agent code, no Python packages), for
 images that install the agent into their own environment on top of it. It takes the same
-argument:
+arguments; a selection is checked for the version and build number here too, although
+`system-base` has no version file of its own:
 
 ```shell
 docker build --platform linux/amd64 --target system-base \
-  --build-arg MCD_INTEGRATIONS=snowflake,postgres -t my-agent:system-base .
+  --build-arg MCD_INTEGRATIONS=snowflake,postgres \
+  --build-arg code_version=<version> --build-arg build_number=<build_number> \
+  -t my-agent:system-base .
 ```
 
 Built with `all` (the default) it has every integration's system packages, as the published
@@ -200,7 +223,8 @@ selected integrations' drivers import, the others are absent (except modules of 
 selection itself needs), the selected integrations' system packages are there and work (the
 ODBC driver loads, `kinit` runs, `orapki` creates a wallet, Oracle thick mode starts, `ssh`
 runs) and the others' are absent, every native library resolves, the marker matches, the
-entrypoint answers health. Run the checks from the checkout the image was built from: they
+entrypoint answers health, and the image reports a release version and build number (not the
+defaults `local` and `0`). Run the checks from the checkout the image was built from: they
 compare the image with that checkout's lock.
 
 To build a target and check it (the image gets a tag of its own, printed at the end, so runs
@@ -209,6 +233,9 @@ sharing a Docker daemon don't overwrite each other):
 ```shell
 make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 ```
+
+This build reports version `0.0.0-local`, build `1`, stand-ins for a check only: build the image
+you deploy with the release's values.
 
 To check an image you already built, without building:
 

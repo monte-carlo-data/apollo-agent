@@ -477,6 +477,16 @@ def import_plan(
     )
 
 
+def release_version(found: str) -> bool:
+    """Whether a version file (``<code_version>,<build_number>``) names a release: not the
+    Dockerfile's ``local`` default, and a positive integer build."""
+    code_version, _, build = found.partition(",")
+    return (
+        code_version not in ("", "local")
+        and re.fullmatch(r"[1-9][0-9]*", build) is not None
+    )
+
+
 class Checker:
     def __init__(self, target: str, image: str, expected_version: str | None) -> None:
         self.name = target
@@ -518,7 +528,12 @@ class Checker:
     # -- checks ---------------------------------------------------------------------------
 
     def check_version(self) -> None:
-        if not self.expected_version:
+        """The version file is the expected one, and a custom build's is a release's."""
+        checked = self._checked_selection("version check")
+        if checked is None:
+            return
+        custom = checked[1] is not None
+        if not custom and not self.expected_version:
             print("  skip: version (no --expected-version given)")
             return
         proc = docker(
@@ -530,10 +545,19 @@ class Checker:
             check=False,
         )
         found = proc.stdout.strip()
-        if proc.returncode != 0 or found != self.expected_version:
+        if proc.returncode != 0 or (
+            self.expected_version and found != self.expected_version
+        ):
             self.report.fail(
                 "version file check failed",
                 f"expected {self.expected_version!r}, found {found!r}\n{tail(proc.stderr, 10)}",
+            )
+        elif custom and not release_version(found):
+            self.report.fail(
+                f"custom build reports version {found!r}",
+                "build a selection with --build-arg code_version=<release version> and "
+                "--build-arg build_number=<that release's build number>: Monte Carlo decides "
+                "what the agent supports from its build number (docs/custom-images.md)",
             )
         else:
             self.report.ok(f"version file is {found}")
