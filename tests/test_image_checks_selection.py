@@ -759,8 +759,9 @@ def test_check_image_requires_python_3_11():
     [
         (ROOT / "scripts" / "image_checks" / "check_image.py", ["--target", "generic"]),
         (SELECT_SCRIPT, ["snowflake", "--out", "/nonexistent"]),
+        (SCRIPTS / "select_requirements.py", ["snowflake"]),
     ],
-    ids=["check_image", "select_integrations"],
+    ids=["check_image", "select_integrations", "select_requirements"],
 )
 def test_host_scripts_fail_at_start_on_an_old_python(script, args):
     """One clear line, not a traceback and not a silently weaker check."""
@@ -934,17 +935,117 @@ def test_make_e_does_not_let_the_environment_select():
     assert "--image x:y" not in out
 
 
+# Stages that install requirements on top of a possibly slim subset, and where their packages
+# live (None: the active venv). Each must install with --no-deps for a subset and pip check it.
+SLIM_INSTALL_STAGES = {
+    "base": None,
+    "cloudrun": None,
+    "lambda-builder": '"${LAMBDA_TASK_ROOT}"',
+    "azure": "/home/site/wwwroot/.python_packages/lib/site-packages",
+}
+
+
+def _run_commands(body):
+    """The stage's RUN instructions, comment lines dropped and continuations joined."""
+    commands, current = [], None
+    for line in body.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        if current is None:
+            if not line.startswith("RUN "):
+                continue
+            current = ""
+        current += " " + line.rstrip().rstrip("\\").strip()
+        if not line.rstrip().endswith("\\"):
+            commands.append(current.strip())
+            current = None
+    return commands
+
+
+def _slim_install_problems(dockerfile):
+    parts = re.split(r"^FROM .* AS (\S+)\s*$", dockerfile, flags=re.M)
+    stages = dict(zip(parts[1::2], parts[2::2]))
+    problems = []
+    for stage, path in SLIM_INSTALL_STAGES.items():
+        installs = [
+            c
+            for c in _run_commands(stages[stage])
+            if re.search(r"pip install .*-r \S*requirements", c)
+        ]
+        if not installs:
+            problems.append(f"{stage}: no requirements install")
+        for command in installs:
+            where = f"{stage}: {command[:60]}"
+            if SUBSET_DETECT not in command:
+                problems.append(f"{where}: does not detect a subset")
+            if not re.search(r"pip install [^&]*\$\{SUBSET:\+--no-deps\}", command):
+                problems.append(f"{where}: no --no-deps for a subset")
+            check = re.search(
+                r'if \[ -n "\$SUBSET" \]; then (.*?pip check[^;&|]*)', command
+            )
+            if not check:
+                problems.append(f"{where}: no pip check for a subset")
+                continue
+            if re.search(r"\|\|\s*(true|:)", command):
+                problems.append(f"{where}: a failure is ignored (|| true)")
+            if command.index("pip install") > check.start():
+                problems.append(f"{where}: pip check runs before the install")
+            if path and not re.search(
+                rf"PYTHONPATH={re.escape(path)}\s+/tmp/pip-check/bin/python -m pip check",
+                check.group(1),
+            ):
+                problems.append(f"{where}: pip check does not look at {path} alone")
+    return problems
+
+
 def test_a_selection_installs_without_resolving_and_runs_pip_check():
     """A subset missing a dependency must fail the build, not pull it unpinned from the index."""
-    installs = [
-        line for line in DOCKERFILE.splitlines() if "${SUBSET:+--no-deps}" in line
-    ]
-    assert len(installs) == 3, installs  # base, lambda-builder, azure
-    assert DOCKERFILE.count("pip check") >= 3
-    assert DOCKERFILE.count(SUBSET_DETECT) == 3
+    assert _slim_install_problems(DOCKERFILE) == []
     assert (
         '[ "$MCD_INTEGRATIONS" = all ]' not in DOCKERFILE
     )  # canonical, not the raw argument
+
+
+def _drop_pip_check_commands(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        if not line.strip().startswith("#"):
+            line = line.replace("-m pip check", "-m pip --version").replace(
+                "pip check", "pip --version"
+            )
+        out.append(line)
+    return "".join(out)
+
+
+DOCKERFILE_MUTATIONS = {
+    "no pip check": _drop_pip_check_commands,
+    "pip check || true": lambda t: t.replace(
+        "--disable-pip-version-check", "--disable-pip-version-check || true"
+    ),
+    "lambda pip check without PYTHONPATH": lambda t: t.replace(
+        'PYTHONPATH="${LAMBDA_TASK_ROOT}" \\\n', "", 1
+    ),
+    "cloudrun resolves": lambda t: re.sub(
+        r"(FROM base AS cloudrun\n(?:.*\n)*?)RUN [^\n]*(?:\\\n[^\n]*)*",
+        r"\1RUN . $VENV_DIR/bin/activate && pip install --no-cache-dir -r requirements-cloudrun.txt",
+        t,
+        count=1,
+    ),
+    "no --no-deps": lambda t: t.replace("${SUBSET:+--no-deps}", ""),
+}
+
+
+@pytest.mark.parametrize("mutation", DOCKERFILE_MUTATIONS)
+def test_the_slim_install_check_catches(mutation):
+    mutated = DOCKERFILE_MUTATIONS[mutation](DOCKERFILE)
+    assert mutated != DOCKERFILE, "mutation did not apply"
+    assert _slim_install_problems(mutated), mutation
+
+
+def test_judge_absent_needs_every_provider_shipped():
+    item = {"name": "m", "ok": False, "providers": ["pyarrow", "pyodbc"]}
+    assert check_image.judge_absent(item, {"pyarrow"}) == "present"
+    assert check_image.judge_absent(item, {"pyarrow", "pyodbc"}) == "shipped"
 
 
 SUBSET_DETECT = "grep -q '^# Locked requirements for MCD_INTEGRATIONS='"
