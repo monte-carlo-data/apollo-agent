@@ -26,7 +26,7 @@ argument.
   as an older agent, and its connections fail with an "agent needs to be upgraded" error. A build
   with `MCD_INTEGRATIONS` set to a list fails when `code_version` is missing (`local`) or
   `build_number` is not a positive integer. `code_version` is the version without the `v`
-  (`1.15.9` for `v1.15.9`). The build number is not in the repository: read both values from
+  (`1.15.9` for `v1.15.9`); the two values go in separate arguments. The build number is not in the repository: read both values from
   Monte Carlo's published image of the same version, which prints `<version>,<build_number>`:
 
   ```shell
@@ -87,15 +87,15 @@ variable: it serves every integration.
 Build from a checkout of the agent version you want to run. Every target takes the arguments
 the same way; only the target and, for your own registry, the tag change. Each example needs
 the version and build number (see [Before you build](#before-you-build)), shown here as
-`$V` for `--build-arg code_version=<version> --build-arg build_number=<build_number>`:
+`<version args>` for `--build-arg code_version=<version> --build-arg build_number=<build_number>`:
 
 | Platform | Target | Example |
 |---|---|---|
-| AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:lambda .` |
-| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:generic .` |
-| AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:aws-proxied .` |
-| GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:cloudrun .` |
-| Azure Functions | `azure` | `docker build --platform linux/amd64 --target azure --build-arg MCD_INTEGRATIONS=snowflake $V -t my-agent:azure .` |
+| AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:lambda .` |
+| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:generic .` |
+| AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:aws-proxied .` |
+| GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:cloudrun .` |
+| Azure Functions | `azure` | `docker build --platform linux/amd64 --target azure --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:azure .` |
 
 A full image (`MCD_INTEGRATIONS=all`, the default) builds without them, but reports version
 `local`, build `0`: pass the release's values there too if you deploy it.

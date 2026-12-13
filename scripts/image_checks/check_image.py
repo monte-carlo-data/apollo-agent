@@ -528,10 +528,17 @@ class Checker:
 
     def check_version(self) -> None:
         """The version file is the expected one, and a custom build's is a release's."""
-        checked = self._checked_selection("version check")
-        if checked is None:
-            return
-        custom = checked[1] is not None
+        if self.expected_version:
+            # compared whatever the selection; one the probe can't read fails its own check
+            try:
+                custom = self.selection()[1] is not None
+            except (DockerError, ValueError):
+                custom = False
+        else:
+            checked = self._checked_selection("version check")
+            if checked is None:
+                return
+            custom = checked[1] is not None
         if not custom and not self.expected_version:
             print("  skip: version (no --expected-version given)")
             return

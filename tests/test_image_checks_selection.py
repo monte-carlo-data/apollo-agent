@@ -153,6 +153,9 @@ def test_invalid_selection_fails_with_one_readable_line(tmp_path, value):
         ("local", "4321"),
         ("1.15.9", ""),
         ("1.15.9", "v12"),
+        # the published image prints "<version>,<build>": pasted whole, the agent can't read it
+        ("1.15.9,4339", "4339"),
+        ("1.15.9 ", "4339"),
     ],
 )
 def test_custom_build_without_a_release_version_fails(
@@ -421,6 +424,16 @@ def test_check_version_of_a_custom_build(
     else:
         assert len(headlines) == 1 and failure in headlines[0], headlines
         assert "build_number" in checker.report.failures[0].detail
+
+
+def test_check_version_compares_even_when_the_selection_cannot_be_read(monkeypatch):
+    def fake_docker(*args, timeout=600, check=True):
+        return subprocess.CompletedProcess(args, 0, "1.2.3,45\n", "")
+
+    monkeypatch.setattr(check_image, "docker", fake_docker)
+    checker = FakeChecker(None)  # build-info unreadable: the selection check reports it
+    checker.check_version()
+    assert checker.report.failures == []
 
 
 def test_build_info_is_read_once():
