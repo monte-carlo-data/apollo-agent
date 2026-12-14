@@ -1,0 +1,861 @@
+"""scripts/harness/validate_with_monte_carlo.py, the customer test harness (stage 2).
+
+Runs the harness in-process against a fake Monte Carlo API v2 (a local HTTP server) and a fake
+docker CLI. Every key, token and password here is obviously fake and built at run time.
+"""
+
+import importlib.util
+import io
+import json
+import sys
+import tarfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+HARNESS = ROOT / "scripts" / "harness" / "validate_with_monte_carlo.py"
+if not HARNESS.exists():
+    # The `tests` Docker stages copy tests/ but not scripts/; run-linter runs these.
+    pytest.skip("scripts/ is not in this checkout", allow_module_level=True)
+
+spec = importlib.util.spec_from_file_location("validate_with_monte_carlo", HARNESS)
+assert spec and spec.loader
+harness = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = harness
+spec.loader.exec_module(harness)
+mc = harness.mc
+
+KEY_ID = "fake-key-id"
+API_SECRET = "fake-" + "api-secret-" + "not-real-1"
+AGENT_TOKEN = "fake-" + "agent-token-" + "not-real-2"
+DB_PASSWORD = "fake-" + "db-password-" + "not-real-3"
+SECRETS = (API_SECRET, AGENT_TOKEN, DB_PASSWORD)
+
+DEPLOYMENT = "aaaaaaaa-0000-4000-8000-000000000001"
+AGENT = "bbbbbbbb-0000-4000-8000-000000000002"
+CREDENTIAL = "cred-1"
+CONN_PG = "cccccccc-0000-4000-8000-000000000003"
+CONN_SF = "cccccccc-0000-4000-8000-000000000004"
+PROD_DEPLOYMENT = "dddddddd-0000-4000-8000-000000000005"
+REFUSAL = (
+    "This agent image was built without snowflake, so it cannot serve connection type"
+    " snowflake."
+)
+
+
+def validation(name, errors=None, warnings=None):
+    return {
+        "name": name,
+        "status": "completed",
+        "passed": not errors,
+        "errors": errors or [],
+        "warnings": warnings or [],
+    }
+
+
+def run_payload(run_id, validations):
+    return {"id": run_id, "status": "completed", "validations": validations}
+
+
+class FakeApi:
+    """A fake API v2: scripted answers, every request recorded."""
+
+    def __init__(self):
+        self.requests = []
+        self.lock = threading.Lock()
+        self.deployments = [{"id": PROD_DEPLOYMENT, "type": "COLLECTION_AGENT"}]
+        self.create_deployment = (201, {"id": DEPLOYMENT})
+        self.register_503 = 0
+        self.register_answer = (201, {"id": AGENT})
+        self.runs = {}  # validate path -> run payload, or an int status
+        self.agent = {
+            "id": AGENT,
+            "deployment_id": DEPLOYMENT,
+            "image_version": "1.2.3",
+            "image_build": "456",
+            "custom_build": True,
+            "custom_build_integrations": ["postgres"],
+            "enabled": True,
+        }
+        self.connections = []
+        self.health = {"version": "1.2.3", "build": "456"}
+        self.delete_deployment_409 = 0
+
+    def answer(self, method, path, body):
+        if path == "/graphql":
+            returned = {**self.health, "platform_info": {"image": "x:1"}}
+            return 200, {
+                "data": {
+                    "testAgentReachability": {
+                        "success": True,
+                        "additionalData": {"returnedData": returned},
+                    }
+                }
+            }
+        path = path.removeprefix("/api/v2/")
+        if (method, path) == ("GET", "deployments"):
+            return 200, self.deployments
+        if (method, path) == ("POST", "deployments"):
+            return self.create_deployment
+        if (method, path) == ("DELETE", f"deployments/{DEPLOYMENT}"):
+            if self.delete_deployment_409:
+                self.delete_deployment_409 -= 1
+                return 409, {"code": "deployment_in_use"}
+            return 204, None
+        if (method, path) == ("POST", "collection-agents/generic/credentials/token"):
+            return 201, {
+                "id": CREDENTIAL,
+                "mcd_id": "fake-mcd-id",
+                "mcd_token": AGENT_TOKEN,
+            }
+        if (method, path) == (
+            "DELETE",
+            f"collection-agents/generic/credentials/token/{CREDENTIAL}",
+        ):
+            return 204, None
+        if (method, path) == ("POST", "collection-agents/generic"):
+            if self.register_503:
+                self.register_503 -= 1
+                return 503, {"code": "service_unavailable"}
+            return self.register_answer
+        if (method, path) == ("GET", f"collection-agents/{AGENT}"):
+            return 200, self.agent
+        if (method, path) == ("DELETE", f"collection-agents/{AGENT}"):
+            return 204, None
+        if method == "GET" and path.startswith("connections?"):
+            return 200, {"items": self.connections, "next_cursor": None}
+        if method == "DELETE" and path.startswith("connections/"):
+            return 204, None
+        if method == "POST" and path in self.runs:
+            run = self.runs[path]
+            return (run, {"code": "x"}) if isinstance(run, int) else (202, run)
+        return 404, {"code": "not_found"}
+
+
+@pytest.fixture
+def api():
+    fake = FakeApi()
+
+    class Handler(BaseHTTPRequestHandler):
+        def _handle(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            body = json.loads(raw) if raw else None
+            with fake.lock:
+                fake.requests.append(
+                    {
+                        "method": self.command,
+                        "path": self.path,
+                        "headers": dict(self.headers.items()),
+                        "body": body,
+                    }
+                )
+                status, payload = fake.answer(self.command, self.path, body)
+            data = b"" if payload is None else json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = do_DELETE = _handle
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    fake.url = f"http://127.0.0.1:{server.server_address[1]}"
+    yield fake
+    server.shutdown()
+
+
+class FakeDocker:
+    def __init__(self):
+        self.calls = []  # (args, stdin)
+        self.fail = {}  # subcommand -> (code, stderr)
+        self.running = True
+
+    def __call__(self, args, stdin=None, timeout=300):
+        self.calls.append((list(args), stdin))
+        if args[0] in self.fail:
+            code, message = self.fail[args[0]]
+            return code, "", message
+        if args[0] == "inspect":
+            return 0, "true\n" if self.running else "false\n", ""
+        return 0, "", ""
+
+    def subcommands(self):
+        return [args[0] for args, _ in self.calls]
+
+
+@pytest.fixture
+def docker(monkeypatch):
+    fake = FakeDocker()
+    monkeypatch.setattr(harness, "run_docker", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def no_waiting(monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(mc, "now", lambda: clock["t"])
+
+    def sleep(seconds):
+        clock["t"] += seconds
+
+    monkeypatch.setattr(mc, "sleep", sleep)
+    monkeypatch.setattr(harness.signal, "signal", lambda *a: None)
+
+
+def write_validations(tmp_path, entries=None):
+    entries = entries or [
+        {
+            "name": "warehouse",
+            "credentials_type": "postgres",
+            "body": {
+                "host": "db.example.com",
+                "port": 5432,
+                "user": "readonly",
+                "password": {"$env": "WAREHOUSE_PASSWORD"},
+            },
+        }
+    ]
+    path = tmp_path / "validations.json"
+    path.write_text(json.dumps({"validations": entries}))
+    return path
+
+
+def run_harness(api, argv, stdin=None, extra_env=None):
+    stdout, stderr = io.StringIO(), io.StringIO()
+    environ = {
+        "MCD_API_ID": KEY_ID,
+        "MCD_API_TOKEN": API_SECRET,
+        "WAREHOUSE_PASSWORD": DB_PASSWORD,
+        **(extra_env or {}),
+    }
+    code = harness.main(
+        [*argv, "--api-url", api.url],
+        stdout=stdout,
+        stderr=stderr,
+        environ=environ,
+        stdin=stdin or io.StringIO(""),
+    )
+    return code, stdout.getvalue(), stderr.getvalue()
+
+
+def agent_args(tmp_path, *extra):
+    return [
+        "test-agent",
+        "--image",
+        "my-agent:generic",
+        "--validations",
+        str(write_validations(tmp_path)),
+        "--json",
+        str(tmp_path / "result.json"),
+        *extra,
+    ]
+
+
+def mutating(api):
+    return [
+        r
+        for r in api.requests
+        if r["method"] in ("POST", "DELETE") and r["path"] != "/graphql"
+    ]
+
+
+def paths(api, method):
+    return [
+        r["path"].removeprefix("/api/v2/")
+        for r in api.requests
+        if r["method"] == method
+    ]
+
+
+TEARDOWN_DELETES = [
+    f"collection-agents/{AGENT}",
+    f"collection-agents/generic/credentials/token/{CREDENTIAL}",
+    f"deployments/{DEPLOYMENT}",
+]
+
+
+# -- test before the switch --------------------------------------------------------------------
+
+
+def test_happy_path_creates_validates_and_tears_down(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    code, out, err = run_harness(
+        api, agent_args(tmp_path, "--yes", "--expect-integrations", "postgres")
+    )
+    assert code == 0, err
+    assert "warehouse (postgres): PASS" in out
+    assert "summary: FAIL=0 PASS=1" in out
+    assert paths(api, "POST")[:3] == [
+        "deployments",
+        "collection-agents/generic/credentials/token",
+        "collection-agents/generic",
+    ]
+    create = next(
+        r
+        for r in api.requests
+        if r["path"] == "/api/v2/deployments" and r["method"] == "POST"
+    )
+    assert create["body"]["type"] == "COLLECTION_AGENT"
+    assert create["body"]["runtime_platform"] == "GENERIC"
+    validate = next(
+        r for r in api.requests if r["path"].endswith("credentials/postgres/validate")
+    )
+    assert validate["body"]["deployment_id"] == DEPLOYMENT
+    assert validate["body"]["password"] == DB_PASSWORD  # sent to the API, nowhere else
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+    assert docker.subcommands() == ["image", "create", "cp", "start", "rm"]
+    report = json.loads((tmp_path / "result.json").read_text())
+    assert report["result"] == "pass"
+    assert report["left_behind"] == []
+    assert all(step["ok"] for step in report["teardown"])
+
+
+def test_every_api_call_uses_the_bearer_key(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    run_harness(api, agent_args(tmp_path, "--yes"))
+    rest = [r for r in api.requests if r["path"].startswith("/api/v2/")]
+    assert rest
+    for request in rest:
+        assert request["headers"]["Authorization"] == f"Bearer {KEY_ID}:{API_SECRET}"
+        assert "x-mcd-token" not in {k.lower() for k in request["headers"]}
+
+
+def test_deployment_limit_409_explained_and_nothing_left(api, docker, tmp_path):
+    api.create_deployment = (409, {"code": "deployment_limit_reached"})
+    api.deployments = [{"id": str(i), "type": "COLLECTION_AGENT"} for i in range(4)]
+    code, out, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "at or above the default limit of 4" in out
+    assert "deployment limit" in err and "Support" in err
+    assert paths(api, "DELETE") == []
+    assert "create" not in docker.subcommands()
+
+
+def test_entitlement_403_explained(api, docker, tmp_path):
+    api.create_deployment = (403, {"code": "not_entitled"})
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "Advanced Networking or Advanced Security" in err
+    assert "Enterprise" in err
+
+
+def test_register_retries_503_until_the_agent_connects(api, docker, tmp_path):
+    api.register_503 = 2
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    code, out, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    assert paths(api, "POST").count("collection-agents/generic") == 3
+    assert out.count("agent not connected yet") == 2
+
+
+def test_register_gives_up_and_tears_down(api, docker, tmp_path):
+    api.register_503 = 1000
+    code, _, err = run_harness(
+        api, agent_args(tmp_path, "--yes", "--register-timeout", "60")
+    )
+    assert code == 1
+    assert "did not connect to Monte Carlo within 60s" in err
+    # No agent was registered: token, container and deployment are removed.
+    assert paths(api, "DELETE") == TEARDOWN_DELETES[1:]
+    assert docker.subcommands()[-1] == "rm"
+
+
+def test_register_stops_when_the_container_exits(api, docker, tmp_path):
+    api.register_503 = 1000
+    docker.running = False
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "container stopped" in err
+    assert paths(api, "DELETE") == TEARDOWN_DELETES[1:]
+
+
+def test_refusal_is_an_expected_clearly_worded_fail(api, docker, tmp_path):
+    entries = [
+        {
+            "name": "warehouse",
+            "credentials_type": "postgres",
+            "body": {"password": {"$env": "WAREHOUSE_PASSWORD"}},
+        },
+        {"name": "sf", "credentials_type": "snowflake", "body": {"user": "u"}},
+    ]
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.runs["credentials/snowflake/validate"] = run_payload(
+        "r2",
+        [
+            validation(
+                "connect",
+                errors=[{"friendly_message": "Unable to connect", "cause": REFUSAL}],
+            )
+        ],
+    )
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, out, _ = run_harness(api, argv)
+    assert code == 1
+    assert "sf (snowflake): FAIL" in out
+    assert "refused: this image was built without snowflake" in out
+    assert "left snowflake out of MCD_INTEGRATIONS" in out
+    assert "Unable to connect" not in out  # messages only with --show-messages
+    report = json.loads((tmp_path / "result.json").read_text())
+    assert report["results"][1]["refused_integration"] == "snowflake"
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+
+
+def test_expect_refused_turns_the_refusal_into_expected(api, docker, tmp_path):
+    entries = [
+        {
+            "name": "sf",
+            "credentials_type": "snowflake",
+            "body": {"user": "u"},
+            "expect_refused": True,
+        }
+    ]
+    api.runs["credentials/snowflake/validate"] = run_payload(
+        "r2", [validation("connect", errors=[{"friendly_message": REFUSAL}])]
+    )
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, out, _ = run_harness(api, argv)
+    assert code == 0
+    assert "sf (snowflake): EXPECTED" in out
+    assert "refused as expected" in out
+
+
+def test_expect_refused_that_passes_fails(api, docker, tmp_path):
+    entries = [
+        {
+            "name": "sf",
+            "credentials_type": "snowflake",
+            "body": {"user": "u"},
+            "expect_refused": True,
+        }
+    ]
+    api.runs["credentials/snowflake/validate"] = run_payload(
+        "r2", [validation("connect")]
+    )
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, out, _ = run_harness(api, argv)
+    assert code == 1
+    assert "but it did not" in out
+
+
+def test_teardown_runs_after_a_mid_run_failure(api, docker, tmp_path, monkeypatch):
+    def boom(*args, **kwargs):
+        raise KeyboardInterrupt  # Ctrl-C while a validation runs
+
+    monkeypatch.setattr(mc, "run_validation", boom)
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 130
+    assert "interrupted" in err
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+    assert docker.subcommands()[-1] == "rm"
+
+
+def test_teardown_keeps_going_and_reports_what_is_left(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.delete_deployment_409 = 1000
+    docker.fail["rm"] = (1, "Error: cannot remove")
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert f"LEFT BEHIND: deployment {DEPLOYMENT}" in err
+    assert "LEFT BEHIND: container" in err
+    report = json.loads((tmp_path / "result.json").read_text())
+    assert report["result"] == "fail"
+    assert len(report["left_behind"]) == 2
+
+
+def test_deployment_delete_retries_a_short_409(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.delete_deployment_409 = 2
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    assert paths(api, "DELETE").count(f"deployments/{DEPLOYMENT}") == 3
+
+
+def test_teardown_deletes_connections_on_the_test_deployment_only(
+    api, docker, tmp_path
+):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.connections = [
+        {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"},
+        {
+            "id": CONN_SF,
+            "deployment_id": PROD_DEPLOYMENT,
+            "connection_type": "snowflake",
+        },
+    ]
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    assert paths(api, "DELETE")[0] == f"connections/{CONN_PG}"
+    assert f"connections/{CONN_SF}" not in paths(api, "DELETE")
+
+
+def test_test_agent_needs_yes(api, docker, tmp_path):
+    code, _, err = run_harness(api, agent_args(tmp_path))
+    assert code == 2
+    assert "--yes" in err and "--dry-run" in err
+    assert api.requests == []
+    assert docker.calls == []
+
+
+def test_dry_run_calls_no_mutating_route(api, docker, tmp_path):
+    code, out, err = run_harness(api, agent_args(tmp_path, "--dry-run"))
+    assert code == 0, err
+    assert "plan (dry run" in out
+    assert "POST /api/v2/credentials/postgres/validate" in out
+    assert mutating(api) == []
+    assert docker.subcommands() == ["image"]
+    assert json.loads((tmp_path / "result.json").read_text())["dry_run"] is True
+
+
+def test_missing_image_is_a_usage_error(api, docker, tmp_path):
+    docker.fail["image"] = (1, "Error: No such image")
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 2
+    assert "not found locally" in err
+    assert mutating(api) == []
+
+
+# -- the token and the credentials never leak --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "scenario", ["pass", "refusal", "register-fails", "show-messages"]
+)
+def test_no_secret_in_output_report_or_docker_arguments(
+    api, docker, tmp_path, scenario
+):
+    errors = [
+        {"friendly_message": f"login failed with {DB_PASSWORD}", "cause": REFUSAL}
+    ]
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect", errors=None if scenario == "pass" else errors)]
+    )
+    if scenario == "register-fails":
+        api.register_answer = (
+            422,
+            {"code": "registration_rejected", "detail": API_SECRET},
+        )
+    extra = ["--yes", "--verbose"] + (
+        ["--show-messages"] if scenario == "show-messages" else []
+    )
+    code, out, err = run_harness(api, agent_args(tmp_path, *extra))
+    report = (tmp_path / "result.json").read_text()
+    for secret in SECRETS:
+        assert secret not in out
+        assert secret not in err
+        assert secret not in report
+        for args, _ in docker.calls:
+            assert not any(secret in arg for arg in args)
+    if scenario == "show-messages":
+        assert "login failed with [REDACTED]" in err
+    # The agent token reaches the container only as the tar on docker cp's stdin.
+    cp_stdin = next(stdin for args, stdin in docker.calls if args[0] == "cp")
+    with tarfile.open(fileobj=io.BytesIO(cp_stdin)) as archive:
+        token_file = archive.extractfile("mcd-harness/token.json")
+        assert token_file is not None
+        assert json.loads(token_file.read())["mcd_token"] == AGENT_TOKEN
+    create = next(args for args, _ in docker.calls if args[0] == "create")
+    assert "MCD_TOKEN_FILE_PATH=/tmp/mcd-harness/token.json" in create
+
+
+def test_api_key_from_stdin(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    argv = agent_args(tmp_path, "--yes", "--api-key-stdin")
+    stdout, stderr = io.StringIO(), io.StringIO()
+    code = harness.main(
+        [*argv, "--api-url", api.url],
+        stdout=stdout,
+        stderr=stderr,
+        environ={"WAREHOUSE_PASSWORD": DB_PASSWORD},
+        stdin=io.StringIO(f"{KEY_ID}\n{API_SECRET}\n"),
+    )
+    assert code == 0, stderr.getvalue()
+    assert (
+        api.requests[0]["headers"]["Authorization"] == f"Bearer {KEY_ID}:{API_SECRET}"
+    )
+    assert API_SECRET not in stdout.getvalue() + stderr.getvalue()
+
+
+def test_no_api_key_is_a_usage_error(api, docker, tmp_path):
+    stderr = io.StringIO()
+    code = harness.main(
+        agent_args(tmp_path, "--yes") + ["--api-url", api.url],
+        stdout=io.StringIO(),
+        stderr=stderr,
+        environ={"WAREHOUSE_PASSWORD": DB_PASSWORD},
+        stdin=io.StringIO(""),
+    )
+    assert code == 2
+    assert "MCD_API_ID" in stderr.getvalue()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://api.example.com",
+        "ftp://api.example.com",
+        "https://api.example.com/graphql",
+    ],
+)
+def test_api_url_must_be_an_https_base(api, docker, tmp_path, url):
+    stderr = io.StringIO()
+    code = harness.main(
+        agent_args(tmp_path, "--yes") + ["--api-url", url],
+        stdout=io.StringIO(),
+        stderr=stderr,
+        environ={
+            "MCD_API_ID": KEY_ID,
+            "MCD_API_TOKEN": API_SECRET,
+            "WAREHOUSE_PASSWORD": DB_PASSWORD,
+        },
+        stdin=io.StringIO(""),
+    )
+    assert code == 2
+    assert "--api-url" in stderr.getvalue()
+
+
+def test_body_with_deployment_id_is_refused(api, docker, tmp_path):
+    entries = [{"credentials_type": "postgres", "body": {"deployment_id": "x"}}]
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, _, err = run_harness(api, argv)
+    assert code == 2
+    assert "leave deployment_id out" in err
+
+
+def test_unset_env_secret_is_reported_by_name_only(api, docker, tmp_path):
+    entries = [
+        {"credentials_type": "postgres", "body": {"password": {"$env": "NOT_SET_HERE"}}}
+    ]
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, _, err = run_harness(api, argv)
+    assert code == 2
+    assert "NOT_SET_HERE is not set" in err
+    assert api.requests == []
+
+
+# -- the stored agent record -------------------------------------------------------------------
+
+
+def test_stale_record_warns_and_is_not_proof(api, docker, tmp_path):
+    api.agent["custom_build"] = False
+    api.agent["image_version"] = "1.0.0"
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    code, out, _ = run_harness(
+        api,
+        agent_args(
+            tmp_path,
+            "--yes",
+            "--expect-version",
+            "1.2.3",
+            "--expect-integrations",
+            "postgres",
+        ),
+    )
+    assert code == 0  # a warning, never a failure
+    assert (
+        "warning: the stored agent record says version 1.0.0, you expect 1.2.3" in out
+    )
+    assert "may be stale" in out
+    assert "a full image, you expect a custom build of postgres" in out
+    assert "agent live check: version=1.2.3 build=456" in out
+    report = json.loads((tmp_path / "result.json").read_text())
+    assert len(report["agent"]["warnings"]) == 2
+
+
+def test_live_check_mismatch_warns(api, docker, tmp_path):
+    api.health = {"version": "0.9.0", "build": "1"}
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    code, out, _ = run_harness(
+        api, agent_args(tmp_path, "--yes", "--expect-version", "1.2.3")
+    )
+    assert code == 0
+    assert "the running agent reports another version or build" in out
+
+
+def test_record_mismatches():
+    facts = {
+        "image_version": "1.2.3",
+        "image_build": "456",
+        "custom_build": True,
+        "custom_build_integrations": ["postgres", "snowflake"],
+    }
+    match = harness.Expectation("1.2.3", "456", ["postgres", "snowflake"])
+    assert harness.record_mismatches(facts, match) == []
+    assert harness.record_mismatches(
+        facts, harness.Expectation(integrations=["all"])
+    ) == ["a custom build, you expect a full image"]
+    assert harness.record_mismatches(
+        facts, harness.Expectation(integrations=["postgres"])
+    ) == ["integrations postgres,snowflake, you expect postgres"]
+
+
+# -- switch, then validate ---------------------------------------------------------------------
+
+
+def connections_args(*extra):
+    return ["validate-connections", "--agent-id", AGENT, *extra]
+
+
+def test_validate_connections_on_the_agents_deployment(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        },
+        {
+            "id": CONN_SF,
+            "name": "sf",
+            "deployment_id": PROD_DEPLOYMENT,
+            "connection_type": "snowflake",
+        },
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    code, out, err = run_harness(api, connections_args())
+    assert code == 0, err
+    assert "pg (postgres): PASS" in out
+    assert paths(api, "POST") == ["/graphql", f"connections/{CONN_PG}/validate"]
+    assert paths(api, "DELETE") == []
+    assert docker.calls == []
+
+
+def test_validate_connections_fail_prints_rollback(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_SF,
+            "name": "sf",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "snowflake",
+        }
+    ]
+    api.runs[f"connections/{CONN_SF}/validate"] = run_payload(
+        "r1", [validation("connect", errors=[{"cause": REFUSAL}])]
+    )
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 1
+    assert "refused: this image was built without snowflake" in out
+    assert "rollback:" in out
+
+
+def test_validate_connections_api_error_is_a_fail(api, docker, tmp_path):
+    api.connections = [
+        {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"}
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = 409
+    code, out, _ = run_harness(api, connections_args("--connection-id", CONN_PG))
+    assert code == 1
+    assert "the API answered HTTP 409 (x)" in out
+
+
+def test_validate_connections_dry_run_validates_nothing(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        }
+    ]
+    code, out, _ = run_harness(api, connections_args("--dry-run", "--no-live-check"))
+    assert code == 0
+    assert f"POST /api/v2/connections/{CONN_PG}/validate" in out
+    assert mutating(api) == []
+
+
+def test_upgrade_gate_is_explained(api, docker, tmp_path):
+    api.connections = [
+        {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"}
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1",
+        [
+            validation(
+                "connect", errors=[{"friendly_message": "Agent needs to be upgraded"}]
+            )
+        ],
+    )
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 1
+    assert "real version and build number" in out
+
+
+# -- a test agent you registered yourself ------------------------------------------------------
+
+
+def test_validate_credentials_on_a_given_deployment(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    argv = [
+        "validate-credentials",
+        "--deployment-id",
+        DEPLOYMENT,
+        "--validations",
+        str(write_validations(tmp_path)),
+    ]
+    code, out, err = run_harness(api, argv)
+    assert code == 0, err
+    assert "warehouse (postgres): PASS" in out
+    assert paths(api, "DELETE") == []
+    validate = next(
+        r for r in api.requests if r["path"].endswith("credentials/postgres/validate")
+    )
+    assert validate["body"]["deployment_id"] == DEPLOYMENT
+
+
+def test_example_validations_file_loads(tmp_path, monkeypatch):
+    (tmp_path / "keys").mkdir()
+    (tmp_path / "keys" / "monte_carlo.p8").write_text("fake-key-file-content")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    redact = harness.stage1.Redactor()
+    checks = harness.load_validations(
+        str(ROOT / "scripts" / "harness" / "validations.example.json"),
+        redact,
+        {"WAREHOUSE_PASSWORD": DB_PASSWORD},
+    )
+    assert [c.credentials_type for c in checks] == [
+        "postgres",
+        "self-hosted/aws",
+        "snowflake",
+    ]
+    assert checks[2].expect_refused is True
+    assert redact(f"x {DB_PASSWORD} y") == "x [REDACTED] y"

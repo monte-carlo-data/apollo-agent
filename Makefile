@@ -95,3 +95,10 @@ harness:
 	python3 scripts/harness/check_agent_image.py --image "$(IMAGE)" --target "$(TARGET)" \
 		$(if $(INTEGRATIONS),--integrations "$(INTEGRATIONS)") \
 		$(if $(CONNECTIONS),--connections "$(CONNECTIONS)") $(HARNESS_ARGS)
+
+# Customer test harness, stage 2 (docs/image-harness.md): Monte Carlo's own validations.
+# API key from MCD_API_ID / MCD_API_TOKEN, never an argument.
+# make harness-stage2 HARNESS2_ARGS="test-agent --image my-agent:generic --validations v.json --dry-run"
+.PHONY: harness-stage2
+harness-stage2:
+	python3 scripts/harness/validate_with_monte_carlo.py $(HARNESS2_ARGS)
