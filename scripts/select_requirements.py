@@ -24,9 +24,16 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if sys.version_info < (3, 11):
+    sys.exit(
+        "select_requirements.py needs Python 3.11 or newer (this is"
+        f" {'.'.join(str(p) for p in sys.version_info[:3])}): run it with a newer python3"
+    )
+
+import tomllib  # noqa: E402 (needs the version check above)
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOCK = ROOT / "requirements.txt"

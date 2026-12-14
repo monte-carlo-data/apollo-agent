@@ -297,7 +297,12 @@ CMD . $VENV_DIR/bin/activate \
 FROM base AS cloudrun
 
 COPY --chown=mcdagent:mcdagent requirements-cloudrun.txt ./
-RUN . $VENV_DIR/bin/activate && pip install --no-cache-dir -r requirements-cloudrun.txt
+# requirements-cloudrun.txt is a full pip-compile closure of its own. On a selection's subset it
+# installs with --no-deps and the venv is checked with `pip check`, as in the base stage.
+RUN . $VENV_DIR/bin/activate \
+    && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
+    && pip install --no-cache-dir ${SUBSET:+--no-deps} -r requirements-cloudrun.txt \
+    && if [ -n "$SUBSET" ]; then pip check --disable-pip-version-check; fi
 
 CMD . $VENV_DIR/bin/activate && \
     gunicorn --timeout 930 --bind :$PORT apollo.interfaces.cloudrun.main:app

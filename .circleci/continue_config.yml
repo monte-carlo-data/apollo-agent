@@ -62,6 +62,7 @@ commands:
     - run:
         name: Image contract checks (<< parameters.target >>)
         command: |
+          python3 --version  # check_image.py needs 3.11+
           python3 scripts/image_checks/check_image.py --target << parameters.target >> \
             --image "<< parameters.image >>" --expected-version "<< parameters.version >>"
   # Only v* release tags count: any other tag reachable from HEAD (e.g. a CI dry-run tag)
