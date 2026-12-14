@@ -206,6 +206,20 @@ class CredentialsBackendTests(_MarkerTestCase):
         self.assertEqual("azure", context.exception.missing_module)
         self.assertNotIn("here", str(context.exception))
 
+    def test_missing_sdk_of_the_images_own_cloud_does_not_claim_another_cloud(self):
+        # An azure image without its own Azure SDK is broken, not built for another cloud.
+        def missing_sdk():
+            raise ModuleNotFoundError("No module named 'azure'", name="azure")
+
+        self._write("azure")
+        with patch.dict(
+            SELF_HOSTED_CREDENTIALS_TYPES, {SELF_HOSTED_CREDENTIALS_AKV: missing_sdk}
+        ):
+            with self.assertRaises(CloudNotAvailableError) as context:
+                self._service(SELF_HOSTED_CREDENTIALS_AKV)
+        self.assertNotIn("serves only the cloud", str(context.exception))
+        self.assertIn("is missing the Azure SDK", str(context.exception))
+
     def test_missing_agent_module_is_not_rewritten(self):
         def broken():
             raise ModuleNotFoundError("No module named 'apollo.x'", name="apollo.x")
@@ -340,6 +354,26 @@ class CloudFeatureTests(_MarkerTestCase):
                 )
         credential.assert_not_called()
         self.assertIn("Azure managed identity authentication", str(context.exception))
+
+    def test_azure_managed_identity_without_the_sdk_is_the_clear_error(self):
+        # No marker (a full install that left cloud-azure out): the missing SDK is reported as
+        # the cloud's refusal, not as a bare ModuleNotFoundError.
+        step = TransformStep(
+            type="resolve_azure_managed_identity_token",
+            input={"host": "srv.postgres.database.azure.com"},
+            output={"password": "token"},
+        )
+        with patch.dict("sys.modules", {"azure.identity": None}):
+            with self.assertRaises(CloudNotAvailableError) as context:
+                ResolveAzureManagedIdentityTokenTransform().execute(
+                    step, PipelineState(raw={}, context={})
+                )
+        self.assertEqual("azure.identity", context.exception.missing_module)
+        self.assertTrue(
+            str(context.exception).startswith(
+                "This agent image was built without Azure support (cloud-azure)"
+            )
+        )
 
 
 class CloudHealthTests(_MarkerTestCase):

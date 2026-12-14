@@ -63,7 +63,13 @@ class CloudNotAvailableError(IntegrationNotAvailableError):
         missing_module: str | None = None,
     ):
         built_for = ""
-        if image_cloud is not None:
+        if image_cloud == cloud:
+            # The image's own cloud: its SDK is missing, a broken image rather than a refusal.
+            built_for = (
+                f"The image is built for {cloud_label(cloud)} but is missing the "
+                f"{cloud_label(cloud)} SDK ({missing_module or 'not installed'}): rebuild it. "
+            )
+        elif image_cloud is not None:
             built_for = (
                 "A custom agent image serves only the cloud it was built for, here "
                 f"{cloud_label(image_cloud)}. "
@@ -146,6 +152,20 @@ def _owner(kind: str, value: str, manifest: IntegrationManifest) -> str | None:
         if value in getattr(cloud, kind):
             return cloud.name
     return None
+
+
+def missing_cloud_module_error(
+    cloud: str, feature: str, error: ModuleNotFoundError
+) -> CloudNotAvailableError:
+    """The refusal to raise instead of `error`, raised while importing `cloud`'s SDK for
+    `feature` after `check_cloud_allowed` let it through: the SDK is not installed."""
+    image_cloud = get_image_cloud()
+    return CloudNotAvailableError(
+        cloud,
+        feature,
+        image_cloud.name if image_cloud else None,
+        missing_module=error.name,
+    )
 
 
 def check_cloud_allowed(cloud: str, feature: str) -> None:
