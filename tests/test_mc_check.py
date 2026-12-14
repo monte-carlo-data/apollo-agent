@@ -778,3 +778,51 @@ def test_validate_terraform_output_without_value_is_usage_error(
     args = validate_args(terraform_outputs, tmp_path, "postgres")
     args[2] = f"{terraform_outputs}:connection_ids"
     assert mc.main(args) == 2
+
+
+def test_run_validation_default_posts_no_body(fake, clock):
+    fake.add("POST", "/api/v2/connections/conn-pg/validate", (202, run_payload()))
+    api = mc.Api(BASE, "key-id", SECRET)
+    assert mc.run_validation(api, "conn-pg", 100)["status"] == "completed"
+    (call,) = fake.calls
+    assert call[3] is None
+    assert "Content-Type" not in call[2]
+
+
+def test_run_validation_with_path_and_payload(fake, clock):
+    # Shared with the customer harness (scripts/harness/validate_with_monte_carlo.py).
+    fake.add("POST", "/api/v2/credentials/postgres/validate", (202, run_payload()))
+    api = mc.Api(BASE, "key-id", SECRET)
+    run = mc.run_validation(
+        api, "", 100, "credentials/postgres/validate", {"deployment_id": "d"}
+    )
+    assert run["status"] == "completed"
+    (call,) = fake.calls
+    assert json.loads(call[3]) == {"deployment_id": "d"}
+    assert call[2]["Content-Type"] == "application/json"
+
+
+class _ProblemError(urllib.error.HTTPError):
+    def __init__(self, body):
+        super().__init__("https://x", 409, "Conflict", {}, None)
+        self._body = body
+
+    def read(self, *args):
+        return self._body
+
+
+@pytest.mark.parametrize(
+    "body, code",
+    [
+        (
+            b'{"code": "deployment_limit_reached", "detail": "x"}',
+            "deployment_limit_reached",
+        ),
+        (b'{"code": "Not A Code"}', None),
+        (b"<html>", None),
+        (b"", None),
+        (b"[]", None),
+    ],
+)
+def test_problem_code(body, code):
+    assert mc.problem_code(_ProblemError(body)) == code

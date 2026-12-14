@@ -1,0 +1,34 @@
+{
+  "validations": [
+    {
+      "name": "warehouse",
+      "credentials_type": "postgres",
+      "body": {
+        "host": "db.example.com",
+        "port": 5432,
+        "db_name": "analytics",
+        "user": "monte_carlo_readonly",
+        "password": {"$env": "WAREHOUSE_PASSWORD"}
+      }
+    },
+    {
+      "name": "warehouse-from-secrets-manager",
+      "credentials_type": "self-hosted/aws",
+      "body": {
+        "connection_type": "postgres",
+        "aws_secret": "monte-carlo/warehouse",
+        "aws_region": "us-east-1"
+      }
+    },
+    {
+      "name": "left-out-on-purpose",
+      "credentials_type": "snowflake",
+      "expect_refused": true,
+      "body": {
+        "account": "example-account",
+        "user": "monte_carlo",
+        "private_key": {"$file": "~/keys/monte_carlo.p8"}
+      }
+    }
+  ]
+}
