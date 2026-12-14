@@ -10,6 +10,13 @@ Run from the repository root, in a virtual environment that holds only what is b
     python scripts/slim_checks/slim_check.py extra <name>
         In a core + one extra install (`pip install ".[<name>]" -c requirements.txt`): the
         integration's manifest `imports` and its client modules import (no connection is made).
+    python scripts/slim_checks/slim_check.py cloud <name>
+        In a core install for one cloud (`pip install ".[cloud-<name>]" -c requirements.txt`, or
+        `pip install . -c requirements.txt` for aws, which runs on core): the cloud's SDK
+        modules and the agent's credential backend and storage modules for it import, and no
+        other cloud's SDK module is installed.
+    python scripts/slim_checks/slim_check.py clouds
+        The manifest's cloud names, one per line.
     python scripts/slim_checks/slim_check.py names [--only <a,b>] [--shard <index>/<total>]
         The manifest's integration names (or the --only subset), one per line; with --shard,
         this node's share. An empty share is an error.
@@ -415,6 +422,67 @@ def check_extra(
     return failures
 
 
+# --- clouds ---------------------------------------------------------------------------------
+
+# The agent's own modules for each cloud's credential backend and storage (manifest `[clouds]`),
+# which import that cloud's SDK. tests/test_slim_check.py keeps it in step with the manifest.
+CLOUD_AGENT_MODULES: dict[str, tuple[str, ...]] = {
+    "aws": ("apollo.credentials.asm", "apollo.integrations.s3.s3_reader_writer"),
+    "gcp": ("apollo.credentials.gsm", "apollo.integrations.gcs.gcs_reader_writer"),
+    "azure": (
+        "apollo.credentials.akv",
+        "apollo.integrations.azure_blob.azure_blob_reader_writer",
+    ),
+}
+
+
+def load_clouds(path: Path | None = None) -> dict[str, tuple[str, ...]]:
+    """Cloud name -> its SDK modules (the manifest's `[clouds.<name>] imports`)."""
+    data = tomllib.loads((path or MANIFEST).read_text())
+    return {
+        name: tuple(table.get("imports", []))
+        for name, table in data.get("clouds", {}).items()
+    }
+
+
+def check_cloud(cloud: str, clouds: dict[str, tuple[str, ...]]) -> list[str]:
+    scope = f"cloud-{cloud}"
+    install = f"mcd-agent[cloud-{cloud}]" if clouds[cloud] else "mcd-agent (core)"
+    modules = [*clouds[cloud], *CLOUD_AGENT_MODULES.get(cloud, ())]
+    failures: list[str] = []
+    for module in modules:
+        try:
+            importlib.import_module(module)
+        except Exception as exc:  # one line per module, whatever the import raised
+            failures.append(
+                fail(
+                    scope,
+                    f"{module} does not import with {install}: {type(exc).__name__}: {exc}"
+                    f" (its package belongs in requirements/cloud-{cloud}.in)",
+                )
+            )
+        else:
+            failures.extend(_from_checkout(scope, module))
+    for other, sdks in clouds.items():
+        for module in sdks:
+            if other != cloud and module not in clouds[cloud] and is_installed(module):
+                failures.append(
+                    fail(
+                        scope,
+                        f"{module} (cloud {other}) is installed by {install}: an image for "
+                        f"{cloud} would ship another cloud's SDK; its package belongs in "
+                        f"requirements/cloud-{other}.in only",
+                    )
+                )
+    if not failures:
+        others = sum(len(m) for name, m in clouds.items() if name != cloud)
+        print(
+            f"slim-check {scope}: ok ({len(modules)} modules import with {install}, none of "
+            f"{others} other clouds' SDK modules installed)"
+        )
+    return failures
+
+
 # --- tests and ownership ---------------------------------------------------------------------
 
 
@@ -722,11 +790,28 @@ def main(argv: list[str] | None = None) -> int:
     names = sub.add_parser("names", help="print the manifest's integration names")
     names.add_argument("--only", default="", help="comma-separated subset (empty: all)")
     names.add_argument("--shard", help="<index>/<total>: this node's share")
+    cloud = sub.add_parser("cloud", help="check a core install for one cloud")
+    cloud.add_argument("name")
+    sub.add_parser("clouds", help="print the manifest's cloud names")
     tests = sub.add_parser("tests", help="print the test files of one integration")
     tests.add_argument("name")
     changed = sub.add_parser("affected", help="integrations a change can break")
     changed.add_argument("files", nargs="*")
     args = parser.parse_args(argv)
+
+    if args.command in ("cloud", "clouds"):
+        clouds = load_clouds()
+        if args.command == "clouds":
+            print("\n".join(clouds))
+            return 0
+        if args.name not in clouds:
+            print(
+                f"slim-check: unknown cloud {args.name!r}; the manifest has: "
+                f"{', '.join(clouds)}",
+                file=sys.stderr,
+            )
+            return 2
+        return 1 if check_cloud(args.name, clouds) else 0
 
     integrations = load_manifest()
     by_name = {i.name: i for i in integrations}

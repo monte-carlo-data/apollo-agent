@@ -30,18 +30,27 @@ def parse_requirements(file_name: str) -> list[str]:
 
 
 def integration_extras() -> dict[str, list[str]]:
-    """One extra per integration in the manifest, from requirements/<name>.in, plus `all`.
+    """One extra per integration in the manifest, from requirements/<name>.in, one per cloud
+    with SDKs of its own (`cloud-<name>`, from requirements/cloud-<name>.in), plus `all`.
 
-    The manifest names the integrations; tests/test_requirements.py checks that every one has
-    its requirements file and that no other file is there.
+    The manifest names the integrations and clouds; tests/test_requirements.py checks that every
+    one has its requirements file and that no other file is there.
     """
     manifest = tomllib.loads(
         (ROOT / "apollo" / "integrations" / "integrations.toml").read_text()
     )
+    names = [
+        *(
+            f"cloud-{name}"
+            for name, cloud in manifest["clouds"].items()
+            if cloud["imports"]
+        ),
+        *manifest["integrations"],
+    ]
     extras = {
         name: parse_requirements(f"requirements/{name}.in")
         + EXTRA_ONLY_REQUIREMENTS.get(name, [])
-        for name in manifest["integrations"]
+        for name in names
     }
     extras[ALL_INTEGRATIONS] = sorted({req for reqs in extras.values() for req in reqs})
     return extras

@@ -398,7 +398,9 @@ def test_the_selection_file_never_ships():
     assert copies
     for text in copies:
         source = text.split()[-2]
-        assert source in ("/out/requirements.txt", "/out/marker/"), text
+        assert source in ("/out/requirements.txt", "/out/marker/") or re.fullmatch(
+            r"/out/clouds/(aws|gcp|azure|generic)/marker/", source
+        ), text
 
 
 def test_a_missing_selection_list_fails_the_build():

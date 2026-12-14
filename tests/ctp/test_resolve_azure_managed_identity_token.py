@@ -18,7 +18,6 @@ from apollo.integrations.ctp.transforms.resolve_azure_managed_identity_token imp
     ResolveAzureManagedIdentityTokenTransform,
 )
 
-_MODULE = "apollo.integrations.ctp.transforms.resolve_azure_managed_identity_token"
 _FAKE_TOKEN = "fake-entra-access-token"
 _FAKE_CLIENT_ID = "00000000-1111-2222-3333-444444444444"
 
@@ -45,7 +44,7 @@ def _run(raw: dict, step: TransformStep | None = None) -> PipelineState:
     return state
 
 
-@patch(f"{_MODULE}.ManagedIdentityCredential")
+@patch("azure.identity.ManagedIdentityCredential")
 class TestResolveAzureManagedIdentityTokenTransform(TestCase):
     def _credential(self, mock_cls) -> MagicMock:
         credential = mock_cls.return_value.__enter__.return_value

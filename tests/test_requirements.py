@@ -1,8 +1,9 @@
 """The requirements layout agrees with the integration manifest, the lock and setup.py.
 
-- requirements/ holds core.in plus one <name>.in per integration in the manifest, nothing else,
-  and requirements.in includes exactly those files;
-- a package has one owner: core, or integrations that all give it the same specifier;
+- requirements/ holds core.in, cloud-<name>.in per cloud with SDKs of its own and one <name>.in
+  per integration in the manifest, nothing else, and requirements.in includes exactly those;
+- a package has one owner: core, or clouds and integrations that all give it the same specifier;
+- core installs no cloud SDK: each cloud's modules come from its own file only;
 - requirements.txt was compiled from these files: every requirement of every file is in the lock
   under that file, and every locked package is needed by core or some integration;
 - each integration's driver modules (manifest `imports`) are installed by core plus its own
@@ -48,6 +49,15 @@ _spec.loader.exec_module(select_requirements)
 MANIFEST = tomllib.loads(MANIFEST_PATH.read_text())
 INTEGRATIONS: dict[str, dict] = MANIFEST["integrations"]
 NAMES = list(INTEGRATIONS)
+CLOUDS: dict[str, dict] = MANIFEST["clouds"]
+# Requirement files of the clouds with SDKs of their own (cloud-gcp, cloud-azure).
+CLOUD_FILES = [
+    file
+    for files in select_requirements.cloud_requirements(MANIFEST).values()
+    for file in files
+]
+# Every file besides core: clouds and integrations, each also a pip extra.
+EXTRA_FILES = [*CLOUD_FILES, *NAMES]
 LOCK = select_requirements.parse_lock((ROOT / "requirements.txt").read_text())
 LOCKED = {p.name: p for p in LOCK}
 
@@ -84,8 +94,11 @@ FILE_SPECS = {path.stem: _specs(path) for path in sorted(REQUIREMENTS_DIR.glob("
 def test_one_requirements_file_per_integration_and_core():
     files = (p for p in REQUIREMENTS_DIR.iterdir() if not p.name.startswith("."))
     assert sorted(p.name for p in files) == sorted(
-        f"{name}.in" for name in ["core", *NAMES]
-    ), "requirements/ must hold core.in plus <name>.in for each integration in the manifest"
+        f"{name}.in" for name in ["core", *EXTRA_FILES]
+    ), (
+        "requirements/ must hold core.in, cloud-<name>.in for each cloud with imports and "
+        "<name>.in for each integration in the manifest"
+    )
 
 
 def test_integration_names_are_valid_extras():
@@ -93,6 +106,14 @@ def test_integration_names_are_valid_extras():
     for name in NAMES:
         assert re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)*", name), name
     assert "all" not in NAMES and "core" not in NAMES
+    assert not any(name.startswith(select_requirements.CLOUD_PREFIX) for name in NAMES)
+
+
+def test_cloud_files():
+    assert CLOUD_FILES == ["cloud-gcp", "cloud-azure"]
+    assert not CLOUDS["aws"][
+        "imports"
+    ], "aws runs on core (boto3): no requirements file"
 
 
 def test_requirements_in_includes_every_file_and_nothing_else():
@@ -101,20 +122,20 @@ def test_requirements_in_includes_every_file_and_nothing_else():
         for line in (ROOT / "requirements.in").read_text().splitlines()
     ]
     assert [line for line in lines if line] == [
-        f"-r requirements/{name}.in" for name in ["core", *NAMES]
+        f"-r requirements/{name}.in" for name in ["core", *EXTRA_FILES]
     ]
 
 
 def test_core_packages_are_not_repeated_by_an_integration():
     core = FILE_SPECS["core"].keys()
-    for name in NAMES:
+    for name in EXTRA_FILES:
         repeated = sorted(core & FILE_SPECS[name].keys())
         assert not repeated, f"requirements/{name}.in repeats core packages {repeated}"
 
 
 def test_shared_packages_have_the_same_specifier_everywhere():
     seen: dict[str, tuple[str, tuple[str, ...]]] = {}
-    for name in NAMES:
+    for name in EXTRA_FILES:
         for package, spec in FILE_SPECS[name].items():
             if package in seen:
                 other, other_spec = seen[package]
@@ -126,7 +147,7 @@ def test_shared_packages_have_the_same_specifier_everywhere():
                 seen[package] = (name, spec)
 
 
-@pytest.mark.parametrize("file", ["core", *NAMES])
+@pytest.mark.parametrize("file", ["core", *EXTRA_FILES])
 def test_lock_was_compiled_from_the_file(file: str):
     source = f"requirements/{file}.in"
     for package in FILE_SPECS[file]:
@@ -144,12 +165,12 @@ def test_lock_was_compiled_from_the_file(file: str):
 
 
 def test_every_locked_package_belongs_to_core_or_an_integration():
-    sources = {f"requirements/{name}.in" for name in ["core", *NAMES]}
+    sources = {f"requirements/{name}.in" for name in ["core", *EXTRA_FILES]}
     for package in LOCK:
         assert (
             package.files <= sources
         ), f"{package.name} comes from {sorted(package.files - sources)}"
-    selected = {p.name for p in select_requirements.select(LOCK, NAMES)}
+    selected = {p.name for p in select_requirements.select(LOCK, EXTRA_FILES)}
     orphans = sorted(LOCKED.keys() - selected)
     assert not orphans, f"locked but needed by no integration nor core: {orphans}"
 
@@ -235,7 +256,7 @@ def _closure_gaps(selected: set[str]) -> list[tuple[str, str]]:
     return sorted(set(gaps))
 
 
-@pytest.mark.parametrize("name", [None, *NAMES])
+@pytest.mark.parametrize("name", [None, *EXTRA_FILES])
 def test_selection_is_dependency_closed(name: str | None):
     """A selection installs with --no-deps: every dependency of a selected package is selected."""
     selected = {
@@ -269,6 +290,46 @@ def test_selection_installs_the_integrations_drivers(name: str):
             f"requirements/{name}.in does not install"
         )
         assert not dists & core, f"core installs {module}, the driver of {name}"
+
+
+def _cloud_distributions(cloud: str) -> dict[str, set[str]]:
+    sdks = {module: _distributions(module) for module in CLOUDS[cloud]["imports"]}
+    if any(not dists for dists in sdks.values()):
+        message = f"cloud {cloud}: an SDK is not installed here ({sdks})"
+        if os.environ.get(REQUIRE_DRIVERS_ENV):
+            pytest.fail(message)
+        pytest.skip(message)
+    return sdks
+
+
+@pytest.mark.parametrize("cloud", [c for c in CLOUDS if CLOUDS[c]["imports"]])
+def test_cloud_sdks_come_from_the_clouds_file_not_core(cloud: str):
+    files = select_requirements.cloud_requirements(MANIFEST)[cloud]
+    selected = {p.name for p in select_requirements.select(LOCK, files)}
+    core = {p.name for p in select_requirements.select(LOCK, [])}
+    for module, dists in _cloud_distributions(cloud).items():
+        assert dists & selected, (
+            f"cloud {cloud} imports {module} (from {sorted(dists)}), which core plus "
+            f"requirements/cloud-{cloud}.in does not install"
+        )
+        assert not dists & core, f"core installs {module}, an SDK of cloud {cloud}"
+
+
+def test_core_installs_no_package_of_a_cloud_sdk():
+    """A Lambda image (aws) with one integration ships no Azure or GCP SDK package: what each
+    cloud's file adds to core stays out of core."""
+    core = {p.name for p in select_requirements.select(LOCK, [])}
+    for file in CLOUD_FILES:
+        added = {p.name for p in select_requirements.select(LOCK, [file])} - core
+        assert added, f"requirements/{file}.in adds nothing to core"
+    for package in (
+        "azure-identity",
+        "google-cloud-storage",
+        "grpcio",
+        "msal",
+        "protobuf",
+    ):
+        assert package not in core, package
 
 
 # Optional dependencies of a driver (Requires-Dist with an `extra ==` marker) that the full lock
@@ -306,6 +367,15 @@ OPTIONAL_NOT_NEEDED: dict[tuple[str, str], str] = {
     ("oracledb", "pandas"): "test extra",
     ("oracledb", "pyarrow"): "test extra",
     ("simple-salesforce", "pytz"): "test extra",
+    (
+        "snowflake-connector-python",
+        "azure-identity",
+    ): "workload identity federation on Azure only; the agent authenticates with a password, a "
+    "key pair or OAuth",
+    (
+        "presto-python-client",
+        "google-auth",
+    ): "Google authentication only; the agent authenticates with BasicAuthentication",
 }
 
 
@@ -397,15 +467,15 @@ def test_setup_declares_core_and_one_extra_per_integration():
         select_requirements.normalize(_SPEC_NAME_RE.match(r).group(1)) for r in core
     } == set(FILE_SPECS["core"])
     extras = kwargs["extras_require"]
-    assert sorted(extras) == sorted([*NAMES, "all"])
-    for name in NAMES:
+    assert sorted(extras) == sorted([*EXTRA_FILES, "all"])
+    for name in EXTRA_FILES:
         assert sorted(" ".join(r.split()) for r in extras[name]) == sorted(
             [
                 *(line for lines in FILE_SPECS[name].values() for line in lines),
                 *extra_only.get(name, []),
             ]
         )
-    assert set(extras["all"]) == {r for name in NAMES for r in extras[name]}
+    assert set(extras["all"]) == {r for name in EXTRA_FILES for r in extras[name]}
     assert not core & set(extras["all"])
 
 

@@ -134,7 +134,7 @@ connection_types = ["tableau"]
 imports = ["tableauserverclient"]
 
 [integrations.power-bi]
-# Authenticates with msal, which also comes with the Azure SDK the agent itself uses.
+# Authenticates with msal (requirements/power-bi.in), whatever cloud the agent runs on.
 connection_types = ["power-bi"]
 imports = []
 
@@ -158,6 +158,41 @@ imports = []
 [integrations.mcp]
 connection_types = ["mcp"]
 imports = ["mcp"]
+
+# Clouds: the cloud an agent runs on. Its credential backends, storage and their SDKs belong to
+# it, not to core: a custom image (a MCD_INTEGRATIONS selection) ships only the SDKs of the
+# cloud it was built for, and refuses the other clouds' credential backends and storage types
+# with the same "This agent image was built without ..." error as a left-out integration. A
+# full image ships every cloud and refuses nothing. The cloud follows the Dockerfile target
+# (lambda and aws_proxied: aws; cloudrun: gcp; azure: azure); the generic target takes the
+# MCD_CLOUD build argument (a cloud name below, or `none` for no cloud). See
+# docs/custom-images.md.
+#
+# [clouds.<name>]
+#   credentials  `self_hosted_credentials_type` values (apollo/credentials/factory.py) it serves
+#   storage      `MCD_STORAGE` storage types (apollo/integrations/storage/factory.py) it serves
+#   imports      modules of its SDKs, from requirements/cloud-<name>.in (the extra
+#                mcd-agent[cloud-<name>]). Empty, and no requirements file, when the cloud runs
+#                on core packages (aws: boto3). An image of another cloud must not have them,
+#                unless a selected integration's own packages install them.
+#
+# Credential backends and storage types not listed here (env_var, file, S3_COMPATIBLE) belong to
+# no cloud and are always served.
+
+[clouds.aws]
+credentials = ["aws_secrets_manager"]
+storage = ["S3"]
+imports = []
+
+[clouds.gcp]
+credentials = ["gcp_secret_manager"]
+storage = ["GCS"]
+imports = ["google.cloud.secretmanager_v1", "google.cloud.storage"]
+
+[clouds.azure]
+credentials = ["azure_key_vault"]
+storage = ["AZURE_BLOB"]
+imports = ["azure.identity", "azure.keyvault.secrets", "azure.storage.blob", "azure.mgmt.storage"]
 
 # System packages: what the image installs outside Python, one entry per logical piece, named by
 # the system_packages lists above (core's pieces are in every image). The Dockerfile installs a

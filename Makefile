@@ -37,6 +37,8 @@ publish-docs: generate-docs
 # linux/amd64 and runs the same checks CI runs: make image-check TARGET=lambda
 # MCD_INTEGRATIONS selects the integrations the image ships (docs/custom-images.md):
 # make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
+# A slim generic image also needs MCD_CLOUD (aws, gcp, azure or none):
+# make image-check TARGET=generic MCD_INTEGRATIONS=oracle MCD_CLOUD=aws
 # The local build reports version 0.0.0-local, build 1: a selection must have a positive build
 # number (docs/custom-images.md); 1 is a stand-in, never a release's.
 # IMAGE checks an image you already built, without building:
@@ -52,6 +54,9 @@ endif
 ifneq ($(origin IMAGE),command line)
 override IMAGE:=
 endif
+ifneq ($(origin MCD_CLOUD),command line)
+override MCD_CLOUD:=
+endif
 # A tag of this run's own, so runs sharing a Docker daemon don't overwrite each other's image.
 ifneq ($(filter image-check,$(MAKECMDGOALS)),)
 CHECK_TAG:=apollo-check:$(TARGET)-$(shell date +%Y%m%d%H%M%S)-$(shell echo $$$$)
@@ -60,7 +65,7 @@ image-check:
 ifeq ($(IMAGE),)
 	docker buildx build --platform linux/amd64 --target $(TARGET) \
 		--build-arg code_version=0.0.0-local --build-arg build_number=1 \
-		--build-arg MCD_INTEGRATIONS="$(MCD_INTEGRATIONS)" \
+		--build-arg MCD_INTEGRATIONS="$(MCD_INTEGRATIONS)" --build-arg MCD_CLOUD="$(MCD_CLOUD)" \
 		--tag $(CHECK_TAG) --load .
 	python3 scripts/image_checks/check_image.py --target $(TARGET) --image $(CHECK_TAG) \
 		--expected-version 0.0.0-local,1

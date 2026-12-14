@@ -199,6 +199,159 @@ def test_custom_build_with_a_release_version_and_full_build_with_defaults_pass(
 # -- Dockerfile ------------------------------------------------------------------------------
 
 
+# -- clouds (MCD_CLOUD, requirements/cloud-<name>.in) ---------------------------------------
+
+_TARGET_CLOUDS = ("aws", "gcp", "azure")
+
+
+def _cloud_lines(out, target):
+    text = (out / "clouds" / target / "requirements.txt").read_text()
+    return [line for line in text.splitlines() if line and not line.startswith("#")]
+
+
+def _cloud_names(out, target):
+    return {
+        select_integrations.select_requirements.normalize(re.split(r"[=<>\[ ;]", l)[0])
+        for l in _cloud_lines(out, target)
+    }
+
+
+def _cloud_marker(out, target):
+    marker = out / "clouds" / target / "marker" / "custom_build_cloud"
+    return marker.read_text() if marker.exists() else None
+
+
+def test_all_installs_no_cloud_and_writes_no_cloud_marker(tmp_path):
+    proc = _run_select(tmp_path, "all")
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out"
+    for target in (*_TARGET_CLOUDS, "generic"):
+        assert _cloud_lines(out, target) == [], target
+        assert not any((out / "clouds" / target / "marker").iterdir()), target
+        assert not (out / "clouds" / target / "missing").exists(), target
+
+
+def test_selection_adds_only_its_clouds_sdks(tmp_path):
+    proc = _run_select(tmp_path, "snowflake")
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out"
+    base = (out / "requirements.txt").read_text()
+    assert "azure" not in base and "google" not in base and "grpcio" not in base
+    assert _cloud_lines(out, "aws") == []  # boto3 is core
+    gcp, azure = _cloud_names(out, "gcp"), _cloud_names(out, "azure")
+    assert {"google-cloud-secret-manager", "google-cloud-storage", "grpcio"} <= gcp
+    assert {
+        "azure-identity",
+        "azure-keyvault-secrets",
+        "azure-storage-blob",
+        "msal",
+    } <= azure
+    assert not any(n.startswith("azure") or n == "msal" for n in gcp)
+    assert not any(n.startswith(("google", "grpc")) for n in azure)
+    lock_lines = set(LOCK.read_text().splitlines())
+    for target in _TARGET_CLOUDS:
+        assert all(line in lock_lines for line in _cloud_lines(out, target))
+        assert _cloud_marker(out, target) == f"{target}\n"
+
+
+def test_cloud_packages_an_integration_already_installs_are_not_repeated(tmp_path):
+    proc = _run_select(tmp_path, "bigquery")
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out"
+    base = (out / "requirements.txt").read_text()
+    assert "\ngoogle-auth==" in base  # BigQuery keeps its Google libraries on any cloud
+    gcp = _cloud_names(out, "gcp")
+    assert "google-cloud-storage" in gcp and "google-auth" not in gcp
+
+
+def test_generic_selection_needs_a_cloud(tmp_path):
+    proc = _run_select(tmp_path, "snowflake")
+    assert proc.returncode == 0, proc.stderr
+    generic = tmp_path / "out" / "clouds" / "generic"
+    assert "--build-arg MCD_CLOUD=" in (generic / "missing").read_text()
+    assert _cloud_marker(tmp_path / "out", "generic") is None
+
+
+@pytest.mark.parametrize("cloud", [*_TARGET_CLOUDS, "none", " GCP "])
+def test_generic_gets_the_cloud_it_names(tmp_path, cloud):
+    proc = _run_select(tmp_path, "snowflake", "--cloud", cloud)
+    assert proc.returncode == 0, proc.stderr
+    out = tmp_path / "out"
+    expected = cloud.strip().lower()
+    assert not (out / "clouds" / "generic" / "missing").exists()
+    assert _cloud_marker(out, "generic") == f"{expected}\n"
+    same = _cloud_lines(out, expected) if expected != "none" else []
+    assert _cloud_lines(out, "generic") == same
+
+
+@pytest.mark.parametrize(
+    "selection, cloud, message",
+    [
+        (
+            "snowflake",
+            "gcs",
+            "MCD_CLOUD='gcs': unknown cloud. Known: aws, gcp, azure, none",
+        ),
+        (
+            "all",
+            "aws",
+            "MCD_CLOUD='aws' with MCD_INTEGRATIONS=all: a full image has every cloud",
+        ),
+    ],
+)
+def test_invalid_cloud_fails_with_one_readable_line(
+    tmp_path, selection, cloud, message
+):
+    proc = _run_select(tmp_path, selection, "--cloud", cloud)
+    assert proc.returncode == 2
+    assert proc.stderr.startswith(f"select_integrations: {message}"), proc.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_selection_stage_passes_the_cloud():
+    preamble = DOCKERFILE.split("\nFROM ", 1)[0]
+    assert re.search(r'^ARG MCD_CLOUD=""$', preamble, flags=re.M)
+    stage = _stages()["integration-selection"]
+    assert re.search(r"^ARG MCD_CLOUD$", stage, flags=re.M)
+    assert '--cloud "$MCD_CLOUD"' in stage
+
+
+@pytest.mark.parametrize(
+    "install_stage, marker_stage, target, agent_dir",
+    [
+        ("generic", "generic", "generic", "./apollo/agent/"),
+        ("aws_proxied", "aws_proxied", "aws", "./apollo/agent/"),
+        ("cloudrun", "cloudrun", "gcp", "./apollo/agent/"),
+        ("lambda-builder", "lambda", "aws", '"${LAMBDA_TASK_ROOT}/apollo/agent/"'),
+        ("azure", "azure", "azure", "/home/site/wwwroot/apollo/agent/"),
+    ],
+)
+def test_every_target_installs_and_marks_its_cloud(
+    install_stage, marker_stage, target, agent_dir
+):
+    stages = _stages()
+    mount = (
+        "--mount=type=bind,from=integration-selection,"
+        f"source=/out/clouds/{target},target=/tmp/build/cloud"
+    )
+    assert mount in stages[install_stage]
+    assert "-r /tmp/build/cloud/requirements.txt" in stages[install_stage]
+    marker = (
+        "COPY --from=integration-selection --chown=mcdagent:mcdagent "
+        f"/out/clouds/{target}/marker/ {agent_dir}"
+    )
+    assert marker in stages[marker_stage]
+    if target == "generic":
+        assert "if [ -e /tmp/build/cloud/missing ]" in stages[install_stage]
+    else:
+        # MCD_CLOUD is for the generic target only
+        assert re.search(r"^ARG MCD_CLOUD$", stages[install_stage], flags=re.M)
+        assert (
+            'if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target'
+            in (stages[install_stage])
+        )
+
+
 def _stages():
     """{stage name: body} of the Dockerfile."""
     parts = re.split(r"^FROM .* AS (\S+)\s*$", DOCKERFILE, flags=re.M)
@@ -507,6 +660,160 @@ def test_selection_import_failures(capsys):
     assert "1/2 imports and probes (1 not shipped)" in out
 
 
+# -- clouds -------------------------------------------------------------------------------
+
+CLOUDS = {
+    name: list(cloud.get("imports", []))
+    for name, cloud in tomllib.loads(
+        (ROOT / "apollo" / "integrations" / "integrations.toml").read_text()
+    )["clouds"].items()
+}
+
+
+def _cloud_info(selection, cloud=None, marker=None):
+    info = _info(selection, marker)
+    info["clouds"] = CLOUDS
+    info["cloud_marker"] = (
+        {"exists": True, "content": f"{cloud}\n"} if cloud else {"exists": False}
+    )
+    return info
+
+
+_SNOWFLAKE = {"exists": True, "content": "snowflake\n"}
+
+
+@pytest.mark.parametrize(
+    "target, info, failure",
+    [
+        ("lambda", _cloud_info("all"), None),
+        ("lambda", _cloud_info("snowflake", "aws", _SNOWFLAKE), None),
+        ("cloudrun", _cloud_info("snowflake", "gcp", _SNOWFLAKE), None),
+        ("azure", _cloud_info("snowflake", "azure", _SNOWFLAKE), None),
+        ("aws_proxied", _cloud_info("snowflake", "aws", _SNOWFLAKE), None),
+        ("generic", _cloud_info("snowflake", "none", _SNOWFLAKE), None),
+        ("generic", _cloud_info("snowflake", "gcp", _SNOWFLAKE), None),
+        (
+            "lambda",
+            _cloud_info("all", "aws"),
+            "cloud marker apollo/agent/custom_build_cloud found in a full image",
+        ),
+        (
+            "lambda",
+            _cloud_info("snowflake", None, _SNOWFLAKE),
+            "cloud marker apollo/agent/custom_build_cloud missing",
+        ),
+        (
+            "lambda",
+            _cloud_info("snowflake", "gcp", _SNOWFLAKE),
+            "does not match the lambda target",
+        ),
+        (
+            "generic",
+            _cloud_info("snowflake", "mars", _SNOWFLAKE),
+            "names an unknown cloud",
+        ),
+    ],
+)
+def test_check_cloud_marker(target, info, failure, capsys):
+    checker = FakeChecker(info, target=target)
+    checker.check_selection()
+    headlines = [f.headline for f in checker.report.failures]
+    if failure is None:
+        assert headlines == []
+    else:
+        assert len(headlines) == 1 and failure in headlines[0], headlines
+
+
+def test_cloud_marker_is_not_checked_on_an_image_from_before_the_split():
+    checker = FakeChecker(_info("snowflake", _SNOWFLAKE))
+    checker.check_selection()
+    assert checker.report.failures == []
+
+
+def test_full_plan_imports_every_cloud():
+    plan = check_image.import_plan(None, INTEGRATIONS, ("handler",), CLOUDS, None)
+    for modules in CLOUDS.values():
+        assert set(modules) <= set(plan.modules)
+    assert plan.absent == {}
+
+
+def test_cloud_plan():
+    plan = check_image.import_plan(
+        ["snowflake"], INTEGRATIONS, ("handler",), CLOUDS, "aws"
+    )
+    assert plan.absent["azure.keyvault.secrets"] == "cloud-azure"
+    assert plan.absent["google.cloud.storage"] == "cloud-gcp"
+    plan = check_image.import_plan(
+        ["snowflake"], INTEGRATIONS, ("handler",), CLOUDS, "gcp"
+    )
+    assert "google.cloud.storage" in plan.modules
+    assert "google.cloud.storage" not in plan.absent
+    assert plan.absent["azure.identity"] == "cloud-azure"
+    plan = check_image.import_plan(
+        ["snowflake"], INTEGRATIONS, ("handler",), CLOUDS, "none"
+    )
+    assert {m for ms in CLOUDS.values() for m in ms} <= set(plan.absent)
+
+
+def test_cloud_requirements():
+    assert check_image.cloud_requirements("gcp", CLOUDS) == ["cloud-gcp"]
+    assert check_image.cloud_requirements("aws", CLOUDS) == []
+    assert check_image.cloud_requirements("none", CLOUDS) == []
+    assert check_image.cloud_requirements(None, CLOUDS) == []
+
+
+def test_another_clouds_sdk_in_a_slim_image_fails(capsys):
+    imports = {
+        "imports": [{"name": "snowflake.connector", "ok": True}],
+        "probes": [],
+        "absent": [
+            {
+                "name": "azure.identity",
+                "ok": False,
+                "error": "installed at /var/task/azure/identity",
+                "providers": ["azure-identity"],
+            },
+            {"name": "google.cloud.storage", "ok": True},
+        ],
+    }
+    checker = FakeChecker(_cloud_info("snowflake", "aws", _SNOWFLAKE), imports)
+    checker.check_imports()
+    headlines = [f.headline for f in checker.report.failures]
+    assert headlines == [
+        "azure.identity (cloud-azure) is not absent although the image is built for cloud"
+        " aws (MCD_INTEGRATIONS=snowflake) in the lambda image",
+    ]
+    request = checker.requests[-1]
+    assert "azure.identity" in request["absent"]
+    assert "google.cloud.secretmanager_v1" in request["absent"]
+
+
+def test_a_cloud_library_an_integration_ships_is_not_a_failure(capsys):
+    # BigQuery keeps its Google libraries on any cloud: google-auth, not a cloud SDK module,
+    # but the check judges shipped modules by the selection's packages plus its cloud's.
+    checker = FakeChecker(
+        _cloud_info("snowflake", "gcp", _SNOWFLAKE),
+        {
+            "imports": [{"name": "google.cloud.storage", "ok": True}],
+            "probes": [],
+            "absent": [
+                {
+                    "name": "azure.identity",
+                    "ok": False,
+                    "error": "installed",
+                    "providers": ["azure-identity"],
+                }
+            ],
+        },
+        target="cloudrun",
+    )
+    shipped = check_image.selection_packages(["snowflake", "cloud-gcp"])
+    assert shipped is not None and "google-cloud-storage" in shipped
+    assert "azure-identity" not in shipped
+    checker.check_imports()
+    assert len(checker.report.failures) == 1  # azure-identity is not the gcp image's
+
+
 # -- in_image.py -------------------------------------------------------------------------
 
 
@@ -592,8 +899,16 @@ def test_probe_build_info(tmp_path):
         "selection": None,
         "integrations": {"snowflake": ["snowflake.connector"]},
         "marker": {"exists": False},
+        "cloud_marker": {"exists": False},
     }
+    (tmp_path / "apollo" / "integrations" / "integrations.toml").write_text(
+        '[core]\nconnection_types = ["http"]\n'
+        '[integrations.snowflake]\nconnection_types = ["snowflake"]\n'
+        'imports = ["snowflake.connector"]\n'
+        '[clouds.aws]\nimports = []\n[clouds.gcp]\nimports = ["google.cloud.storage"]\n'
+    )
     (tmp_path / "apollo" / "agent" / "custom_build").write_text("snowflake\n")
+    (tmp_path / "apollo" / "agent" / "custom_build_cloud").write_text("aws\n")
     custom = _probe(
         {"mode": "build-info"},
         cwd=tmp_path,
@@ -601,6 +916,8 @@ def test_probe_build_info(tmp_path):
     )
     assert custom["selection"] == "snowflake"
     assert custom["marker"] == {"exists": True, "content": "snowflake\n"}
+    assert custom["cloud_marker"] == {"exists": True, "content": "aws\n"}
+    assert custom["clouds"] == {"aws": [], "gcp": ["google.cloud.storage"]}
 
 
 def test_probe_build_info_without_manifest(tmp_path):

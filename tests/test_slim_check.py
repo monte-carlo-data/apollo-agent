@@ -685,3 +685,81 @@ def _helper_tree(root):
 def test_affected_shared_helpers(tmp_path, path, expected):
     _helper_tree(tmp_path)
     assert slim_check.affected([path], FAKE_OWN, tmp_path) == expected
+
+
+# --- clouds ----------------------------------------------------------------------------------
+
+FAKE_CLOUDS = {
+    "aws": (),
+    "gcp": ("slim_fake_gcp_sdk",),
+    "azure": ("slim_fake_azure_sdk",),
+}
+
+
+@pytest.fixture(autouse=True)
+def _forget_fake_cloud_sdks(monkeypatch):
+    """Each test sees only the fake cloud SDKs it writes: none stays imported across tests."""
+    for module in ("slim_fake_gcp_sdk", "slim_fake_azure_sdk"):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    yield
+    for module in ("slim_fake_gcp_sdk", "slim_fake_azure_sdk"):
+        sys.modules.pop(module, None)
+
+
+def test_cloud_agent_modules_cover_the_manifest_clouds():
+    clouds = slim_check.load_clouds()
+    assert set(slim_check.CLOUD_AGENT_MODULES) == set(clouds)
+    for modules in slim_check.CLOUD_AGENT_MODULES.values():
+        for module in modules:
+            path = ROOT / (module.replace(".", "/") + ".py")
+            assert path.is_file(), module
+
+
+def test_cloud_passes_with_its_sdk_and_without_the_others(
+    tmp_path, monkeypatch, capsys
+):
+    (tmp_path / "slim_fake_gcp_sdk.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(slim_check, "CLOUD_AGENT_MODULES", {})
+    assert slim_check.check_cloud("gcp", FAKE_CLOUDS) == []
+    assert "slim-check cloud-gcp: ok (1 modules import" in capsys.readouterr().out
+
+
+def test_cloud_reports_its_missing_sdk(monkeypatch):
+    monkeypatch.setattr(slim_check, "CLOUD_AGENT_MODULES", {})
+    failures = slim_check.check_cloud("gcp", FAKE_CLOUDS)
+    assert len(failures) == 1
+    assert failures[0].startswith(
+        "slim-check cloud-gcp: slim_fake_gcp_sdk does not import"
+    )
+    assert "requirements/cloud-gcp.in" in failures[0]
+
+
+def test_cloud_reports_another_clouds_sdk(tmp_path, monkeypatch):
+    (tmp_path / "slim_fake_azure_sdk.py").write_text("")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(slim_check, "CLOUD_AGENT_MODULES", {})
+    failures = slim_check.check_cloud("aws", FAKE_CLOUDS)
+    assert failures == [
+        "slim-check cloud-aws: slim_fake_azure_sdk (cloud azure) is installed by mcd-agent "
+        "(core): an image for aws would ship another cloud's SDK; its package belongs in "
+        "requirements/cloud-azure.in only"
+    ]
+
+
+def test_clouds_command_lists_the_manifest_clouds():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "clouds"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == list(slim_check.load_clouds())
+
+
+def test_unknown_cloud_exits_2():
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "cloud", "mars"], capture_output=True, text=True
+    )
+    assert result.returncode == 2
+    assert "unknown cloud 'mars'" in result.stderr

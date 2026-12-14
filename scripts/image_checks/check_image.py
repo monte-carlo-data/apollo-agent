@@ -19,6 +19,12 @@ the selected integrations' modules must import, the other integrations' driver m
 absent, the custom build marker must list the selection, and the system packages the manifest
 gives each integration (``[system_packages]``) must be there for the selected integrations and
 absent for the others. An image built with ``all`` must have every one of them.
+
+The same goes for the cloud SDKs (the manifest's ``[clouds]``): a custom image carries the cloud
+marker of the cloud its target runs on (lambda and aws_proxied aws, cloudrun gcp, azure azure;
+generic the MCD_CLOUD it was built with), that cloud's SDK modules must import, and the other
+clouds' must be absent unless the selection's own packages install them (BigQuery's Google
+libraries). A full image has no cloud marker and every cloud's SDK.
 """
 
 from __future__ import annotations
@@ -104,6 +110,8 @@ CORE_NATIVE_MODULES: tuple[str, ...] = ("cryptography.hazmat.bindings._rust",)
 SELECTION_ENV = "MCD_INTEGRATIONS"
 ALL_INTEGRATIONS = "all"
 MARKER_PATH = "apollo/agent/custom_build"
+CLOUD_MARKER_PATH = "apollo/agent/custom_build_cloud"
+NO_CLOUD = "none"
 # System libraries outside site-packages that drivers load.
 # Not /opt/oracle-pki: the JRE's libraries reach libjvm.so through the java launcher, not their
 # RUNPATH, so ldd can't resolve them; the "Oracle orapki wallet" probe runs the JRE instead.
@@ -212,6 +220,9 @@ class Target:
     base_microsoft_odbc: tuple[str, ...] = ()
     # Microsoft's SQL Server command-line tools the base image ships (under /opt).
     base_microsoft_tools: tuple[str, ...] = ()
+    # The cloud (manifest `[clouds]`) a custom image of this target is built for; None for
+    # generic, which takes it from the MCD_CLOUD build argument (read from its cloud marker).
+    cloud: str | None = None
 
 
 VENV_PYTHON = "/app/.venv/bin/python"
@@ -242,6 +253,7 @@ TARGETS: dict[str, Target] = {
         workdir="/app",
         entry_modules=("apollo.interfaces.aws.main",),
         servers=(Server("aws_proxied"),),
+        cloud="aws",
     ),
     "cloudrun": Target(
         python=VENV_PYTHON,
@@ -249,6 +261,7 @@ TARGETS: dict[str, Target] = {
         entry_modules=("apollo.interfaces.cloudrun.main", "google.cloud.logging"),
         env=GCP_ENV,
         servers=(Server("cloudrun"),),
+        cloud="gcp",
     ),
     "lambda": Target(
         python="/var/lang/bin/python3",
@@ -257,6 +270,7 @@ TARGETS: dict[str, Target] = {
         env=LAMBDA_ENV,
         lambda_handler=True,
         package_manager="dnf",
+        cloud="aws",
     ),
     "azure": Target(
         python="python",
@@ -266,6 +280,7 @@ TARGETS: dict[str, Target] = {
         azure_host=True,
         base_microsoft_odbc=("msodbcsql18",),
         base_microsoft_tools=("mssql-tools18",),
+        cloud="azure",
     ),
 }
 ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
@@ -450,15 +465,35 @@ class ImportPlan:
     )  # module -> integration left out
 
 
+def cloud_requirements(
+    cloud: str | None, clouds: dict[str, list[str]] | None
+) -> list[str]:
+    """The requirement name (scripts/select_requirements.py) the cloud's SDKs add: cloud-<name>
+    for a cloud with SDKs of its own, none for one that runs on core (aws) or no cloud.
+    """
+    if cloud is None or not clouds or not clouds.get(cloud):
+        return []
+    return [f"cloud-{cloud}"]
+
+
 def import_plan(
     selection: list[str] | None,
     integrations: dict[str, list[str]] | None,
     entry_modules: tuple[str, ...],
+    clouds: dict[str, list[str]] | None = None,
+    cloud: str | None = None,
 ) -> ImportPlan:
-    """Every native module and probe for a full image; for a selection, core and the selected
-    integrations' modules, and the other integrations' driver modules as absent."""
+    """Every native module, cloud SDK module and probe for a full image; for a selection, core,
+    the selected integrations' modules and its cloud's SDK modules, and the other integrations'
+    driver modules and the other clouds' SDK modules (owner ``cloud-<name>``) as absent.
+    ``clouds`` is the manifest's cloud -> SDK modules (None: an image from before the cloud
+    split), ``cloud`` the image's cloud (``none`` for no cloud)."""
     if selection is None or integrations is None:
-        return ImportPlan(list(NATIVE_MODULES) + list(entry_modules), list(PROBES))
+        every_cloud = [m for modules in (clouds or {}).values() for m in modules]
+        return ImportPlan(
+            list(dict.fromkeys([*NATIVE_MODULES, *every_cloud, *entry_modules])),
+            list(PROBES),
+        )
     selected = [m for name in selection for m in integrations.get(name, [])]
     absent = {
         module: name
@@ -466,7 +501,19 @@ def import_plan(
         if name not in selection
         for module in modules
     }
-    modules = list(dict.fromkeys([*CORE_NATIVE_MODULES, *selected, *entry_modules]))
+    own_cloud = list((clouds or {}).get(cloud or "", []))
+    absent.update(
+        {
+            module: f"cloud-{name}"
+            for name, modules in (clouds or {}).items()
+            if name != cloud
+            for module in modules
+            if module not in own_cloud
+        }
+    )
+    modules = list(
+        dict.fromkeys([*CORE_NATIVE_MODULES, *selected, *own_cloud, *entry_modules])
+    )
     return ImportPlan(
         modules=modules,
         probes=[p for p in PROBES if PROBE_OWNERS[p] in selection],
@@ -618,6 +665,7 @@ class Checker:
                 )
             else:
                 self.report.ok(f"{label}: full image, no custom build marker")
+            self._check_cloud_marker(selection, label)
             return
         expected = ",".join(selection)
         if not marker.get("exists"):
@@ -636,6 +684,56 @@ class Checker:
             )
         else:
             self.report.ok(f"{label}: custom build marker lists {expected}")
+        self._check_cloud_marker(selection, label)
+
+    def image_cloud(self) -> str | None:
+        """The cloud the image's cloud marker names, stripped and lowercase; None without one."""
+        marker = self.build_info().get("cloud_marker") or {}
+        if not marker.get("exists") or "error" in marker:
+            return None
+        return str(marker.get("content", "")).strip().lower()
+
+    def _check_cloud_marker(self, selection: list[str] | None, label: str) -> None:
+        info = self.build_info()
+        clouds = info.get("clouds")
+        if clouds is None:
+            return  # an image from before the cloud split
+        marker = info.get("cloud_marker") or {}
+        if selection is None:
+            if marker.get("exists"):
+                self.report.fail(
+                    f"cloud marker {CLOUD_MARKER_PATH} found in a full image ({label})",
+                    repr(marker.get("content", marker.get("error", ""))),
+                )
+            else:
+                self.report.ok(f"{label}: full image, no cloud marker, every cloud")
+            return
+        if not marker.get("exists"):
+            self.report.fail(
+                f"cloud marker {CLOUD_MARKER_PATH} missing ({label})",
+                "an image built with a selection must carry the cloud it was built for",
+            )
+            return
+        if "error" in marker:
+            self.report.fail(
+                f"cloud marker {CLOUD_MARKER_PATH} is not readable", marker["error"]
+            )
+            return
+        found = self.image_cloud()
+        known = [*clouds, NO_CLOUD]
+        expected = self.target.cloud
+        if found not in known:
+            self.report.fail(
+                f"cloud marker {CLOUD_MARKER_PATH} names an unknown cloud",
+                f"found {marker.get('content')!r}, known: {', '.join(known)}",
+            )
+        elif expected is not None and found != expected:
+            self.report.fail(
+                f"cloud marker {CLOUD_MARKER_PATH} does not match the {self.name} target",
+                f"expected {expected!r}, found {found!r}",
+            )
+        else:
+            self.report.ok(f"{label}: cloud marker names {found}")
 
     def check_system(self) -> None:
         """The manifest's system packages with ``paths`` are in the image exactly when core or a
@@ -752,7 +850,11 @@ class Checker:
             return
         raw, selection = checked
         integrations = self.build_info().get("integrations")
-        plan = import_plan(selection, integrations, self.target.entry_modules)
+        clouds = self.build_info().get("clouds")
+        cloud = self.image_cloud() if selection is not None else None
+        plan = import_plan(
+            selection, integrations, self.target.entry_modules, clouds, cloud
+        )
         request: dict[str, Any] = {
             "mode": "imports",
             "modules": plan.modules,
@@ -774,7 +876,11 @@ class Checker:
         for item in result["probes"]:
             if not item["ok"]:
                 self.report.fail(f"{item['name']} failed to load", item["error"])
-        shipped = selection_packages(selection) if selection is not None else None
+        shipped = (
+            selection_packages(selection + cloud_requirements(cloud, clouds))
+            if selection is not None
+            else None
+        )
         shared = []
         for item in result.get("absent", []):
             verdict = judge_absent(item, shipped)
@@ -795,11 +901,17 @@ class Checker:
                     )
                 else:
                     why = f"from {providers}, which the selection's locked requirements do not install"
-                self.report.fail(
-                    f"{item['name']} ({owner}) is not absent although"
-                    f" {SELECTION_ENV}={raw} leaves {owner} out",
-                    f"{item['error']} ({why})",
-                )
+                if owner.startswith("cloud-"):
+                    headline = (
+                        f"{item['name']} ({owner}) is not absent although the image is"
+                        f" built for cloud {cloud} ({SELECTION_ENV}={raw})"
+                    )
+                else:
+                    headline = (
+                        f"{item['name']} ({owner}) is not absent although"
+                        f" {SELECTION_ENV}={raw} leaves {owner} out"
+                    )
+                self.report.fail(headline, f"{item['error']} ({why})")
         checked = [i for i in result["imports"] if not i.get("skipped")]
         passed = sum(i["ok"] for i in checked + result["probes"])
         message = f"{passed}/{len(checked) + len(result['probes'])} imports and probes"
@@ -808,7 +920,8 @@ class Checker:
             gone = sum(i["ok"] for i in result.get("absent", []))
             message = (
                 f"{SELECTION_ENV}={raw}: {message} ({skipped} not shipped),"
-                f" {gone}/{len(plan.absent)} driver modules of the other integrations absent"
+                f" {gone}/{len(plan.absent)} driver and SDK modules of the other integrations"
+                f" and clouds absent (cloud {cloud})"
             )
             if shared:
                 message += (

@@ -8,3 +8,4 @@ numpy>=2.1.0  # numpy 2 required for Python 3.13: cp313 wheels first shipped in 
 pandas>=2.3.3  # lowest release with a cp314 wheel (azure image, YET-2254); transitive
 lz4>=4.4.3  # lowest release with a cp313 wheel (no compiler in the image); transitive
 pyarrow==26.0.1  # optional for databricks-sql-connector, which fetches Arrow results when it is installed, as in the full image; same pin as dremio.in
+pyasn1>=0.6.5  # CVE-2026-30922 (uncontrolled recursion), CVE-2026-23490, CVE-2026-59884/59885/59886, CVE-2026-119194..119197; transitive via google-auth

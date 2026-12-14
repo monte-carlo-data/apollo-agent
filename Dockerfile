@@ -36,6 +36,13 @@ ARG ORACLE_OSDT_VERSION=21.11.0.0
 # no ODBC driver, Oracle Instant Client or Kerberos tools unless an integration it lists uses
 # them. See docs/custom-images.md.
 ARG MCD_INTEGRATIONS=all
+# MCD_CLOUD: the cloud a custom generic image runs on, `aws`, `gcp`, `azure` or `none`: the
+# image ships that cloud's SDKs only (requirements/cloud-<name>.in; aws needs none, boto3 is
+# core) and refuses the other clouds' credential backends and storage types. Required for the
+# generic target with a selection, refused anywhere else: the other targets' cloud follows the
+# target (lambda and aws_proxied: aws, cloudrun: gcp, azure: azure), and a full image
+# (MCD_INTEGRATIONS=all) has every cloud. See docs/custom-images.md.
+ARG MCD_CLOUD=""
 FROM amazoncorretto:21-al2023 AS oracle-pki-builder
 ARG ORACLE_PKI_VERSION
 ARG ORACLE_OSDT_VERSION
@@ -68,6 +75,10 @@ COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
 #                     for core plus those integrations (scripts/select_requirements.py)
 #   marker/           empty for `all`; for a selection, `custom_build` with the canonical
 #                     names, copied into apollo/agent/ (the agent's custom build marker)
+#   clouds/<target>/  per target cloud (aws, gcp, azure) and `generic` (MCD_CLOUD): the
+#                     locked packages that cloud's SDKs add (requirements.txt; none for `all`,
+#                     which already has every cloud) and marker/, which for a selection holds
+#                     `custom_build_cloud` with the cloud's name
 #   system-packages   the manifest's system pieces to install, one name per line: core's and the
 #                     selected integrations' (every one for `all`)
 # Nothing from this stage ships except requirements.txt and the marker. The system install
@@ -76,6 +87,7 @@ COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
 # only when `grep -qx <piece> /tmp/build/system-packages` finds their piece.
 FROM python:3.13.18-slim AS integration-selection
 ARG MCD_INTEGRATIONS
+ARG MCD_CLOUD
 COPY requirements.txt /src/requirements.txt
 COPY apollo/integrations/integrations.toml /src/apollo/integrations/integrations.toml
 COPY scripts/select_requirements.py scripts/select_integrations.py /src/scripts/
@@ -85,7 +97,7 @@ COPY scripts/select_requirements.py scripts/select_integrations.py /src/scripts/
 ARG code_version="local"
 ARG build_number="0"
 RUN python /src/scripts/select_integrations.py "$MCD_INTEGRATIONS" --out /out \
-    --code-version "$code_version" --build-number "$build_number"
+    --cloud "$MCD_CLOUD" --code-version "$code_version" --build-number "$build_number"
 
 # system-base — system-level dependencies only (apt packages, no venv).
 # Published as `<version>-system-base` so downstream consumers (e.g. hermes-agent)
@@ -323,12 +335,33 @@ ARG CACHEBUST=1
 RUN . $VENV_DIR/bin/activate && \
     PYTHONPATH=. pytest tests
 
+# The cloud's SDKs, for a custom image: generic takes MCD_CLOUD (see integration-selection;
+# a selection without it fails here), aws_proxied is aws. Comment lines only for a full image,
+# whose requirements.txt has every cloud: nothing to install. --no-deps and `pip check`, as in
+# the base stage. The cloud marker joins the custom build marker.
 FROM base AS generic
+
+RUN --mount=type=bind,from=integration-selection,source=/out/clouds/generic,target=/tmp/build/cloud \
+    if [ -e /tmp/build/cloud/missing ]; then cat /tmp/build/cloud/missing >&2; exit 1; fi \
+    && if grep -q '^[^#]' /tmp/build/cloud/requirements.txt; then \
+         . $VENV_DIR/bin/activate \
+         && pip install --no-cache-dir --no-deps -r /tmp/build/cloud/requirements.txt \
+         && pip check --disable-pip-version-check; fi
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/generic/marker/ ./apollo/agent/
 
 CMD . $VENV_DIR/bin/activate \
     && gunicorn --bind :$PORT --workers $GUNICORN_WORKERS --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT apollo.interfaces.generic.main:app
 
 FROM base AS aws_proxied
+
+ARG MCD_CLOUD
+RUN --mount=type=bind,from=integration-selection,source=/out/clouds/aws,target=/tmp/build/cloud \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: aws_proxied runs on aws" >&2; exit 1; fi \
+    && if grep -q '^[^#]' /tmp/build/cloud/requirements.txt; then \
+         . $VENV_DIR/bin/activate \
+         && pip install --no-cache-dir --no-deps -r /tmp/build/cloud/requirements.txt \
+         && pip check --disable-pip-version-check; fi
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/aws/marker/ ./apollo/agent/
 
 CMD . $VENV_DIR/bin/activate \
     && gunicorn --bind :$PORT --workers $GUNICORN_WORKERS --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT apollo.interfaces.aws.main:app
@@ -337,11 +370,18 @@ FROM base AS cloudrun
 
 COPY --chown=mcdagent:mcdagent requirements-cloudrun.txt ./
 # requirements-cloudrun.txt is a full pip-compile closure of its own. On a selection's subset it
-# installs with --no-deps and the venv is checked with `pip check`, as in the base stage.
-RUN . $VENV_DIR/bin/activate \
+# installs with --no-deps, with the GCP SDKs a custom image adds (clouds/gcp, see
+# integration-selection; comment lines only for a full image), and the venv is checked with
+# `pip check`, as in the base stage.
+ARG MCD_CLOUD
+RUN --mount=type=bind,from=integration-selection,source=/out/clouds/gcp,target=/tmp/build/cloud \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: cloudrun runs on gcp" >&2; exit 1; fi \
+    && . $VENV_DIR/bin/activate \
     && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
     && pip install --no-cache-dir ${SUBSET:+--no-deps} -r requirements-cloudrun.txt \
+       -r /tmp/build/cloud/requirements.txt \
     && if [ -n "$SUBSET" ]; then pip check --disable-pip-version-check; fi
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/gcp/marker/ ./apollo/agent/
 
 CMD . $VENV_DIR/bin/activate && \
     gunicorn --timeout 930 --bind :$PORT apollo.interfaces.cloudrun.main:app
@@ -362,11 +402,16 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
 # requirements.txt or the selection's subset, see the base stage.
 COPY --from=integration-selection /out/requirements.txt ./
 COPY requirements-lambda.txt ./
-# A selection's subset: --no-deps and `pip check`, see the base stage.
-RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
+# A selection's subset: --no-deps and `pip check`, see the base stage. With the AWS SDKs a
+# custom image adds (clouds/aws, see integration-selection): none, boto3 is core.
+ARG MCD_CLOUD
+RUN --mount=type=bind,from=integration-selection,source=/out/clouds/aws,target=/tmp/build/cloud \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: lambda runs on aws" >&2; exit 1; fi \
+    && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
     && pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" ${SUBSET:+--no-deps} \
     -r requirements.txt \
     -r requirements-lambda.txt \
+    -r /tmp/build/cloud/requirements.txt \
     # `pip check` from a throwaway venv, so only these packages count (see the azure stage).
     && if [ -n "$SUBSET" ]; then \
          python -m venv /tmp/pip-check \
@@ -488,8 +533,9 @@ RUN dnf clean all && rm -rf /var/cache/yum
 
 COPY --chown=mcdagent:mcdagent apollo "${LAMBDA_TASK_ROOT}/apollo"
 COPY --chown=mcdagent:mcdagent resources/lambda/openssl ${LAMBDA_TASK_ROOT}
-# Custom build marker and selection, see the base stage.
+# Custom build marker and selection, see the base stage, and the cloud marker (aws).
 COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ "${LAMBDA_TASK_ROOT}/apollo/agent/"
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/aws/marker/ "${LAMBDA_TASK_ROOT}/apollo/agent/"
 ARG MCD_INTEGRATIONS
 ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 ARG code_version="local"
@@ -694,11 +740,15 @@ ARG MCD_INTEGRATIONS
 # protobuf and the worker's bundled protobuf co-load and SIGSEGV the worker on py3.13+.
 # No setuptools/pkg_resources needed here (opentelemetry moved off it; remaining users
 # guard the import) — except for distutils, installed separately below.
-# A selection's subset: --no-deps and `pip check`, see the base stage.
-RUN if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' /requirements.txt; then SUBSET=1; else SUBSET=; fi \
+# A selection's subset: --no-deps and `pip check`, see the base stage. With the Azure SDKs a
+# custom image adds (clouds/azure, see integration-selection; comment lines only for a full one).
+ARG MCD_CLOUD
+RUN --mount=type=bind,from=integration-selection,source=/out/clouds/azure,target=/tmp/build/cloud \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: azure runs on azure" >&2; exit 1; fi \
+    && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' /requirements.txt; then SUBSET=1; else SUBSET=; fi \
     && pip install --no-cache-dir ${SUBSET:+--no-deps} \
     --target=/home/site/wwwroot/.python_packages/lib/site-packages \
-    -r /requirements.txt -r /requirements-azure.txt \
+    -r /requirements.txt -r /requirements-azure.txt -r /tmp/build/cloud/requirements.txt \
     # `pip check` from a throwaway venv that sees only pip and these packages: the base image's
     # own Python has packages with unmet requirements of its own (viztracer -> objprint).
     && if [ -n "$SUBSET" ]; then \
@@ -763,8 +813,9 @@ COPY --chown=mcdagent:mcdagent apollo /home/site/wwwroot/apollo
 
 # the files under apollo/interfaces/azure like function_app.py must be in the root folder of the app
 COPY --chown=mcdagent:mcdagent apollo/interfaces/azure /home/site/wwwroot
-# Custom build marker and selection, see the base stage.
+# Custom build marker and selection, see the base stage, and the cloud marker (azure).
 COPY --from=integration-selection --chown=mcdagent:mcdagent /out/marker/ /home/site/wwwroot/apollo/agent/
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/azure/marker/ /home/site/wwwroot/apollo/agent/
 ENV MCD_INTEGRATIONS=$MCD_INTEGRATIONS
 
 ARG code_version="local"
