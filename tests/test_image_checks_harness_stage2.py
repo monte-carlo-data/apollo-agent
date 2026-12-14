@@ -972,3 +972,33 @@ def test_409_without_code_is_the_limit_only_when_creating_the_deployment():
     )
     coded = harness.ApiError("x", 409, "deployment_limit_reached")
     assert "deployment limit" in harness.explain_setup_error(coded)
+
+
+# -- review round 2 ----------------------------------------------------------------------------
+
+
+def test_connection_on_another_deployment_is_refused(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_SF,
+            "deployment_id": PROD_DEPLOYMENT,
+            "connection_type": "snowflake",
+        }
+    ]
+    code, _, err = run_harness(api, connections_args("--connection-id", CONN_SF))
+    assert code == 2
+    assert "does not run on agent" in err
+    assert mutating(api) == []
+
+
+def test_refusal_words_in_a_warning_do_not_fail_the_run(api, docker, tmp_path):
+    api.connections = [
+        {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"}
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1", [validation("connect", warnings=[{"friendly_message": REFUSAL}])]
+    )
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 0
+    assert "(postgres): WARN" in out
+    assert "refused" not in out
