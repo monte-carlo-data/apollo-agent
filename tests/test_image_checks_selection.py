@@ -52,9 +52,16 @@ in_image = _load("image_checks_sel_in_image", SCRIPTS / "image_checks" / "in_ima
 KNOWN = list(INTEGRATIONS)
 
 
-def _run_select(tmp_path, selection):
+def _run_select(tmp_path, selection, *extra):
     return subprocess.run(
-        [sys.executable, str(SELECT_SCRIPT), selection, "--out", str(tmp_path / "out")],
+        [
+            sys.executable,
+            str(SELECT_SCRIPT),
+            selection,
+            "--out",
+            str(tmp_path / "out"),
+            *extra,
+        ],
         capture_output=True,
         text=True,
         timeout=60,
@@ -136,6 +143,59 @@ def test_invalid_selection_fails_with_one_readable_line(tmp_path, value):
     assert not (tmp_path / "out").exists()
 
 
+# A custom build must report a real version and build: Monte Carlo decides what an agent supports
+# from its build number, and the Dockerfile's defaults (local, 0) read as the oldest agent.
+@pytest.mark.parametrize(
+    "code_version, build_number",
+    [
+        ("local", "0"),
+        ("1.15.9", "0"),
+        ("local", "4321"),
+        ("1.15.9", ""),
+        ("1.15.9", "v12"),
+        # the published image prints "<version>,<build>": pasted whole, the agent can't read it
+        ("1.15.9,4339", "4339"),
+        ("1.15.9 ", "4339"),
+        ("v1.15.9", "4339"),  # the git tag, not the version
+    ],
+)
+def test_custom_build_without_a_release_version_fails(
+    tmp_path, code_version, build_number
+):
+    proc = _run_select(
+        tmp_path,
+        "snowflake",
+        "--code-version",
+        code_version,
+        "--build-number",
+        build_number,
+    )
+    assert proc.returncode == 2
+    assert proc.stderr.startswith("select_integrations: MCD_INTEGRATIONS")
+    assert len(proc.stderr.strip().splitlines()) == 1
+    for word in ("code_version", "build_number", "docs/custom-images.md"):
+        assert word in proc.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "selection, code_version, build_number",
+    [("snowflake", "1.15.9", "4321"), ("all", "local", "0")],
+)
+def test_custom_build_with_a_release_version_and_full_build_with_defaults_pass(
+    tmp_path, selection, code_version, build_number
+):
+    proc = _run_select(
+        tmp_path,
+        selection,
+        "--code-version",
+        code_version,
+        "--build-number",
+        build_number,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 # -- Dockerfile ------------------------------------------------------------------------------
 
 
@@ -151,6 +211,10 @@ def test_default_is_all_and_the_selection_stage_validates_it():
     stage = _stages()["integration-selection"]
     assert re.search(r"^ARG MCD_INTEGRATIONS$", stage, flags=re.M)
     assert 'select_integrations.py "$MCD_INTEGRATIONS" --out /out' in stage
+    # the version every target writes is checked here, once, for a selection
+    assert re.search(r'^ARG code_version="local"$', stage, flags=re.M)
+    assert re.search(r'^ARG build_number="0"$', stage, flags=re.M)
+    assert '--code-version "$code_version" --build-number "$build_number"' in stage
 
 
 @pytest.mark.parametrize(
@@ -258,7 +322,7 @@ def test_selection_plan():
         check_image.CORE_NATIVE_MODULES
     )
     assert {"snowflake.connector", "oracledb", *entry} <= set(plan.modules)
-    assert plan.probes == ["oracledb thick mode"]
+    assert plan.probes == ["oracledb thick mode", "Oracle orapki wallet"]
     assert plan.absent["pyodbc"] == "sql-server"
     assert plan.absent["psycopg2"] == "postgres"
     assert not set(plan.absent) & set(plan.modules)
@@ -332,6 +396,56 @@ def test_check_selection(info, failure, capsys):
         assert "ok:" in capsys.readouterr().out
     else:
         assert len(headlines) == 1 and failure in headlines[0], headlines
+
+
+@pytest.mark.parametrize(
+    "selection, found, failure",
+    [
+        ("snowflake", "local,0", "custom build reports"),
+        ("snowflake", "1.15.9,0", "custom build reports"),
+        ("snowflake", "v1.15.9,4321", "custom build reports"),
+        ("snowflake", "1.15.9,4321", None),
+        ("all", "local,0", None),
+    ],
+)
+@pytest.mark.parametrize("expected", [None, "same"])
+def test_check_version_of_a_custom_build(
+    monkeypatch, selection, found, failure, expected
+):
+    def fake_docker(*args, timeout=600, check=True):
+        return subprocess.CompletedProcess(args, 0, found + "\n", "")
+
+    monkeypatch.setattr(check_image, "docker", fake_docker)
+    checker = FakeChecker(_info(selection))
+    # None: a customer's image, nothing to compare; "same": an expected value it matches
+    checker.expected_version = found if expected else None
+    checker.check_version()
+    headlines = [f.headline for f in checker.report.failures]
+    if failure is None:
+        assert not headlines
+    else:
+        assert len(headlines) == 1 and failure in headlines[0], headlines
+        assert "build_number" in checker.report.failures[0].detail
+
+
+def test_check_version_compares_even_when_the_selection_cannot_be_read(monkeypatch):
+    def fake_docker(*args, timeout=600, check=True):
+        return subprocess.CompletedProcess(args, 0, "1.2.3,45\n", "")
+
+    monkeypatch.setattr(check_image, "docker", fake_docker)
+    checker = FakeChecker(None)  # build-info unreadable: the selection check reports it
+    checker.check_version()
+    assert checker.report.failures == []
+
+
+def test_unreadable_selection_without_expected_version_adds_no_failure(monkeypatch):
+    monkeypatch.setattr(
+        check_image, "docker", lambda *a, **k: pytest.fail("no version read expected")
+    )
+    checker = FakeChecker(None)  # the selection check reports the unreadable build-info
+    checker.expected_version = None
+    checker.check_version()
+    assert checker.report.failures == []
 
 
 def test_build_info_is_read_once():

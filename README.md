@@ -393,7 +393,7 @@ You can build the Docker image for the Lambda agent using:
 ```shell
 docker build -t lambda_agent -f Dockerfile --target lambda --build-arg code_version=<version> --build-arg build_number=<build_number> --platform=linux/amd64 .
 ```
-With version being a semantic version like `0.0.2` and build_number just an integer number like `110`.
+With version being a semantic version like `0.0.2` and build_number the build number of that release, which Monte Carlo uses to decide which features the agent supports: a value too low makes connections fail with an "agent needs to be upgraded" error, and one too high makes Monte Carlo use features the agent does not have. The build checks only the values' shape, not that they are the release's. Both are required for a custom image; see [docs/custom-images.md](docs/custom-images.md#before-you-build) for how to get them.
 
 If you have your own ECR repo used for testing you'll need to login first:
 ```shell

@@ -130,7 +130,10 @@ Two rules if you add another one:
 **Runtime dependency:** the password credential form shells out to `kinit`, so
 `krb5-user` / `krb5-workstation` must be installed in every runtime base — `system-base`,
 `lambda`, and `azure` each build independently and each needs its own install. A base
-missing it fails only on the password form, and only at connect time.
+missing it fails only on the password form, and only at connect time. The install is the
+`kerberos` system package of the `sql-server` integration in `integrations.toml`: images built
+without `sql-server` (`MCD_INTEGRATIONS`) leave it out, and the image checks' `Kerberos kinit`
+probe runs it wherever `sql-server` is selected.
 
 ### Concurrent batch reads (agent-side fan-out)
 
