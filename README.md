@@ -304,6 +304,28 @@ variables allow operators to tune this behaviour:
   `MCD_ADDITIONAL_ENV_VARS`. Example:
   `MCD_MCP_ALLOWED_HOSTS=mcp.example.com,*.mcp.corp.internal`
 
+### Additional CloudWatch log groups (AWS)
+
+The AWS log endpoints (`/api/v1/aws/logs/filter`, `/api/v1/aws/logs/start_query`) read the agent's
+own log group (`MCD_LOG_GROUP_ID`) by default. A caller can ask for another Monte Carlo component's
+logs with an optional `source` parameter, but never by log group name: each source maps to one fixed
+log group in the agent's own account and region.
+
+- **`MCD_ALLOWED_LOG_GROUPS`** — comma-separated log group names the agent may read in addition to
+  its own. Unset or empty (the default): only the agent's own logs. Entries are trimmed and matched
+  exactly (no wildcards or prefixes). Set it through `MCD_ADDITIONAL_ENV_VARS`. The agent role also
+  needs read access to the group, which the component's own stack grants. Example:
+  `MCD_ALLOWED_LOG_GROUPS=/montecarlo/sfdc-run-events`
+
+| `source` | Log group |
+|---|---|
+| `agent` (default) | the agent's own (`MCD_LOG_GROUP_ID`) |
+| `sfdc-run-events` | `/montecarlo/sfdc-run-events` (Salesforce Data Cloud run events collector) |
+
+A source whose group is not in `MCD_ALLOWED_LOG_GROUPS` returns HTTP 403, without calling
+CloudWatch: `<source> logs are not enabled on this agent: add <log group> to MCD_ALLOWED_LOG_GROUPS`.
+An unknown `source` returns HTTP 400.
+
 ### MCP servers
 
 The `mcp` connection type is a generic client for remote MCP servers (streamable HTTP only; no
