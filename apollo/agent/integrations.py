@@ -14,7 +14,7 @@ raised when a client cannot be created because its driver is not installed.
 import logging
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
@@ -40,11 +40,15 @@ class IntegrationNotAvailableError(AgentError):
         connection_type: str,
         integration: str,
         missing_module: str | None = None,
+        message: str | None = None,
     ):
         super().__init__(
-            f"This agent image was built without {integration}, "
-            f"so it cannot serve connection type {connection_type}. "
-            f"Build the agent image with {integration} included to use it."
+            message
+            or (
+                f"This agent image was built without {integration}, "
+                f"so it cannot serve connection type {connection_type}. "
+                f"Build the agent image with {integration} included to use it."
+            )
         )
         self.connection_type = connection_type
         self.integration = integration
@@ -70,9 +74,22 @@ class Integration:
 
 
 @dataclass(frozen=True)
+class Cloud:
+    """A cloud an agent runs on (manifest `[clouds.<name>]`): the credential backends
+    (`self_hosted_credentials_type` values) and storage types (`MCD_STORAGE` values) its SDKs
+    serve, and the modules of those SDKs. See `apollo.agent.clouds`."""
+
+    name: str
+    credentials: tuple[str, ...]
+    storage: tuple[str, ...]
+    imports: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class IntegrationManifest:
     core_connection_types: frozenset[str]
     integrations: dict[str, Integration]
+    clouds: dict[str, Cloud] = field(default_factory=dict)
 
     def integration_for(self, connection_type: str) -> Integration | None:
         for integration in self.integrations.values():
@@ -91,9 +108,19 @@ def parse_manifest(content: str) -> IntegrationManifest:
         )
         for name, table in data.get("integrations", {}).items()
     }
+    clouds = {
+        name: Cloud(
+            name=name,
+            credentials=tuple(table.get("credentials", [])),
+            storage=tuple(table.get("storage", [])),
+            imports=tuple(table.get("imports", [])),
+        )
+        for name, table in data.get("clouds", {}).items()
+    }
     return IntegrationManifest(
         core_connection_types=frozenset(data["core"]["connection_types"]),
         integrations=integrations,
+        clouds=clouds,
     )
 
 

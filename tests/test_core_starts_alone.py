@@ -34,17 +34,31 @@ if importlib.util.find_spec("apig_wsgi") is None:
     sys.modules["apig_wsgi"] = stand_in
 """
 
-# Cloud SDKs used only by the optional Azure Key Vault and GCP Secret Manager credential backends.
-_CREDENTIAL_BACKEND_MODULES = ["azure.keyvault", "google.cloud.secretmanager"]
+# The entry point of the Azure image, which has the Azure SDK (cloud-azure): its platform code
+# uses it. The others run on images of any cloud.
+_AZURE_ENTRY_POINT = "apollo.interfaces.azure.main"
+_ANY_CLOUD_ENTRY_POINTS = [e for e in _ENTRY_POINTS if e != _AZURE_ENTRY_POINT]
+
+
+def _cloud_modules(*clouds: str) -> list[str]:
+    """The SDK modules of these clouds (manifest `[clouds]`); every cloud's when none given."""
+    return [
+        module
+        for name, cloud in get_manifest().clouds.items()
+        if not clouds or name in clouds
+        for module in cloud.imports
+    ]
 
 
 def _driver_modules() -> list[str]:
+    """Every integration's driver modules and every cloud's SDK modules: what a custom image for
+    AWS (or no cloud) with no integration would not have."""
     modules = [
         module
         for integration in get_manifest().integrations.values()
         for module in integration.imports
     ]
-    return modules + _CREDENTIAL_BACKEND_MODULES
+    return modules + _cloud_modules()
 
 
 def _blocked_packages() -> list[str]:
@@ -93,10 +107,22 @@ execute = client.post(
         "operation": {"trace_id": "1", "commands": [{"method": "cursor"}]},
     },
 )
+key_vault = client.post(
+    "/api/v1/agent/execute/snowflake/test_operation",
+    json={
+        "credentials": {
+            "self_hosted_credentials_type": "azure_key_vault",
+            "vault_name": "fake-vault",
+            "secret_name": "fake-secret",
+        },
+        "operation": {"trace_id": "1", "commands": [{"method": "cursor"}]},
+    },
+)
 print(json.dumps({
     "health": health.status_code,
     "types": [types.status_code, types.get_json()],
     "execute": [execute.status_code, execute.get_json()],
+    "key_vault": [key_vault.status_code, key_vault.get_json()],
 }))
 """
 
@@ -125,7 +151,14 @@ def _run(script: str, *args: list[str], env: dict[str, str] | None = None) -> st
 class CoreStartsAloneTests(TestCase):
     def test_entry_points_import_no_driver(self):
         imported = json.loads(
-            _run(_IMPORTED_DRIVERS_SCRIPT, _ENTRY_POINTS, _driver_modules())
+            _run(_IMPORTED_DRIVERS_SCRIPT, _ANY_CLOUD_ENTRY_POINTS, _driver_modules())
+        )
+        self.assertEqual([], imported)
+
+    def test_azure_entry_point_imports_no_driver_nor_another_clouds_sdk(self):
+        modules = [m for m in _driver_modules() if m not in _cloud_modules("azure")]
+        imported = json.loads(
+            _run(_IMPORTED_DRIVERS_SCRIPT, [_AZURE_ENTRY_POINT], modules)
         )
         self.assertEqual([], imported)
 
@@ -133,7 +166,7 @@ class CoreStartsAloneTests(TestCase):
         output = json.loads(
             _run(
                 _WITHOUT_DRIVERS_SCRIPT,
-                _ENTRY_POINTS,
+                _ANY_CLOUD_ENTRY_POINTS,
                 _blocked_packages(),
                 env={MCD_INTEGRATIONS_ENV_VAR: ""},
             )
@@ -149,6 +182,21 @@ class CoreStartsAloneTests(TestCase):
         self.assertEqual(200, status)
         self.assertEqual("IntegrationNotAvailableError", execute["__mcd_error_type__"])
         self.assertIn("built without snowflake", execute["__mcd_error__"])
+        # The driver is what is missing, not a cloud SDK the credential pipeline (CTP) imports
+        # for some other connector (the Postgres Azure managed identity step).
+        self.assertTrue(
+            execute["__mcd_error_attrs__"]["missing_module"].startswith("snowflake"),
+            execute["__mcd_error_attrs__"],
+        )
+
+        # A credential backend whose cloud SDK is not installed: the clear error, not a
+        # ModuleNotFoundError naming a Python module.
+        status, key_vault = output["key_vault"]
+        self.assertEqual(400, status)
+        self.assertEqual(
+            "IntegrationNotAvailableError", key_vault["__mcd_error_type__"]
+        )
+        self.assertIn("built without Azure support", key_vault["__mcd_error__"])
 
     def test_blocked_packages_cover_every_driver(self):
         # Guards the test above: blocking must leave none of the driver modules importable.

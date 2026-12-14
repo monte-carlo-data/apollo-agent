@@ -18,10 +18,21 @@ Writes into ``<dir>``:
   integration's for ``all``). The Dockerfile mounts it at build time and runs each system install
   step only when ``grep -qx <name>`` finds its piece. Not shipped.
 - ``selection``: the canonical selection, or ``all``. Not shipped; for logs and tests.
+- ``clouds/<target>/``, one per cloud a target runs on (``aws``, ``gcp``, ``azure``: the
+  manifest's ``[clouds]``) and ``generic``, the cloud ``--cloud`` (``MCD_CLOUD``) names:
+  ``requirements.txt``, the locked packages that cloud's SDKs add to ``requirements.txt``
+  (comment lines only for ``all``, whose requirements.txt has every cloud, and for a cloud that
+  runs on core), and ``marker/``, which for a list of integrations holds ``custom_build_cloud``
+  with the cloud name (``none`` for no cloud); the Dockerfile copies it next to the custom
+  build marker, and the agent refuses the other clouds' credential backends and storage types.
+  Each target installs and ships its own cloud's directory: lambda and aws_proxied ``aws``,
+  cloudrun ``gcp``, azure ``azure``, generic ``generic``. For a list of integrations without
+  ``--cloud``, ``clouds/generic/missing`` holds the error the generic target fails with.
 
 Fails (exit 2, one line on stderr) on an empty selection, an unknown integration name, and
 ``all`` combined with names, so a typo fails the build instead of building an image without
-the integration someone asked for.
+the integration someone asked for; also on a ``--cloud`` that is not a manifest cloud or
+``none``, and on ``--cloud`` with ``all`` (a full image has every cloud).
 
 With ``--code-version`` and ``--build-number`` (the Dockerfile passes the image's), a list of
 integrations also fails when ``code_version`` is ``local``, starts with ``v`` or has a comma or a
@@ -61,6 +72,12 @@ ENV_NAME = "MCD_INTEGRATIONS"
 MARKER_DIR = "marker"
 MARKER_NAME = "custom_build"
 SYSTEM_PACKAGES_NAME = "system-packages"
+CLOUD_ENV_NAME = "MCD_CLOUD"
+NO_CLOUD = "none"
+CLOUDS_DIR = "clouds"
+GENERIC = "generic"
+CLOUD_MARKER_NAME = "custom_build_cloud"
+MISSING_CLOUD_NAME = "missing"
 
 
 class SelectionError(ValueError):
@@ -115,6 +132,72 @@ def system_packages(manifest: dict, names: list[str] | None) -> list[str]:
     return sorted(pieces)
 
 
+def canonical_cloud(value: str, names: list[str] | None, manifest: dict) -> str | None:
+    """The cloud ``value`` (MCD_CLOUD) names, lowercase; None when it is empty. Raises
+    SelectionError on an unknown cloud, and on a cloud for a full image (``names`` None).
+    """
+    cloud = value.strip().lower()
+    if not cloud:
+        return None
+    known = [*manifest.get("clouds", {}), NO_CLOUD]
+    if cloud not in known:
+        raise SelectionError(
+            f"{CLOUD_ENV_NAME}={value!r}: unknown cloud. Known: {', '.join(known)}"
+        )
+    if names is None:
+        raise SelectionError(
+            f"{CLOUD_ENV_NAME}={value!r} with {ENV_NAME}={ALL_INTEGRATIONS}: a full image has"
+            f" every cloud; {CLOUD_ENV_NAME} selects the cloud of a custom generic image"
+        )
+    return cloud
+
+
+def write_clouds(
+    names: list[str] | None,
+    cloud: str | None,
+    packages: list[select_requirements.LockedPackage],
+    out: Path,
+    manifest: dict,
+) -> None:
+    """Write ``clouds/<target>/`` (see the module docstring)."""
+    clouds = select_requirements.cloud_requirements(manifest)
+    base = (
+        {p.name for p in select_requirements.select(packages, names)}
+        if names is not None
+        else set()
+    )
+    targets: dict[str, str | None] = {name: name for name in clouds}
+    targets[GENERIC] = cloud
+    for target, target_cloud in targets.items():
+        directory = out / CLOUDS_DIR / target
+        marker_dir = directory / MARKER_DIR
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        lines = []
+        if names is not None and target_cloud is not None:
+            added = select_requirements.select(
+                packages, names + clouds.get(target_cloud, [])
+            )
+            lines = [p.line for p in added if p.name not in base]
+            (marker_dir / CLOUD_MARKER_NAME).write_text(target_cloud + "\n")
+        if names is None:
+            header = (
+                f"# {ENV_NAME}={ALL_INTEGRATIONS}: requirements.txt has every cloud."
+            )
+        elif target_cloud is None:
+            header = f"# No {CLOUD_ENV_NAME}: the generic target fails."
+            (directory / MISSING_CLOUD_NAME).write_text(
+                f"{ENV_NAME}={','.join(names)} is a custom build: the generic target needs "
+                f"--build-arg {CLOUD_ENV_NAME}=<aws, gcp, azure or {NO_CLOUD}>, the cloud whose "
+                "credential backends and storage the agent uses. See docs/custom-images.md\n"
+            )
+        else:
+            header = (
+                f"# Locked packages cloud {target_cloud} adds for {ENV_NAME}={','.join(names)};"
+                " generated by scripts/select_integrations.py, do not edit."
+            )
+        (directory / "requirements.txt").write_text("\n".join([header, *lines]) + "\n")
+
+
 def check_version(
     names: list[str] | None, code_version: str, build_number: str
 ) -> None:
@@ -138,11 +221,16 @@ def check_version(
 
 
 def write_outputs(
-    names: list[str] | None, lock: Path, out: Path, manifest: dict | None = None
+    names: list[str] | None,
+    lock: Path,
+    out: Path,
+    manifest: dict | None = None,
+    cloud: str | None = None,
 ) -> str:
-    """Write the requirements, the marker, the system packages and the selection file;
-    returns the selection. ``manifest`` defaults to the repository's; the system packages are
-    always written. Writes nothing when the manifest's system packages are broken.
+    """Write the requirements, the marker, the system packages, the selection file and the
+    clouds; returns the selection. ``manifest`` defaults to the repository's; the system
+    packages are always written. Writes nothing when the manifest's system packages are broken.
+    ``cloud`` is the canonical MCD_CLOUD (``canonical_cloud``), for the generic target.
     """
     if manifest is None:
         manifest = tomllib.loads(select_requirements.DEFAULT_MANIFEST.read_text())
@@ -151,16 +239,16 @@ def write_outputs(
     marker_dir = out / MARKER_DIR
     marker_dir.mkdir(exist_ok=True)
     requirements = out / "requirements.txt"
+    locked = select_requirements.parse_lock(lock.read_text())
     if names is None:
         shutil.copyfile(lock, requirements)
         selection = ALL_INTEGRATIONS
     else:
         selection = ",".join(names)
-        packages = select_requirements.select(
-            select_requirements.parse_lock(lock.read_text()), names
-        )
+        packages = select_requirements.select(locked, names)
         requirements.write_text(select_requirements.render(packages, selection))
         (marker_dir / MARKER_NAME).write_text(selection + "\n")
+    write_clouds(names, cloud, locked, out, manifest)
     (out / SYSTEM_PACKAGES_NAME).write_text("".join(f"{p}\n" for p in pieces))
     (out / "selection").write_text(selection + "\n")
     return selection
@@ -185,6 +273,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--manifest", type=Path, default=select_requirements.DEFAULT_MANIFEST
     )
+    parser.add_argument(
+        "--cloud",
+        default="",
+        help=f"the image's {CLOUD_ENV_NAME} build argument (generic target only)",
+    )
     args = parser.parse_args(argv)
     manifest = tomllib.loads(args.manifest.read_text())
     known = list(manifest["integrations"])
@@ -195,9 +288,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a selection and --out are required (or --list)")
     try:
         names = canonical_selection(args.selection, known)
+        cloud = canonical_cloud(args.cloud, names, manifest)
         if args.code_version is not None or args.build_number is not None:
             check_version(names, args.code_version or "", args.build_number or "")
-        selection = write_outputs(names, args.lock, args.out, manifest)
+        selection = write_outputs(names, args.lock, args.out, manifest, cloud)
     except SelectionError as error:
         print(f"select_integrations: {error}", file=sys.stderr)
         return 2

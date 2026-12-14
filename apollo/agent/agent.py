@@ -27,7 +27,12 @@ from apollo.agent.custom_build import (
     get_custom_build,
 )
 from apollo.agent.evaluation_utils import AgentEvaluationUtils
-from apollo.agent.integrations import log_selection_warnings, selection_warnings
+from apollo.agent.clouds import cloud_warnings
+from apollo.agent.integrations import (
+    IntegrationNotAvailableError,
+    log_selection_warnings,
+    selection_warnings,
+)
 from apollo.agent.platform import AgentPlatformProvider
 from apollo.agent.log_context import AgentLogContext
 from apollo.agent.logging_utils import LoggingUtils
@@ -168,6 +173,8 @@ class Agent:
                     custom_build.integrations
                 )
                 warnings.extend(custom_build.problems)
+                # A custom image's cloud marker that cannot be read or names no known cloud.
+                warnings.extend(cloud_warnings())
                 if os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "").lower() == "true":
                     warnings.append(
                         f"{IS_REMOTE_UPGRADABLE_ENV_VAR} is true but ignored: "
@@ -662,6 +669,13 @@ class Agent:
                     credentials
                 )
                 decoded = credential_service.get_credentials(credentials)
+            except IntegrationNotAvailableError:
+                # A custom image's refusal (apollo.agent.clouds), already a whole sentence. No
+                # prefix: the redactor reads "credentials: <word>" as a secret.
+                logger.exception("Self-hosted credentials refused")
+                return AgentUtils.agent_response_for_last_exception(
+                    status_code=400, trace_id=trace_id
+                )
             except Exception:  # noqa: BLE001 — mirror execute_operation envelope
                 logger.exception("Failed to read self-hosted credentials")
                 return AgentUtils.agent_response_for_last_exception(

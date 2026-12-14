@@ -429,6 +429,7 @@ jobs:
   # impact map selects (see .circleci/config.yml and scripts/image_checks/pipeline_setup.py).
   # With `integrations` set, a slim image (docs/slim-builds-ci.md): the build argument
   # MCD_INTEGRATIONS selects what it ships, and the checks read the selection from the image.
+  # A slim generic image also needs `cloud` (MCD_CLOUD): the other targets follow their own.
   image-check:
     machine:
       image: ubuntu-2204:current
@@ -441,15 +442,20 @@ jobs:
         description: MCD_INTEGRATIONS build argument; "all" builds the full image
         type: string
         default: all
+      cloud:
+        description: MCD_CLOUD build argument (aws, gcp, azure, none), for a slim generic image only
+        type: string
+        default: ""
     steps:
       - checkout
       - run:
-          name: Build << parameters.target >> image (MCD_INTEGRATIONS=<< parameters.integrations >>)
+          name: Build << parameters.target >> image (MCD_INTEGRATIONS=<< parameters.integrations >> MCD_CLOUD=<< parameters.cloud >>)
           command: |
             started=$SECONDS
             docker build --target << parameters.target >> \
               --build-arg code_version=0.0.0-ci --build-arg build_number=<< pipeline.number >> \
               --build-arg MCD_INTEGRATIONS="<< parameters.integrations >>" \
+              --build-arg MCD_CLOUD="<< parameters.cloud >>" \
               --tag apollo-check:<< parameters.target >> .
             echo "build took $((SECONDS - started))s"
       - run:
@@ -1185,11 +1191,13 @@ workflows:
       # slim:end extras
       # slim:begin image
       # Oracle (Instant Client) and SQL Server (ODBC) need the most from the image, and two
-      # integrations at once exercise the selection's merge: one build covers all three.
+      # integrations at once exercise the selection's merge: one build covers all three. With
+      # no cloud, the image must ship no cloud SDK at all.
       - image-check:
           name: slim-image-check-generic
           target: generic
           integrations: oracle,sql-server
+          cloud: none
           filters:
             branches:
               ignore:
@@ -2180,7 +2188,8 @@ workflows:
 
   # Nightly slim coverage (docs/slim-builds-ci.md): a scheduled pipeline on main with
   # slim_nightly=true. Every extra, and one slim image per shipped target: one integration, two
-  # integrations, Oracle, SQL Server (ODBC). Nothing here needs a context or a secret.
+  # integrations, Oracle, SQL Server (ODBC); each ships only its own cloud's SDK, the generic one
+# GCP's (MCD_CLOUD). Nothing here needs a context or a secret.
   slim-nightly:
     when: << pipeline.parameters.slim_nightly >>
     jobs:
@@ -2198,6 +2207,7 @@ workflows:
           name: slim-image-check-generic-oracle
           target: generic
           integrations: oracle
+          cloud: gcp
       - image-check:
           name: slim-image-check-azure-sql-server
           target: azure

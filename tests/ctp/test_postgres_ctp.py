@@ -72,7 +72,6 @@ class TestPostgresCtp(TestCase):
 
 # ── Azure managed identity auth (YET-4055) ────────────────────────────────────
 
-_MI_MODULE = "apollo.integrations.ctp.transforms.resolve_azure_managed_identity_token"
 _FAKE_TOKEN = "fake-entra-access-token"
 _FAKE_CLIENT_ID = "00000000-1111-2222-3333-444444444444"
 
@@ -96,7 +95,7 @@ _PASSWORD_CONNECT_ARGS = {
 
 class TestPostgresAzureManagedIdentityCtp(TestCase):
     def setUp(self):
-        patcher = patch(f"{_MI_MODULE}.ManagedIdentityCredential")
+        patcher = patch("azure.identity.ManagedIdentityCredential")
         self.mock_cls = patcher.start()
         self.addCleanup(patcher.stop)
         self.credential = self.mock_cls.return_value.__enter__.return_value

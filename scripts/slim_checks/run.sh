@@ -4,7 +4,8 @@
 #
 #   scripts/slim_checks/run.sh core                 core only: no driver installed, the installed
 #                                                   package and the entry points import, the agent
-#                                                   serves without drivers
+#                                                   serves without drivers; then core for each
+#                                                   cloud (run_clouds)
 #   scripts/slim_checks/run.sh extras <name>...     core + one extra at a time: the integration's
 #                                                   driver and client modules import from the
 #                                                   installed package, its unit tests pass
@@ -112,6 +113,36 @@ run_core() {
     record "slim-check core: tests/test_core_starts_alone.py or tests/test_slim_check.py failed (see above)"
   fi
   echo "core checks took $((SECONDS - started))s"
+  run_clouds
+}
+
+# Core for each cloud of the manifest, in a venv of its own without the platform add-ons:
+# mcd-agent[cloud-<name>] (plain mcd-agent for a cloud that runs on core, aws). Its SDK and the
+# agent's credential and storage modules for it import, and no other cloud's SDK is installed.
+run_clouds() {
+  local cloud clouds install py
+  if ! clouds=$("$PYTHON" "$CHECK" clouds) || [ -z "$clouds" ]; then
+    record "slim-check: could not list the manifest's clouds"
+    return
+  fi
+  for cloud in $clouds; do
+    py="$VENVS/cloud-$cloud/bin/python"
+    install="$WHEEL"
+    if [ -f "$ROOT/requirements/cloud-$cloud.in" ]; then install="$WHEEL[cloud-$cloud]"; fi
+    if ! build_wheel || ! new_venv "cloud-$cloud" || ! "$VENVS/cloud-$cloud/bin/pip" install \
+        --quiet "$install" -c "$ROOT/requirements.txt"; then
+      record "slim-check cloud-$cloud: pip could not install $(basename "$install") with the lock as constraints"
+      continue
+    fi
+    # From outside the checkout, so the agent's modules come from the installed wheel.
+    if ! cd "$VENVS"; then
+      record "slim-check cloud-$cloud: cannot change to $VENVS to run the check outside the checkout"
+      continue
+    fi
+    check "$py" "$CHECK" cloud "$cloud"
+    cd "$ROOT" || return
+    rm -rf "${VENVS:?}/cloud-$cloud"
+  done
 }
 
 run_extra() {

@@ -30,6 +30,7 @@ RESULT_MARKER = "@@IMAGE-CHECK-RESULT@@"
 # Relative to the image's working directory, which check_image.py sets to the app root.
 MANIFEST_PATH = os.path.join("apollo", "integrations", "integrations.toml")
 MARKER_PATH = os.path.join("apollo", "agent", "custom_build")
+CLOUD_MARKER_PATH = os.path.join("apollo", "agent", "custom_build_cloud")
 SELECTION_ENV = "MCD_INTEGRATIONS"
 
 
@@ -250,7 +251,8 @@ def run_imports(request: dict[str, Any]) -> dict[str, Any]:
 
 
 def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
-    """The image's integration selection, its manifest and its custom build marker."""
+    """The image's integration selection, its manifest (integrations, clouds, system packages)
+    and its custom build markers (integrations and cloud)."""
     info: dict[str, Any] = {"selection": os.environ.get(SELECTION_ENV)}
     if os.path.exists(MANIFEST_PATH):
         import tomllib  # the image's Python (3.13+), not the CI host's
@@ -261,6 +263,11 @@ def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
             name: list(entry.get("imports", []))
             for name, entry in raw.get("integrations", {}).items()
         }
+        if "clouds" in raw:  # absent: an image from before the cloud split
+            info["clouds"] = {
+                name: list(entry.get("imports", []))
+                for name, entry in raw["clouds"].items()
+            }
         pieces = raw.get("system_packages")
         if pieces is not None:  # None: an image from before system packages followed it
             info["system"] = {
@@ -301,15 +308,20 @@ def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
             }
     else:
         info["integrations"] = None  # an image from before the manifest existed
-    marker: dict[str, Any] = {"exists": os.path.lexists(MARKER_PATH)}
+    info["marker"] = _read_marker(MARKER_PATH)
+    info["cloud_marker"] = _read_marker(CLOUD_MARKER_PATH)
+    return info
+
+
+def _read_marker(path: str) -> dict[str, Any]:
+    marker: dict[str, Any] = {"exists": os.path.lexists(path)}
     if marker["exists"]:
         try:
-            with open(MARKER_PATH, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 marker["content"] = f.read()
         except Exception as exc:  # the agent's user must be able to read it
             marker["error"] = _error_text(exc)
-    info["marker"] = marker
-    return info
+    return marker
 
 
 def _is_shared_object(name: str) -> bool:
