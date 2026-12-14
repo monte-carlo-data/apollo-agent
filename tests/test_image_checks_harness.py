@@ -177,6 +177,88 @@ def test_validate_operation_is_the_agents_no_op():
     assert body["operation"]["skip_cache"] is True
 
 
+# -- per-type tables vs the manifest ------------------------------------------------------------
+
+# Connection types whose client proves nothing about the credentials when it is built, and that
+# have no authenticated call: the harness reports them as WARN "client built; credentials not
+# verified". With AUTHENTICATED_ON_BUILD and AUTHENTICATED_CALLS, every connection type of the
+# manifest is classified: a new or renamed type fails test_every_manifest_type_is_classified
+# until someone decides which of the three it belongs to.
+NO_BUILD_TIME_PROOF = frozenset(
+    {
+        "athena",
+        "azure-data-factory",
+        "databricks-rest",
+        "dremio",
+        "fivetran",
+        "gcp-dataform",
+        "git",
+        "glue",
+        "hive",
+        "http",
+        "looker",
+        "mcp",
+        "msk-connect",
+        "msk-kafka",
+        "power-bi",
+        "presto",
+        "s3",
+        "salesforce-data-cloud",
+        "starburst-enterprise",
+        "starburst-galaxy",
+        "storage",
+        "tableau",
+    }
+)
+
+
+def manifest_connection_types() -> set[str]:
+    import tomllib
+
+    manifest = tomllib.loads(
+        (ROOT / "apollo" / "integrations" / "integrations.toml").read_text()
+    )
+    types = set(manifest["core"]["connection_types"])
+    for integration in manifest["integrations"].values():
+        types.update(integration["connection_types"])
+    return types
+
+
+def test_per_type_tables_name_manifest_types():
+    known = manifest_connection_types()
+    tables = {
+        "AUTHENTICATED_ON_BUILD": set(harness.AUTHENTICATED_ON_BUILD),
+        "PRESHAPED_KEYS": set(harness.PRESHAPED_KEYS),
+        "AUTHENTICATED_CALLS": set(harness.AUTHENTICATED_CALLS),
+        "EXPECTED_RESULTS": set(harness.EXPECTED_RESULTS),
+        "NO_BUILD_TIME_PROOF": set(NO_BUILD_TIME_PROOF),
+    }
+    unknown = {
+        name: sorted(keys - known) for name, keys in tables.items() if keys - known
+    }
+    assert not unknown, f"not connection types of the manifest: {unknown}"
+    # A ready-made session only matters for a client that would otherwise log in on build.
+    assert set(harness.PRESHAPED_KEYS) <= set(harness.AUTHENTICATED_ON_BUILD)
+    # Only an authenticated call has a result other than the no-op's to check.
+    assert set(harness.EXPECTED_RESULTS) <= set(harness.AUTHENTICATED_CALLS)
+
+
+def test_every_manifest_type_is_classified():
+    groups = [
+        set(harness.AUTHENTICATED_ON_BUILD),
+        set(harness.AUTHENTICATED_CALLS),
+        set(NO_BUILD_TIME_PROOF),
+    ]
+    unclassified = manifest_connection_types() - set().union(*groups)
+    assert not unclassified, (
+        "classify these connection types in AUTHENTICATED_ON_BUILD, AUTHENTICATED_CALLS "
+        f"(scripts/harness/check_agent_image.py) or NO_BUILD_TIME_PROOF: {sorted(unclassified)}"
+    )
+    for i, group in enumerate(groups):
+        for other in groups[i + 1 :]:
+            assert not group & other, f"in more than one group: {sorted(group & other)}"
+
+
 # -- end to end, with a fake docker ------------------------------------------------------------
 
 
