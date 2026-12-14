@@ -144,7 +144,7 @@ def problem_code(error: urllib.error.HTTPError) -> str | None:
     """The ``code`` of an API v2 problem body (ProblemOut), if it is a plain identifier."""
     try:
         body = json.loads(error.read(65536) or b"null")
-    except (OSError, ValueError):
+    except Exception:  # noqa: BLE001 - no body, a closed one, or not JSON: no code
         return None
     code = body.get("code") if isinstance(body, dict) else None
     return code if isinstance(code, str) and _PROBLEM_CODE.fullmatch(code) else None

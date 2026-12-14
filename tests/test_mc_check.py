@@ -1140,3 +1140,9 @@ class _ProblemError(urllib.error.HTTPError):
 )
 def test_problem_code(body, code):
     assert mc.problem_code(_ProblemError(body)) == code
+
+
+def test_problem_code_without_a_body():
+    error = urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
+    error.fp = None
+    assert mc.problem_code(error) is None
