@@ -28,8 +28,9 @@ test-agent creates a deployment, an agent token and an agent (and starts the ima
 that agent), and ALWAYS deletes them again, also after a failure or Ctrl-C. It needs --yes;
 --dry-run prints the plan and runs only read-only checks.
 
-Exit status: 0 nothing failed (warnings allowed), 1 a validation failed or something could not
-be cleaned up, 2 a usage, configuration or pre-check error, 130 interrupted.
+Exit status: 0 something was validated and nothing failed (warnings allowed); 1 a validation
+failed, nothing was validated, a setup step was refused, or something could not be cleaned up;
+2 a usage, configuration or read-only pre-check error; 130 interrupted.
 Stdlib only, Python 3.11+.
 """
 
@@ -254,6 +255,10 @@ class Client:
             retry=False,
         )
 
+    def list_agents(self) -> list[dict[str, Any]]:
+        found = self._call("list agents", "GET", "collection-agents")
+        return [a for a in found or [] if isinstance(a, dict)]
+
     def get_agent(self, agent_id: str) -> dict[str, Any]:
         return self._call("read agent", "GET", f"collection-agents/{agent_id}")
 
@@ -353,7 +358,7 @@ def load_validations(
                 f"{where} ({name}): leave deployment_id out of body; the harness sets it"
             )
         try:
-            resolved = stage1._resolve(
+            resolved = resolve_body(
                 body, f"{where} ({name}).body", base, environ, redact
             )
         except stage1.ConfigError as exc:
@@ -362,6 +367,38 @@ def load_validations(
             CredentialsCheck(name, credentials_type, resolved, expect_refused)
         )
     return checks
+
+
+# API fields that name a setting, not a secret, beyond stage 1's connection settings; compared
+# like stage 1's keys (without case, "_", "-" or "."). Plain values under them are kept as they
+# are; {"$env"} and {"$file"} values are still secrets.
+BODY_SETTING_KEYS = frozenset(
+    {
+        "connectiontype",
+        "awsregion",
+        "tdsslmode",
+        "tdlogmech",
+        "authtype",
+        "authenticationtype",
+    }
+)
+
+
+def resolve_body(
+    body: dict[str, Any], where: str, base: Path, environ: dict[str, str], redact: Any
+) -> dict[str, Any]:
+    resolved: dict[str, Any] = {}
+    for key, value in body.items():
+        name = re.sub(r"[_\-.\s]", "", key.lower())
+        if name in BODY_SETTING_KEYS and isinstance(value, (str, int, bool)):
+            if isinstance(value, str) and stage1.embeds_credential(value):
+                raise UsageError(f"{where}.{key}: this value embeds a credential")
+            resolved[key] = value
+        else:
+            resolved[key] = stage1._resolve({key: value}, where, base, environ, redact)[
+                key
+            ]
+    return resolved
 
 
 # -- results -----------------------------------------------------------------------------------
@@ -477,12 +514,18 @@ def run_one(
     payload: dict[str, Any] | None,
     timeout: int,
     expect_refused: bool = False,
+    conflict_is_skip: bool = False,
 ) -> Outcome:
     try:
         run = mc.run_validation(api, "", mc.now() + timeout, path, payload)
     except mc.BackendError as error:
         return classify(name, kind, None, f"backend: {error}", expect_refused)
     except mc.HttpError as error:
+        if conflict_is_skip and error.status == 409:
+            # A connection with no deployment, or of a type with no checks (s3, hive-s3).
+            result = Outcome(name, kind, SKIP)
+            result.notes.append("Monte Carlo has no checks to run for this connection")
+            return result
         code = f" ({error.code})" if error.code else ""
         return classify(
             name,
@@ -750,8 +793,10 @@ def precheck_deployments(client: Client, out: Any) -> None:
         )
 
 
-def explain_setup_error(error: ApiError) -> str:
-    if error.status == 409 and error.code in (None, "deployment_limit_reached"):
+def explain_setup_error(error: ApiError, creating_deployment: bool = False) -> str:
+    if error.code == "deployment_limit_reached" or (
+        creating_deployment and error.status == 409 and error.code is None
+    ):
         return (
             f"{error}: the account is at its deployment limit (4 by default). Delete an unused"
             " deployment, or ask Monte Carlo Support to raise the limit"
@@ -802,11 +847,18 @@ def test_agent(
         " deployment, delete the agent, remove the container, delete the token, delete the"
         " deployment",
     ]
-    code, _, message = run_docker(
-        ["image", "inspect", "--format", "{{.Id}}", args.image], timeout=60
+    code, platform, message = run_docker(
+        ["image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", args.image],
+        timeout=60,
     )
     if code != 0:
         raise UsageError(f"image {args.image} not found locally ({message})")
+    if platform.strip() != PLATFORM:
+        # docker create --platform would fetch the linux/amd64 image of the same name.
+        raise UsageError(
+            f"image {args.image} is {stage1.one_line(platform.strip(), 40)}, not {PLATFORM}:"
+            f" build it with docker build --platform {PLATFORM}"
+        )
     if client is not None:
         precheck_deployments(client, out)
     if args.dry_run:
@@ -820,7 +872,9 @@ def test_agent(
         try:
             deployment = client.create_deployment(name)
         except ApiError as error:
-            raise SetupError(explain_setup_error(error)) from None
+            raise SetupError(
+                explain_setup_error(error, creating_deployment=True)
+            ) from None
         deployment_id = str((deployment or {}).get("id") or "")
         if not UUID_RE.match(deployment_id):
             raise SetupError("create deployment: the answer has no deployment id")
@@ -871,14 +925,15 @@ def test_agent(
             ]  # the value comes from this process's environment
         if args.network:
             create += ["--network", args.network]
-        code, _, message = run_docker([*create, args.image])
-        if code != 0:
-            raise SetupError(f"docker create failed ({message})")
+        # Registered before the call: an interrupted create can leave the container.
         teardown.add(
             f"remove container {name}",
             lambda: _remove_container(name),
             f"container {name}: docker rm -f {name}",
         )
+        code, _, message = run_docker([*create, args.image])
+        if code != 0:
+            raise SetupError(f"docker create failed ({message})")
         code, _, message = run_docker(
             ["cp", "-", f"{name}:/tmp"], stdin=token_tar(mcd_id, mcd_token)
         )
@@ -890,18 +945,22 @@ def test_agent(
             raise SetupError(f"docker start failed ({message})")
         out.print(f"started the test agent container {name}")
 
-        agent_id = register(client, out, deployment_id, name, args.register_timeout)
-        context["agent_id"] = agent_id
+        # Registered before the call: a registration that succeeded on Monte Carlo's side
+        # but whose answer never arrived (Ctrl-C, network) still leaves an enabled agent,
+        # which keeps the deployment from being deleted.
         teardown.add(
-            f"delete agent {agent_id}",
-            lambda: ignore_404(lambda: client.delete_agent(agent_id)),
-            f"agent {agent_id}: delete it with DELETE /api/v2/collection-agents/{agent_id}",
+            "delete the test deployment's agent",
+            lambda: _delete_test_agent(client, out, deployment_id),
+            f"the agent on deployment {deployment_id}: delete it with DELETE"
+            " /api/v2/collection-agents/<id>",
         )
         teardown.add(
             "delete connections on the test deployment",
             lambda: _delete_connections(client, out, deployment_id),
             f"connections on deployment {deployment_id}",
         )
+        agent_id = register(client, out, deployment_id, name, args.register_timeout)
+        context["agent_id"] = agent_id
         context["agent"] = check_agent(
             client, out, agent_id, args.expect, args.live_check
         )
@@ -972,6 +1031,16 @@ def register(
             raise SetupError("register agent: the answer has no agent id")
         out.print(f"registered agent {agent_id}")
         return agent_id
+
+
+def _delete_test_agent(client: Client, out: Any, deployment_id: str) -> None:
+    # Looked up by deployment, so it also finds an agent whose registration answer was lost.
+    for agent in client.list_agents():
+        if str(agent.get("deployment_id") or "") == deployment_id:
+            agent_id = str(agent.get("id") or "")
+            if UUID_RE.match(agent_id):
+                ignore_404(lambda: client.delete_agent(agent_id))
+                out.print(f"teardown: deleted agent {agent_id}")
 
 
 def _delete_connections(client: Client, out: Any, deployment_id: str) -> None:
@@ -1101,6 +1170,7 @@ def validate_connections(
                 f"connections/{connection_id}/validate",
                 None,
                 args.timeout,
+                conflict_is_skip=True,
             )
         )
     if any(o.outcome == FAIL for o in outcomes):
@@ -1325,8 +1395,9 @@ def run(
         return EXIT_OK
     counts = summarize(outcomes, out)
     left = context.get("left_behind") or []
-    failed = counts[FAIL] > 0 or bool(left) or not outcomes
-    if not outcomes:
+    validated = any(o.outcome in (PASS, WARN, EXPECTED) for o in outcomes)
+    failed = counts[FAIL] > 0 or bool(left) or not validated
+    if not validated:
         out.error("nothing was validated")
     if context.get("rollback"):
         out.print(ROLLBACK)

@@ -412,7 +412,8 @@ python3 scripts/harness/validate_with_monte_carlo.py test-agent --image my-agent
   --validations validations.json --expect-integrations postgres,mysql --yes --json result.json
 ```
 
-`--image` is a Generic agent image you built. The run:
+`--image` is a Generic agent image you built, for `linux/amd64` (the harness refuses another
+platform: Docker would fetch the `linux/amd64` image of the same name instead). The run:
 
 1. creates a deployment for the test agent (it counts against your deployment limit while it
    exists);
@@ -425,7 +426,8 @@ python3 scripts/harness/validate_with_monte_carlo.py test-agent --image my-agent
 6. validates each set of credentials in the validations file on the test deployment.
 
 Then, **always**, also after a failure or Ctrl-C, it deletes any connection on the test
-deployment, deletes the agent (which also deletes its tokens), removes the container, deletes
+deployment, deletes the deployment's agent (found by deployment, so also one whose
+registration answer was lost; this also deletes its tokens), removes the container, deletes
 the token, and deletes the deployment, which frees its slot. A step that fails is reported as
 `LEFT BEHIND:` with how to remove it by hand, and the run exits 1.
 
@@ -495,7 +497,8 @@ python3 scripts/harness/validate_with_monte_carlo.py validate-connections --agen
 
 After you deploy the new image on your agent, this validates every connection on the agent's
 deployment (or only `--connection-id`, repeatable) with the credentials they already have.
-Nothing is created or deleted. If a connection fails, the harness says so and prints how to
+Nothing is created or deleted. A connection Monte Carlo has no checks for (such as S3) is
+reported as `SKIP`. If a connection fails, the harness says so and prints how to
 roll back: redeploy the image the agent ran before with your own tooling, then rebuild with the
 integrations the failed connections use.
 
@@ -531,9 +534,11 @@ without ..."; the harness reports that as a FAIL that names the integration, or 
 with `expect_refused`. The validations' own messages can name hosts, users or databases, so
 they are printed only with `--show-messages`, to stderr, with known secrets redacted
 (best-effort). `--json PATH` writes the outcomes, the agent's record and warnings, and the
-teardown steps; never a key, a token, a credential or a message. Exit status: 0 nothing failed
-(warnings allowed), 1 a validation failed or something was left behind, 2 a usage or setup
-check stopped the run, 130 interrupted.
+teardown steps; never a key, a token, a credential or a message. Exit status: 0 something was
+validated and nothing failed (warnings allowed); 1 a validation failed, nothing was validated
+(every run `SKIP` or `BACKEND`), Monte Carlo or Docker refused a step of the test agent's setup
+(such as the deployment limit or the plan), or something was left behind; 2 a usage error or a
+read-only pre-check stopped the run before anything was created; 130 interrupted.
 
 ### Limits and prerequisites
 

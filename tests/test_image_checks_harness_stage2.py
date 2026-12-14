@@ -83,6 +83,7 @@ class FakeApi:
         self.connections = []
         self.health = {"version": "1.2.3", "build": "456"}
         self.delete_deployment_409 = 0
+        self.registered = False
 
     def answer(self, method, path, body):
         if path == "/graphql":
@@ -120,7 +121,11 @@ class FakeApi:
             if self.register_503:
                 self.register_503 -= 1
                 return 503, {"code": "service_unavailable"}
-            return self.register_answer
+            status, payload = self.register_answer
+            self.registered = status == 201
+            return status, payload
+        if (method, path) == ("GET", "collection-agents"):
+            return 200, [self.agent] if self.registered else []
         if (method, path) == ("GET", f"collection-agents/{AGENT}"):
             return 200, self.agent
         if (method, path) == ("DELETE", f"collection-agents/{AGENT}"):
@@ -181,12 +186,15 @@ class FakeDocker:
         self.calls = []  # (args, stdin)
         self.fail = {}  # subcommand -> (code, stderr)
         self.running = True
+        self.platform = "linux/amd64"
 
     def __call__(self, args, stdin=None, timeout=300):
         self.calls.append((list(args), stdin))
         if args[0] in self.fail:
             code, message = self.fail[args[0]]
             return code, "", message
+        if args[0] == "image":
+            return 0, f"{self.platform}\n", ""
         if args[0] == "inspect":
             return 0, "true\n" if self.running else "false\n", ""
         return 0, "", ""
@@ -780,10 +788,10 @@ def test_validate_connections_api_error_is_a_fail(api, docker, tmp_path):
     api.connections = [
         {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"}
     ]
-    api.runs[f"connections/{CONN_PG}/validate"] = 409
+    api.runs[f"connections/{CONN_PG}/validate"] = 404
     code, out, _ = run_harness(api, connections_args("--connection-id", CONN_PG))
     assert code == 1
-    assert "the API answered HTTP 409 (x)" in out
+    assert "the API answered HTTP 404 (x)" in out
 
 
 def test_validate_connections_dry_run_validates_nothing(api, docker, tmp_path):
@@ -859,3 +867,108 @@ def test_example_validations_file_loads(tmp_path, monkeypatch):
     ]
     assert checks[2].expect_refused is True
     assert redact(f"x {DB_PASSWORD} y") == "x [REDACTED] y"
+
+
+# -- review round 1 ----------------------------------------------------------------------------
+
+
+def test_agent_registered_but_answer_lost_is_still_deleted(
+    api, docker, tmp_path, monkeypatch
+):
+    real = harness.Client.register_generic
+
+    def register_then_interrupt(self, deployment_id, name):
+        real(self, deployment_id, name)  # Monte Carlo enabled the agent...
+        raise KeyboardInterrupt  # ...but the answer never reached the harness
+
+    monkeypatch.setattr(harness.Client, "register_generic", register_then_interrupt)
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 130
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+    assert "LEFT BEHIND" not in err
+
+
+def test_container_removed_when_create_fails(api, docker, tmp_path):
+    docker.fail["create"] = (1, "Error: create failed")
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "docker create failed" in err
+    assert docker.subcommands() == ["image", "create", "rm"]
+    assert paths(api, "DELETE") == TEARDOWN_DELETES[1:]
+
+
+def test_non_amd64_image_is_refused(api, docker, tmp_path):
+    docker.platform = "linux/arm64"
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 2
+    assert "linux/arm64, not linux/amd64" in err
+    assert mutating(api) == []
+    assert "create" not in docker.subcommands()
+
+
+def test_nothing_validated_is_not_a_pass(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = 503
+    code, out, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "BACKEND=1" in out
+    assert "nothing was validated" in err
+    assert json.loads((tmp_path / "result.json").read_text())["result"] == "fail"
+
+
+def test_connection_without_checks_is_skipped_not_failed(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        },
+        {
+            "id": CONN_SF,
+            "name": "lake",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "s3",
+        },
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.runs[f"connections/{CONN_SF}/validate"] = 409
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 0
+    assert "lake (s3): SKIP" in out
+    assert "rollback:" not in out
+
+
+def test_short_setting_values_are_not_taken_as_secrets(api, docker, tmp_path):
+    entries = [
+        {
+            "credentials_type": "self-hosted/aws",
+            "body": {
+                "connection_type": "db2",
+                "aws_secret": "mc/db2",
+                "aws_region": "eu",
+            },
+        }
+    ]
+    api.runs["credentials/self-hosted/aws/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, _, err = run_harness(api, argv)
+    assert code == 0, err
+    validate = next(
+        r for r in api.requests if r["path"].endswith("self-hosted/aws/validate")
+    )
+    assert validate["body"]["connection_type"] == "db2"
+
+
+def test_409_without_code_is_the_limit_only_when_creating_the_deployment():
+    error = harness.ApiError("register agent", 409)
+    assert "deployment limit" not in harness.explain_setup_error(error)
+    assert "deployment limit" in harness.explain_setup_error(
+        error, creating_deployment=True
+    )
+    coded = harness.ApiError("x", 409, "deployment_limit_reached")
+    assert "deployment limit" in harness.explain_setup_error(coded)
