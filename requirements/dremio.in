@@ -1,3 +1,5 @@
 # Integration `dremio` (connection types: dremio). Extra: mcd-agent[dremio].
 
 pyarrow==26.0.1  # CVE-2026-25087 (Python bindings unaffected per GHSA-rgxp-2hwp-jwgg, but Trivy/Scout flag <23.0.1); CVE-2026-111497 (bundled Brotli decoder, fixed 26.0.1)
+numpy>=2.1.0  # numpy 2 required for Python 3.13: cp313 wheels first shipped in 2.1.0. Same floor as databricks.in; pandas needs it
+pandas>=2.3.3  # optional for pyarrow, which converts nanosecond timestamps, durations and times to pandas types when it is installed (as in the full image) and otherwise returns datetime or raises; same floor as databricks.in

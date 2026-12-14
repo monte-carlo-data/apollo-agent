@@ -52,9 +52,16 @@ in_image = _load("image_checks_sel_in_image", SCRIPTS / "image_checks" / "in_ima
 KNOWN = list(INTEGRATIONS)
 
 
-def _run_select(tmp_path, selection):
+def _run_select(tmp_path, selection, *extra):
     return subprocess.run(
-        [sys.executable, str(SELECT_SCRIPT), selection, "--out", str(tmp_path / "out")],
+        [
+            sys.executable,
+            str(SELECT_SCRIPT),
+            selection,
+            "--out",
+            str(tmp_path / "out"),
+            *extra,
+        ],
         capture_output=True,
         text=True,
         timeout=60,
@@ -136,6 +143,59 @@ def test_invalid_selection_fails_with_one_readable_line(tmp_path, value):
     assert not (tmp_path / "out").exists()
 
 
+# A custom build must report a real version and build: Monte Carlo decides what an agent supports
+# from its build number, and the Dockerfile's defaults (local, 0) read as the oldest agent.
+@pytest.mark.parametrize(
+    "code_version, build_number",
+    [
+        ("local", "0"),
+        ("1.15.9", "0"),
+        ("local", "4321"),
+        ("1.15.9", ""),
+        ("1.15.9", "v12"),
+        # the published image prints "<version>,<build>": pasted whole, the agent can't read it
+        ("1.15.9,4339", "4339"),
+        ("1.15.9 ", "4339"),
+        ("v1.15.9", "4339"),  # the git tag, not the version
+    ],
+)
+def test_custom_build_without_a_release_version_fails(
+    tmp_path, code_version, build_number
+):
+    proc = _run_select(
+        tmp_path,
+        "snowflake",
+        "--code-version",
+        code_version,
+        "--build-number",
+        build_number,
+    )
+    assert proc.returncode == 2
+    assert proc.stderr.startswith("select_integrations: MCD_INTEGRATIONS")
+    assert len(proc.stderr.strip().splitlines()) == 1
+    for word in ("code_version", "build_number", "docs/custom-images.md"):
+        assert word in proc.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    "selection, code_version, build_number",
+    [("snowflake", "1.15.9", "4321"), ("all", "local", "0")],
+)
+def test_custom_build_with_a_release_version_and_full_build_with_defaults_pass(
+    tmp_path, selection, code_version, build_number
+):
+    proc = _run_select(
+        tmp_path,
+        selection,
+        "--code-version",
+        code_version,
+        "--build-number",
+        build_number,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 # -- Dockerfile ------------------------------------------------------------------------------
 
 
@@ -151,6 +211,10 @@ def test_default_is_all_and_the_selection_stage_validates_it():
     stage = _stages()["integration-selection"]
     assert re.search(r"^ARG MCD_INTEGRATIONS$", stage, flags=re.M)
     assert 'select_integrations.py "$MCD_INTEGRATIONS" --out /out' in stage
+    # the version every target writes is checked here, once, for a selection
+    assert re.search(r'^ARG code_version="local"$', stage, flags=re.M)
+    assert re.search(r'^ARG build_number="0"$', stage, flags=re.M)
+    assert '--code-version "$code_version" --build-number "$build_number"' in stage
 
 
 @pytest.mark.parametrize(
@@ -258,7 +322,7 @@ def test_selection_plan():
         check_image.CORE_NATIVE_MODULES
     )
     assert {"snowflake.connector", "oracledb", *entry} <= set(plan.modules)
-    assert plan.probes == ["oracledb thick mode"]
+    assert plan.probes == ["oracledb thick mode", "Oracle orapki wallet"]
     assert plan.absent["pyodbc"] == "sql-server"
     assert plan.absent["psycopg2"] == "postgres"
     assert not set(plan.absent) & set(plan.modules)
@@ -332,6 +396,56 @@ def test_check_selection(info, failure, capsys):
         assert "ok:" in capsys.readouterr().out
     else:
         assert len(headlines) == 1 and failure in headlines[0], headlines
+
+
+@pytest.mark.parametrize(
+    "selection, found, failure",
+    [
+        ("snowflake", "local,0", "custom build reports"),
+        ("snowflake", "1.15.9,0", "custom build reports"),
+        ("snowflake", "v1.15.9,4321", "custom build reports"),
+        ("snowflake", "1.15.9,4321", None),
+        ("all", "local,0", None),
+    ],
+)
+@pytest.mark.parametrize("expected", [None, "same"])
+def test_check_version_of_a_custom_build(
+    monkeypatch, selection, found, failure, expected
+):
+    def fake_docker(*args, timeout=600, check=True):
+        return subprocess.CompletedProcess(args, 0, found + "\n", "")
+
+    monkeypatch.setattr(check_image, "docker", fake_docker)
+    checker = FakeChecker(_info(selection))
+    # None: a customer's image, nothing to compare; "same": an expected value it matches
+    checker.expected_version = found if expected else None
+    checker.check_version()
+    headlines = [f.headline for f in checker.report.failures]
+    if failure is None:
+        assert not headlines
+    else:
+        assert len(headlines) == 1 and failure in headlines[0], headlines
+        assert "build_number" in checker.report.failures[0].detail
+
+
+def test_check_version_compares_even_when_the_selection_cannot_be_read(monkeypatch):
+    def fake_docker(*args, timeout=600, check=True):
+        return subprocess.CompletedProcess(args, 0, "1.2.3,45\n", "")
+
+    monkeypatch.setattr(check_image, "docker", fake_docker)
+    checker = FakeChecker(None)  # build-info unreadable: the selection check reports it
+    checker.check_version()
+    assert checker.report.failures == []
+
+
+def test_unreadable_selection_without_expected_version_adds_no_failure(monkeypatch):
+    monkeypatch.setattr(
+        check_image, "docker", lambda *a, **k: pytest.fail("no version read expected")
+    )
+    checker = FakeChecker(None)  # the selection check reports the unreadable build-info
+    checker.expected_version = None
+    checker.check_version()
+    assert checker.report.failures == []
 
 
 def test_build_info_is_read_once():
@@ -759,8 +873,9 @@ def test_check_image_requires_python_3_11():
     [
         (ROOT / "scripts" / "image_checks" / "check_image.py", ["--target", "generic"]),
         (SELECT_SCRIPT, ["snowflake", "--out", "/nonexistent"]),
+        (SCRIPTS / "select_requirements.py", ["snowflake"]),
     ],
-    ids=["check_image", "select_integrations"],
+    ids=["check_image", "select_integrations", "select_requirements"],
 )
 def test_host_scripts_fail_at_start_on_an_old_python(script, args):
     """One clear line, not a traceback and not a silently weaker check."""
@@ -934,17 +1049,117 @@ def test_make_e_does_not_let_the_environment_select():
     assert "--image x:y" not in out
 
 
+# Stages that install requirements on top of a possibly slim subset, and where their packages
+# live (None: the active venv). Each must install with --no-deps for a subset and pip check it.
+SLIM_INSTALL_STAGES = {
+    "base": None,
+    "cloudrun": None,
+    "lambda-builder": '"${LAMBDA_TASK_ROOT}"',
+    "azure": "/home/site/wwwroot/.python_packages/lib/site-packages",
+}
+
+
+def _run_commands(body):
+    """The stage's RUN instructions, comment lines dropped and continuations joined."""
+    commands, current = [], None
+    for line in body.splitlines():
+        if line.strip().startswith("#"):
+            continue
+        if current is None:
+            if not line.startswith("RUN "):
+                continue
+            current = ""
+        current += " " + line.rstrip().rstrip("\\").strip()
+        if not line.rstrip().endswith("\\"):
+            commands.append(current.strip())
+            current = None
+    return commands
+
+
+def _slim_install_problems(dockerfile):
+    parts = re.split(r"^FROM .* AS (\S+)\s*$", dockerfile, flags=re.M)
+    stages = dict(zip(parts[1::2], parts[2::2]))
+    problems = []
+    for stage, path in SLIM_INSTALL_STAGES.items():
+        installs = [
+            c
+            for c in _run_commands(stages[stage])
+            if re.search(r"pip install .*-r \S*requirements", c)
+        ]
+        if not installs:
+            problems.append(f"{stage}: no requirements install")
+        for command in installs:
+            where = f"{stage}: {command[:60]}"
+            if SUBSET_DETECT not in command:
+                problems.append(f"{where}: does not detect a subset")
+            if not re.search(r"pip install [^&]*\$\{SUBSET:\+--no-deps\}", command):
+                problems.append(f"{where}: no --no-deps for a subset")
+            check = re.search(
+                r'if \[ -n "\$SUBSET" \]; then (.*?pip check[^;&|]*)', command
+            )
+            if not check:
+                problems.append(f"{where}: no pip check for a subset")
+                continue
+            if re.search(r"\|\|\s*(true|:)", command):
+                problems.append(f"{where}: a failure is ignored (|| true)")
+            if command.index("pip install") > check.start():
+                problems.append(f"{where}: pip check runs before the install")
+            if path and not re.search(
+                rf"PYTHONPATH={re.escape(path)}\s+/tmp/pip-check/bin/python -m pip check",
+                check.group(1),
+            ):
+                problems.append(f"{where}: pip check does not look at {path} alone")
+    return problems
+
+
 def test_a_selection_installs_without_resolving_and_runs_pip_check():
     """A subset missing a dependency must fail the build, not pull it unpinned from the index."""
-    installs = [
-        line for line in DOCKERFILE.splitlines() if "${SUBSET:+--no-deps}" in line
-    ]
-    assert len(installs) == 3, installs  # base, lambda-builder, azure
-    assert DOCKERFILE.count("pip check") >= 3
-    assert DOCKERFILE.count(SUBSET_DETECT) == 3
+    assert _slim_install_problems(DOCKERFILE) == []
     assert (
         '[ "$MCD_INTEGRATIONS" = all ]' not in DOCKERFILE
     )  # canonical, not the raw argument
+
+
+def _drop_pip_check_commands(text):
+    out = []
+    for line in text.splitlines(keepends=True):
+        if not line.strip().startswith("#"):
+            line = line.replace("-m pip check", "-m pip --version").replace(
+                "pip check", "pip --version"
+            )
+        out.append(line)
+    return "".join(out)
+
+
+DOCKERFILE_MUTATIONS = {
+    "no pip check": _drop_pip_check_commands,
+    "pip check || true": lambda t: t.replace(
+        "--disable-pip-version-check", "--disable-pip-version-check || true"
+    ),
+    "lambda pip check without PYTHONPATH": lambda t: t.replace(
+        'PYTHONPATH="${LAMBDA_TASK_ROOT}" \\\n', "", 1
+    ),
+    "cloudrun resolves": lambda t: re.sub(
+        r"(FROM base AS cloudrun\n(?:.*\n)*?)RUN [^\n]*(?:\\\n[^\n]*)*",
+        r"\1RUN . $VENV_DIR/bin/activate && pip install --no-cache-dir -r requirements-cloudrun.txt",
+        t,
+        count=1,
+    ),
+    "no --no-deps": lambda t: t.replace("${SUBSET:+--no-deps}", ""),
+}
+
+
+@pytest.mark.parametrize("mutation", DOCKERFILE_MUTATIONS)
+def test_the_slim_install_check_catches(mutation):
+    mutated = DOCKERFILE_MUTATIONS[mutation](DOCKERFILE)
+    assert mutated != DOCKERFILE, "mutation did not apply"
+    assert _slim_install_problems(mutated), mutation
+
+
+def test_judge_absent_needs_every_provider_shipped():
+    item = {"name": "m", "ok": False, "providers": ["pyarrow", "pyodbc"]}
+    assert check_image.judge_absent(item, {"pyarrow"}) == "present"
+    assert check_image.judge_absent(item, {"pyarrow", "pyodbc"}) == "shipped"
 
 
 SUBSET_DETECT = "grep -q '^# Locked requirements for MCD_INTEGRATIONS='"

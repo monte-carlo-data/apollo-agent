@@ -62,6 +62,7 @@ commands:
     - run:
         name: Image contract checks (<< parameters.target >>)
         command: |
+          python3 --version  # check_image.py needs 3.11+
           python3 scripts/image_checks/check_image.py --target << parameters.target >> \
             --image "<< parameters.image >>" --expected-version "<< parameters.version >>"
   # Only v* release tags count: any other tag reachable from HEAD (e.g. a CI dry-run tag)
@@ -251,21 +252,21 @@ jobs:
           name: Run requirements layout and package tests
           command: |
             . .venv/bin/activate
-            python -m pytest -p no:cacheprovider tests/test_requirements.py \
+            MCD_REQUIRE_ALL_DRIVERS=1 python -m pytest -p no:cacheprovider tests/test_requirements.py \
               tests/test_image_checks_selection.py tests/test_packages.py
       # The `tests` Docker stages don't copy scripts/ or the .in files, so the CI scripts' tests
       # run here, in a bare venv with only pytest (+ boto3 for scripts/layer3/agent_lease.py):
       # the other scripts must work with the stdlib alone.
       # --noconftest: tests/conftest.py imports apollo. Test files that don't exist are skipped.
       - run:
-          name: Run CI script tests (image checks, impact map, Layer 3, golden agent, image signing) with a bare Python
+          name: Run CI script tests (image checks, impact map, Layer 3, golden agent, image signing, Dockerfile downloads) with a bare Python
           command: |
             python -m venv /tmp/bare-venv
             /tmp/bare-venv/bin/pip install --no-cache-dir --quiet "$(grep -E '^pytest==' requirements-dev.txt)" \
               "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
             tests=$(find tests -maxdepth 1 \( -name 'test_image_checks*.py' -o -name 'test_impact_map*.py' \
               -o -name 'test_agent_lease.py' -o -name 'test_mc_check.py' -o -name 'test_layer3*.py' \
-              -o -name 'test_golden_agent_*.py' -o -name 'test_image_signing.py' \) | sort)
+              -o -name 'test_golden_agent_*.py' -o -name 'test_image_signing.py' -o -name 'test_dockerfile_*.py' \) | sort)
             # With no paths pytest would run all of tests/, which needs the agent's deps.
             if [ -z "$tests" ]; then echo "no CI script tests found"; exit 1; fi
             /tmp/bare-venv/bin/python -m pytest -p no:cacheprovider --noconftest $tests

@@ -143,6 +143,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 "apollo/integrations/ctp/transforms/resolve_databricks_token.py" = { connection_types = ["databricks-sql-warehouse", "databricks-metastore-sql-warehouse"] }
 "apollo/integrations/ctp/transforms/resolve_informatica_session.py" = { connection_types = ["informatica-v2"] }
 "apollo/integrations/ctp/transforms/resolve_mulesoft_endpoints.py" = { connection_types = ["mulesoft"] }
+"apollo/integrations/ctp/transforms/resolve_azure_managed_identity_token.py" = { connection_types = ["postgres"] }
 "apollo/integrations/ctp/transforms/resolve_presto_auth.py" = { connection_types = ["presto"] }
 "apollo/integrations/ctp/transforms/resolve_redshift_credentials.py" = { connection_types = ["redshift"] }
 "apollo/integrations/custom/" = { manual = "Custom connectors (custom SQL integrations): validate a custom connector connection" }
@@ -220,6 +221,7 @@ msal = { scope = "direct", connection_types = ["power-bi"] }
 numpy = { scope = "transitive" }
 oracledb = { scope = "direct", connection_types = ["oracle"], areas = ["metadata_collection", "monitors"], manual = [{ area = "other", reason = "Oracle runs in thin and thick mode: validate a thick-mode Oracle connection (with TLS) on the AWS and Azure test agents and a thin-mode one on the GCP test agent" }] }
 orjson = { scope = "transitive" }
+packaging = { scope = "direct" }  # apollo/agent/upgrade_validation.py (version comparison); listed in core.in
 tzlocal = { scope = "transitive" }  # optional for clickhouse-connect (local time zone); listed in clickhouse.in so a ClickHouse-only selection has it
 presto-python-client = { scope = "direct", imports = ["prestodb"], connection_types = ["presto"], areas = ["monitors"] }
 trino = { scope = "direct", connection_types = ["starburst-galaxy", "starburst-enterprise"], areas = ["metadata_collection", "monitors"] }

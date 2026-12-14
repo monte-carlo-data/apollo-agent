@@ -39,3 +39,4 @@ requests>=2.34.0  # CVE-2026-25645; transitive HTTP client
 idna>=3.15  # CVE-2026-45409; transitive via requests/snowflake
 marshmallow>=3.26.2  # CVE-2025-68480; transitive via dataclasses-json
 protobuf==5.29.6
+packaging  # apollo/agent/upgrade_validation.py compares versions with it; version from the lock (marshmallow pulls it too)
