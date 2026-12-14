@@ -333,7 +333,8 @@ def normalize(name: str) -> str:
 
 def load_select_requirements() -> Any:
     """scripts/select_requirements.py of this checkout, or None when it can't be loaded (the
-    checks copied elsewhere, or a host Python without tomllib)."""
+    checks copied elsewhere); main() has already required Python 3.11 for its tomllib.
+    """
     path = HERE.parents[1] / "scripts" / "select_requirements.py"
     if not path.exists():
         return None
@@ -345,7 +346,7 @@ def load_select_requirements() -> Any:
         sys.modules[spec.name] = module
         spec.loader.exec_module(module)
         return module
-    except Exception:  # an older host Python: fall back to the strict check
+    except Exception:  # an unloadable script: fall back to the strict check
         return None
 
 
