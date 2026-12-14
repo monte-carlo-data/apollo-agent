@@ -429,12 +429,14 @@ class Outcome:
         }
 
 
-def _texts(run: dict[str, Any]) -> list[str]:
+def _texts(
+    run: dict[str, Any], keys: tuple[str, ...] = ("errors", "warnings")
+) -> list[str]:
     texts: list[str] = []
     for validation in run.get("validations") or []:
         if not isinstance(validation, dict):
             continue
-        for key in ("errors", "warnings"):
+        for key in keys:
             for item in validation.get(key) or []:
                 if isinstance(item, dict):
                     for part in ("friendly_message", "cause", "resolution"):
@@ -478,7 +480,8 @@ def classify(
     )
     texts = _texts(run)
     result.messages = [stage1.one_line(t, mc.MESSAGE_LIMIT) for t in texts]
-    result.refused_integration = refused_integration(texts)
+    # Only an error is a refusal: a warning quoting the words does not fail a passing run.
+    result.refused_integration = refused_integration(_texts(run, ("errors",)))
     if result.refused_integration:
         integration = result.refused_integration
         result.outcome = FAIL
@@ -1135,6 +1138,16 @@ def validate_connections(
                 f"no connection with id {', '.join(missing)} in this account"
             )
         selected = [by_id[c] for c in args.connection_id]
+        elsewhere = [
+            c
+            for c in args.connection_id
+            if str(by_id[c].get("deployment_id")) != deployment_id
+        ]
+        if deployment_id and elsewhere:
+            raise UsageError(
+                f"connection {', '.join(elsewhere)} does not run on agent {args.agent_id}'s"
+                " deployment, so its validation would not test this agent"
+            )
     else:
         if not deployment_id:
             raise UsageError("cannot tell the agent's deployment; pass --connection-id")
