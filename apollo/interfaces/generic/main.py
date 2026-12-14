@@ -1374,7 +1374,7 @@ def health() -> dict:
 
 @app.route("/swagger/openapi.json")
 def open_api():
-    # imported here so we don't need to add flask-swagger to requirements.in (it's only in requirements-dev.in)
+    # imported here so the agent does not need flask-swagger (it is only in requirements-dev.in)
     from flask_swagger import swagger
 
     swag = swagger(app)

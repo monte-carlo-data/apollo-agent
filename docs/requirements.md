@@ -28,7 +28,14 @@ Rules, checked by `tests/test_requirements.py`:
 - A driver's optional dependencies that the full lock installs are in its integration's file too,
   since drivers import them when present (databricks-sql-connector fetches Arrow results with
   pyarrow; clickhouse-connect uses orjson and tzlocal). The exceptions, optional packages the agent
-  never uses (DataFrame APIs, test extras), are listed with a reason in the test.
+  never uses (DataFrame APIs, test extras), are listed with a reason in the test, and so are the
+  optional packages a driver uses without declaring them (pyarrow converts nanosecond values with
+  pandas, so `dremio.in` lists pandas).
+- Each selection is dependency-closed: every dependency of a selected package (and of the extras
+  it asks for) is selected. Checked for the platform the tests run on (CI: Python 3.13, x86_64);
+  elsewhere `pip check` after the install below catches a gap.
+- What `apollo/agent` imports is listed in `core.in` itself, not left to another core package's
+  dependencies.
 
 To change a version, edit the file that lists the package and recompile `requirements.txt` as
 the [README](../README.md#1-updating-vulnerable-dependencies) describes.
@@ -61,20 +68,29 @@ To see exactly what a selection installs, and to install it:
 
 ```shell
 python scripts/select_requirements.py snowflake,postgres > selected.txt
-pip install -r selected.txt
+pip install --no-deps -r selected.txt
+pip check
 ```
+
+`--no-deps` because the subset is already dependency-closed (the tests check every selection
+against the installed packages' metadata), so pip has nothing to resolve; if a subset ever had a
+gap, plain `pip install -r` would quietly fetch the missing package from the index, unpinned,
+while `--no-deps` leaves it out and `pip check` fails on it.
 
 `scripts/select_requirements.py` (standard library only, no network) prints the lines of
 `requirements.txt` that core plus the selected integrations need, following the lock's
 `# via` annotations: a package is in when a selected file asks for it or a package already in
 depends on it. The pins, direct URLs and environment markers are the lock's own lines.
-`all` prints the whole lock. An unknown name exits with status 2.
+`all` (or an empty selection) prints the whole lock. An unknown name exits with status 2, also
+next to `all`. There is no core-only selection: every agent runs at least one integration.
 
 The same set, letting pip walk the dependencies instead:
 
 ```shell
 pip install -r requirements/core.in -r requirements/snowflake.in -r requirements/postgres.in -c requirements.txt
 ```
+
+This one resolves, so it can reach the index for a package the files and the lock don't cover.
 
 `looker-git` also needs setuptools, which no lock line holds: its `lambda-git` driver imports
 `distutils`, which on Python 3.12+ comes from setuptools, and pip-compile leaves setuptools out of

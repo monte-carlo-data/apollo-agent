@@ -16,9 +16,11 @@ requirements/ nor scripts/. CI runs it in the linter job's venv.
 
 from __future__ import annotations
 
+import ast
 import functools
 import importlib.metadata
 import importlib.util
+import os
 import re
 import runpy
 import sys
@@ -27,6 +29,7 @@ import types
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIREMENTS_DIR = ROOT / "requirements"
@@ -47,6 +50,10 @@ INTEGRATIONS: dict[str, dict] = MANIFEST["integrations"]
 NAMES = list(INTEGRATIONS)
 LOCK = select_requirements.parse_lock((ROOT / "requirements.txt").read_text())
 LOCKED = {p.name: p for p in LOCK}
+
+# Set in CI, where the venv holds the whole lock: a driver that is not installed fails the
+# driver tests instead of skipping them.
+REQUIRE_DRIVERS_ENV = "MCD_REQUIRE_ALL_DRIVERS"
 
 _SPEC_NAME_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)")
 # Same rule as setup.py: a comment starts at a `#` at line start or after whitespace.
@@ -177,8 +184,79 @@ def _driver_distributions(name: str) -> dict[str, set[str]]:
         module: _distributions(module) for module in INTEGRATIONS[name]["imports"]
     }
     if any(not dists for dists in drivers.values()):
-        pytest.skip(f"{name}: a driver is not installed here ({drivers})")
+        message = f"{name}: a driver is not installed here ({drivers})"
+        if os.environ.get(REQUIRE_DRIVERS_ENV):
+            pytest.fail(message)
+        pytest.skip(message)
     return drivers
+
+
+def test_missing_driver_fails_when_drivers_are_required(monkeypatch):
+    monkeypatch.setitem(INTEGRATIONS, "no-such", {"imports": ["no_such_driver_module"]})
+    monkeypatch.setenv(REQUIRE_DRIVERS_ENV, "1")
+    with pytest.raises(pytest.fail.Exception):
+        _driver_distributions("no-such")
+    monkeypatch.delenv(REQUIRE_DRIVERS_ENV)
+    with pytest.raises(pytest.skip.Exception):
+        _driver_distributions("no-such")
+
+
+def _closure_gaps(selected: set[str]) -> list[tuple[str, str]]:
+    """(package, dependency) pairs where an installed selected package needs a dependency the
+    selection does not hold, including what the extras it asks for add. Markers are evaluated
+    for the environment the tests run in (CI: the linter's Python on x86_64); on other
+    platforms `pip check` after the `--no-deps` install is the check."""
+    gaps = []
+    pending = [(name, "", name) for name in sorted(selected)]
+    seen = set()
+    while pending:
+        name, extra, needed_by = pending.pop()
+        if (name, extra) in seen:
+            continue
+        seen.add((name, extra))
+        try:
+            requires = importlib.metadata.requires(name) or []
+        except importlib.metadata.PackageNotFoundError:
+            continue  # not installable here (environment marker), nothing to check
+        for line in requires:
+            requirement = Requirement(line)
+            if requirement.marker and not requirement.marker.evaluate({"extra": extra}):
+                continue
+            if extra and not (
+                requirement.marker and "extra" in str(requirement.marker)
+            ):
+                continue  # a base dependency, already checked without the extra
+            dependency = select_requirements.normalize(requirement.name)
+            if dependency not in selected:
+                gaps.append((needed_by, dependency))
+            pending.extend(
+                (dependency, e, needed_by) for e in sorted(requirement.extras)
+            )
+    return sorted(set(gaps))
+
+
+@pytest.mark.parametrize("name", [None, *NAMES])
+def test_selection_is_dependency_closed(name: str | None):
+    """A selection installs with --no-deps: every dependency of a selected package is selected."""
+    selected = {
+        p.name for p in select_requirements.select(LOCK, [name] if name else [])
+    }
+    assert not _closure_gaps(selected), f"{name or 'core'} selection lacks dependencies"
+
+
+def test_closure_check_finds_a_missing_dependency():
+    selected = {p.name for p in select_requirements.select(LOCK, [])}
+    assert ("flask", "werkzeug") in _closure_gaps(selected - {"werkzeug"})
+
+
+def test_closure_check_follows_requested_extras(monkeypatch):
+    requires = {
+        "app": ["lib[fast]>=1"],
+        "lib": ["base", 'speedup ; extra == "fast"', 'docs ; extra == "doc"'],
+        "base": [],
+    }
+    monkeypatch.setattr(importlib.metadata, "requires", lambda name: requires[name])
+    assert _closure_gaps({"app", "lib", "base"}) == [("app", "speedup")]
 
 
 @pytest.mark.parametrize("name", [n for n in NAMES if INTEGRATIONS[n]["imports"]])
@@ -234,10 +312,22 @@ OPTIONAL_NOT_NEEDED: dict[tuple[str, str], str] = {
 _EXTRA_MARKER_RE = re.compile(r"\bextra\s*==")
 
 
+# Optional packages a driver uses when they are importable without declaring them as an extra,
+# so its metadata can't show them. Checked like the declared ones.
+UNDECLARED_OPTIONAL: dict[str, dict[str, str]] = {
+    "pyarrow": {
+        "pandas": "to_pylist()/as_py() return pandas Timestamp/Timedelta for nanosecond "
+        "timestamps, durations and times when pandas is importable; without it they return "
+        "datetime or raise ValueError when the nanosecond digits are not zero",
+    },
+}
+
+
 def _optional_dependencies(distribution: str) -> set[str]:
-    """Requires-Dist names behind an `extra` marker. Only the driver's own optional
-    dependencies: those of the packages it pulls in are not checked."""
-    names = set()
+    """Requires-Dist names behind an `extra` marker, plus UNDECLARED_OPTIONAL. Only the
+    driver's own optional dependencies: those of the packages it pulls in are not checked.
+    """
+    names = set(UNDECLARED_OPTIONAL.get(distribution, {}))
     for requirement in importlib.metadata.requires(distribution) or []:
         if _EXTRA_MARKER_RE.search(requirement):
             match = _SPEC_NAME_RE.match(requirement)
@@ -371,3 +461,67 @@ def test_parse_lock_reads_multi_line_via():
     ]
     assert [p.name for p in select_requirements.select(lock, [])] == ["a", "b", "c"]
     assert [p.name for p in select_requirements.select(lock[2:], [])] == []
+
+
+def test_select_all_with_an_unknown_name_fails(capsys):
+    assert select_requirements.main(["all,nope"]) == 2
+    assert "nope" in capsys.readouterr().err
+
+
+def test_parse_lock_keeps_parents_whose_name_starts_with_via():
+    lock = select_requirements.parse_lock(
+        "a==1\n    # via -r requirements/core.in\n"
+        "b==2\n    # via\n    #   viaduct\n    #   zzz\n"
+        "c==3\n    # via viaduct\n"
+        "viaduct==1\n    # via a\n"
+    )
+    assert [(p.name, p.parents) for p in lock] == [
+        ("a", set()),
+        ("b", {"viaduct", "zzz"}),
+        ("c", {"viaduct"}),
+        ("viaduct", {"a"}),
+    ]
+    assert [p.name for p in select_requirements.select(lock, [])] == [
+        "a",
+        "b",
+        "c",
+        "viaduct",
+    ]
+
+
+def _third_party_imports(directory: Path) -> set[str]:
+    """Top-level modules imported by the Python files under ``directory`` (any depth,
+    function-level imports included), minus the standard library and apollo."""
+    modules = set()
+    for file in directory.rglob("*.py"):
+        for node in ast.walk(ast.parse(file.read_text())):
+            if isinstance(node, ast.Import):
+                modules |= {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                modules.add(node.module.split(".")[0])
+    return {m for m in modules if m not in sys.stdlib_module_names and m != "apollo"}
+
+
+def test_agent_runtime_imports_are_declared_in_core():
+    """apollo/agent runs in every agent, so what it imports is listed in core.in itself, not
+    left to a transitive dependency of another core package."""
+    distributions = importlib.metadata.packages_distributions()
+    undeclared = {
+        module: distributions.get(module)
+        for module in _third_party_imports(ROOT / "apollo" / "agent")
+        if not {select_requirements.normalize(d) for d in distributions.get(module, [])}
+        & FILE_SPECS["core"].keys()
+    }
+    assert (
+        not undeclared
+    ), f"apollo/agent imports packages core.in does not list: {undeclared}"
+
+
+def test_parse_lock_ignores_a_bare_comment_line():
+    lock = select_requirements.parse_lock(
+        "a==1\n    # via -r requirements/core.in\n    #\nb==2\n    # via a\n"
+    )
+    assert [(p.name, p.files, p.parents) for p in lock] == [
+        ("a", {"requirements/core.in"}, set()),
+        ("b", set(), {"a"}),
+    ]

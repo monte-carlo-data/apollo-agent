@@ -281,6 +281,7 @@ mypy-extensions==1.1.0
 numpy==2.4.6
     # via
     #   -r requirements/databricks.in
+    #   -r requirements/dremio.in
     #   -r requirements/salesforce-data-cloud.in
     #   pandas
 oauthlib==4.0.1
@@ -298,12 +299,14 @@ orjson==3.11.7
     #   trino
 packaging==24.1
     # via
+    #   -r requirements/core.in
     #   marshmallow
     #   snowflake-connector-python
     #   tableauserverclient
 pandas==2.3.3
     # via
     #   -r requirements/databricks.in
+    #   -r requirements/dremio.in
     #   -r requirements/salesforce-data-cloud.in
     #   databricks-sql-connector
     #   salesforce-cdp-connector
