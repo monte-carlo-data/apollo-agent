@@ -23,11 +23,12 @@ from apollo.agent.additional_env_vars import (
 from apollo.agent.custom_build import (
     PLATFORM_INFO_KEY_CUSTOM_BUILD,
     PLATFORM_INFO_KEY_CUSTOM_BUILD_INTEGRATIONS,
+    PLATFORM_INFO_KEY_CUSTOM_BUILD_CLOUD,
     RemoteUpgradeNotSupportedError,
     get_custom_build,
 )
 from apollo.agent.evaluation_utils import AgentEvaluationUtils
-from apollo.agent.clouds import cloud_warnings
+from apollo.agent.clouds import cloud_warnings, get_image_cloud
 from apollo.agent.integrations import (
     IntegrationNotAvailableError,
     log_selection_warnings,
@@ -173,7 +174,13 @@ class Agent:
                     custom_build.integrations
                 )
                 warnings.extend(custom_build.problems)
-                # A custom image's cloud marker that cannot be read or names no known cloud.
+                # The cloud a custom image serves (optional key, absent on a full image), and
+                # a cloud marker that cannot be read or names no known cloud.
+                image_cloud = get_image_cloud()
+                if image_cloud is not None:
+                    platform_info[PLATFORM_INFO_KEY_CUSTOM_BUILD_CLOUD] = (
+                        image_cloud.name
+                    )
                 warnings.extend(cloud_warnings())
                 if os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "").lower() == "true":
                     warnings.append(

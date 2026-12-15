@@ -24,6 +24,7 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+from apollo.agent import custom_build
 from apollo.agent.integrations import (
     IntegrationManifest,
     IntegrationNotAvailableError,
@@ -46,6 +47,15 @@ def cloud_label(cloud: str) -> str:
 def cloud_extra(cloud: str) -> str:
     """The name the requirements file and pip extra of a cloud's SDKs carry."""
     return f"cloud-{cloud}"
+
+
+def _has_sdk_extra(cloud: str) -> bool:
+    """Whether `cloud` has SDKs of its own (a cloud-<name> extra); aws runs on core (boto3)."""
+    try:
+        found = get_manifest().clouds.get(cloud)
+    except Exception:  # noqa: only the message's wording depends on it
+        return True
+    return bool(found and found.imports)
 
 
 class CloudNotAvailableError(IntegrationNotAvailableError):
@@ -79,9 +89,10 @@ class CloudNotAvailableError(IntegrationNotAvailableError):
             integration=cloud_extra(cloud),
             missing_module=missing_module,
             message=(
-                f"This agent image was built without {cloud_label(cloud)} support "
-                f"({cloud_extra(cloud)}), so it cannot use {feature}. {built_for}"
-                "To use it, use a full agent image."
+                f"This agent image was built without {cloud_label(cloud)} support"
+                f"{f' ({cloud_extra(cloud)})' if _has_sdk_extra(cloud) else ''}, so it "
+                f"cannot use {feature}. {built_for}To use it, use a full agent image, or a "
+                f"generic custom image built with MCD_CLOUD={cloud}."
             ),
         )
         self.cloud = cloud
@@ -126,6 +137,10 @@ def get_image_cloud() -> ImageCloud | None:
     image), which serves every cloud. Read on every call: a refusal check is rare (a self-hosted
     credential or a storage client), and a test can change the file.
     """
+    if not custom_build.CUSTOM_BUILD_MARKER_PATH.exists():
+        # Only a custom image has a cloud: the build writes both markers. A cloud marker alone
+        # (a local file that reached a full image's build context) is ignored.
+        return None
     try:
         content = CLOUD_MARKER_PATH.read_text(encoding="utf-8")
     except FileNotFoundError:
