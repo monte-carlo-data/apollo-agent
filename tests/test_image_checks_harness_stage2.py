@@ -1014,23 +1014,17 @@ def test_validate_credentials_on_a_given_deployment(api, docker, tmp_path):
     assert validate["body"]["deployment_id"] == DEPLOYMENT
 
 
-def test_example_validations_file_loads(tmp_path, monkeypatch):
-    (tmp_path / "keys").mkdir()
-    (tmp_path / "keys" / "monte_carlo.p8").write_text("fake-key-file-content")
-    monkeypatch.setenv("HOME", str(tmp_path))
-    redact = harness.stage1.Redactor()
+def test_example_validations_file_loads_and_is_all_self_hosted():
+    # test-agent runs a Generic agent, which takes only self-hosted credentials: an entry of
+    # the example a user copies must not fail for that.
     checks = harness.load_validations(
         str(ROOT / "scripts" / "harness" / "validations.example.json"),
-        redact,
-        {"WAREHOUSE_PASSWORD": DB_PASSWORD},
+        harness.stage1.Redactor(),
+        {},
     )
-    assert [c.credentials_type for c in checks] == [
-        "postgres",
-        "self-hosted/aws",
-        "snowflake",
-    ]
-    assert checks[2].expect_refused is True
-    assert redact(f"x {DB_PASSWORD} y") == "x [REDACTED] y"
+    assert len(checks) == 3
+    assert all(c.credentials_type.startswith("self-hosted/") for c in checks)
+    assert [c.expect_refused for c in checks] == [False, False, True]
 
 
 # -- review round 1 ----------------------------------------------------------------------------
