@@ -82,8 +82,20 @@ DB2_DEFAULT_CTP = CtpConfig(
             "UID": "{{ raw.user | default(raw.username) | default(raw.uid) }}",
             "PWD": "{{ raw.password | default(raw.pwd) }}",
             "PROTOCOL": "TCPIP",
-            "querytimeout": "{{ raw.query_timeout_in_seconds | default(none) }}",
-            "connecttimeout": "{{ raw.connect_timeout | default(none) }}",
+            # The data-collector sends the ibm_db keywords querytimeout /
+            # connecttimeout; self-hosted and flat credentials use the
+            # documented query_timeout_in_seconds / connect_timeout. A
+            # non-null driver keyword wins.
+            "querytimeout": (
+                "{{ raw.querytimeout if raw.querytimeout is defined"
+                " and raw.querytimeout is not none"
+                " else raw.query_timeout_in_seconds | default(none) }}"
+            ),
+            "connecttimeout": (
+                "{{ raw.connecttimeout if raw.connecttimeout is defined"
+                " and raw.connecttimeout is not none"
+                " else raw.connect_timeout | default(none) }}"
+            ),
         },
     ),
 )

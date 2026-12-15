@@ -4,6 +4,7 @@ from unittest.mock import Mock, patch
 import ibm_db_dbi
 
 from apollo.agent.agent import Agent
+from apollo.agent.proxy_client_factory import ProxyClientFactory
 from apollo.common.agent.constants import ATTRIBUTE_NAME_RESULT
 from apollo.agent.logging_utils import LoggingUtils
 from apollo.integrations.db.db2_proxy_client import Db2ProxyClient
@@ -205,3 +206,39 @@ class Db2ClientTests(TestCase):
         # The CA temp file is registered so it is deleted when the client closes.
         self.assertEqual(1, len(client._temp_files))
         self.assertTrue(client._temp_files[0].endswith("_db2_ca.pem"))
+
+    @patch("ibm_db_dbi.Connection")
+    @patch("ibm_db.connect")
+    def test_dc_timeouts_reach_connection_string(
+        self, mock_ibm_db_connect, mock_dbi_connection
+    ):
+        # YET-4117: the data-collector sends the ibm_db keywords querytimeout /
+        # connecttimeout inside connect_args (plugin_db2.py); they must reach
+        # ibm_db.connect, not be dropped by the CTP mapper.
+        mock_ibm_db_connect.return_value = Mock()
+        mock_dbi_connection.return_value = self._mock_connection
+
+        ProxyClientFactory.get_proxy_client(
+            "db2",
+            {
+                "connect_args": {
+                    "database": "testdb",
+                    "uid": "testuser",
+                    "pwd": "fake-password",
+                    "hostname": "localhost",
+                    "port": 50000,
+                    "querytimeout": 840,
+                    "connecttimeout": 15,
+                },
+                "ssl_options": {},
+            },
+            True,
+            "AWS",
+        )
+
+        mock_ibm_db_connect.assert_called_once_with(
+            "HOSTNAME=localhost;PORT=50000;DATABASE=testdb;UID=testuser;"
+            "PWD=fake-password;PROTOCOL=TCPIP;querytimeout=840;connecttimeout=15",
+            "",
+            "",
+        )

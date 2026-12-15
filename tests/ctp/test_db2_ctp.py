@@ -139,6 +139,74 @@ class TestDb2Ctp(TestCase):
         )
         self.assertEqual(30, args["connecttimeout"])
 
+    def test_dc_preshaped_timeouts_pass_through(self):
+        """YET-4117: the data-collector sends the ibm_db keywords
+        querytimeout / connecttimeout inside connect_args."""
+        resolved = CtpRegistry.resolve(
+            "db2",
+            {
+                "connect_args": {
+                    "hostname": "h",
+                    "port": 50000,
+                    "database": "d",
+                    "uid": "u",
+                    "pwd": "p",
+                    "querytimeout": 840,
+                    "connecttimeout": 15,
+                },
+                "ssl_options": {},
+            },
+        )
+        args = resolved["connect_args"]
+        self.assertEqual(840, args["querytimeout"])
+        self.assertEqual(15, args["connecttimeout"])
+
+    def test_driver_timeout_keys_take_precedence(self):
+        args = _resolve(
+            {
+                "host": "h",
+                "db_name": "d",
+                "user": "u",
+                "password": "p",
+                "querytimeout": 840,
+                "query_timeout_in_seconds": 120,
+                "connecttimeout": 15,
+                "connect_timeout": 30,
+            }
+        )
+        self.assertEqual(840, args["querytimeout"])
+        self.assertEqual(15, args["connecttimeout"])
+
+    def test_null_driver_timeout_falls_back_to_documented_key(self):
+        args = _resolve(
+            {
+                "host": "h",
+                "db_name": "d",
+                "user": "u",
+                "password": "p",
+                "querytimeout": None,
+                "query_timeout_in_seconds": 120,
+                "connecttimeout": None,
+                "connect_timeout": 30,
+            }
+        )
+        self.assertEqual(120, args["querytimeout"])
+        self.assertEqual(30, args["connecttimeout"])
+
+    def test_null_timeouts_are_omitted(self):
+        args = _resolve(
+            {
+                "host": "h",
+                "db_name": "d",
+                "user": "u",
+                "password": "p",
+                "querytimeout": None,
+                "connecttimeout": None,
+            }
+        )
+        self.assertNotIn("querytimeout", args)
+        self.assertNotIn("connecttimeout", args)
+
     def test_timeouts_absent_when_not_provided(self):
         args = _resolve({"host": "h", "db_name": "d", "user": "u", "password": "p"})
         self.assertNotIn("querytimeout", args)
