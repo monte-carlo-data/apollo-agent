@@ -453,6 +453,8 @@ Options for the container: `--backend-service-url` (the Monte Carlo endpoint the
 to, if not the default), `--network`, and `--docker-env NAME` (repeatable) to pass an
 environment variable of yours, such as a proxy setting, to the agent by name. The container
 runs with `--log-driver none`; to see an agent that won't connect, run the image by hand.
+The harness sets `PORT=8080` in the container, as the agent's Helm chart does (the image
+binds to `$PORT` and exits without it); `--docker-env PORT` passes yours instead.
 
 ### Test before the switch, on an agent you deployed: `validate-credentials`
 
@@ -492,6 +494,11 @@ with the test deployment's id added (`scripts/harness/validations.example.json`)
 - `credentials_type`: the credentials path of Monte Carlo's API, such as `snowflake`,
   `bigquery`, `postgres`, or `self-hosted/aws` for a secret your agent reads from AWS Secrets
   Manager. `body`: the fields that API takes for those credentials, without `deployment_id`.
+- `test-agent` runs a Generic agent, and Monte Carlo accepts only self-hosted credentials
+  (`self-hosted/aws`, `self-hosted/gcp`, `self-hosted/azure`, `self-hosted/env-var`,
+  `self-hosted/file`) for a Generic agent's deployment: an entry such as `postgres` above fails
+  with "Only self-hosted credentials are supported", and the result says so. Direct types like
+  `postgres` work with `validate-credentials` on an agent that takes them.
 - Values follow the rules of the connections file above: `{"$env": NAME}` and
   `{"$file": PATH}` read a secret, and any value under a key that is not a listed connection
   setting is treated as a secret. Body values are sent only to Monte Carlo's API, never printed

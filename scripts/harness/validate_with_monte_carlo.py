@@ -80,6 +80,10 @@ EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_INTERRUPTED = 0, 1, 2, 130
 # The agent's refusal (apollo IntegrationNotAvailableError), as data-collector reports it.
 REFUSAL_RE = re.compile(r"built without ([a-z0-9][a-z0-9-]{0,63})")
 UPGRADE_GATE_RE = re.compile(r"needs to be upgraded", re.IGNORECASE)
+# A Generic agent's deployment refuses credentials Monte Carlo would store.
+SELF_HOSTED_ONLY_RE = re.compile(
+    r"only self-hosted credentials are supported", re.IGNORECASE
+)
 UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -92,6 +96,8 @@ LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 # times in all; a create with no usable answer is looked for this many times, this far apart.
 CREATE_ATTEMPTS = 3
 CREATE_RETRY_SECONDS = 10
+# The Generic agent's port, as its Helm chart sets it (--docker-env PORT overrides).
+AGENT_PORT = 8080
 LOOKUP_ATTEMPTS = 4
 LOOKUP_WAIT_SECONDS = 5
 # The API key's variables: never handed to the docker CLI, nor through --docker-env.
@@ -195,6 +201,8 @@ def redact_value(redact: Any, value: Any, known: Iterable[str] = ()) -> Any:
 class Output(stage1.Output):
     """Stage 1's output, redacting everything it writes: a message can carry an exception's
     text or a field Monte Carlo echoed back, not only the agent's own words."""
+
+    show_option = "--show-messages"
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -654,9 +662,20 @@ def classify(
             )
     elif expect_refused:
         result.outcome = FAIL
+        if layer3.failed_validations:
+            result.notes.append(
+                "expected the image to refuse this (expect_refused), but it was not refused:"
+                " the check failed for another reason first"
+            )
+        else:
+            result.notes.append(
+                "expected the image to refuse this (expect_refused), but it did not: the"
+                " integration is in the image"
+            )
+    if any(SELF_HOSTED_ONLY_RE.search(t) for t in texts):
         result.notes.append(
-            "expected the image to refuse this (expect_refused), but it did not: the"
-            " integration is in the image"
+            "a Generic agent takes only self-hosted credentials: use a self-hosted/..."
+            " credentials_type (such as self-hosted/aws) for this entry"
         )
     if any(UPGRADE_GATE_RE.search(t) for t in texts):
         result.notes.append(
@@ -1146,6 +1165,9 @@ def test_agent(
         create += ["-e", f"MCD_TOKEN_FILE_PATH={TOKEN_FILE_IN_CONTAINER}"]
         if args.backend_service_url:
             create += ["-e", f"BACKEND_SERVICE_URL={args.backend_service_url}"]
+        if "PORT" not in args.docker_env:
+            # The image binds to :$PORT, which its Helm chart sets; without it, it exits.
+            create += ["-e", f"PORT={AGENT_PORT}"]
         for env_name in args.docker_env:
             create += [
                 "-e",
