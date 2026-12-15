@@ -126,15 +126,58 @@ class SetupError(Exception):
     """Monte Carlo or Docker refused a step of the test agent's setup (exit 1)."""
 
 
+# What redaction leaves alone: ids, outcomes and the test's name are the harness's own facts,
+# and a short secret must not turn them into something the user cannot act on.
+_KEEP_RE = re.compile(
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|\b(?:PASS|FAIL|WARN|EXPECTED|SKIP|BACKEND)\b|mc-harness-test-[0-9a-f]{8})"
+)
+
+
+def redact_text(redact: Any, text: str) -> str:
+    parts = _KEEP_RE.split(text)
+    # split() with one group: odd indexes are the kept matches.
+    return "".join(part if i % 2 else redact(part) for i, part in enumerate(parts))
+
+
+# Report fields that hold the harness's own words, never a message: left as they are.
+_FACT_KEYS = frozenset(
+    {
+        "schema_version",
+        "kind",
+        "mode",
+        "result",
+        "outcome",
+        "test_name",
+        "deployment_id",
+        "agent_id",
+    }
+)
+
+
+def redact_value(redact: Any, value: Any) -> Any:
+    """Redact the strings of a JSON value, never its keys, its structure or its facts."""
+    if isinstance(value, str):
+        return redact_text(redact, value)
+    if isinstance(value, dict):
+        return {
+            k: v if k in _FACT_KEYS else redact_value(redact, v)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [redact_value(redact, v) for v in value]
+    return value
+
+
 class Output(stage1.Output):
     """Stage 1's output, redacting everything it writes: a message can carry an exception's
     text or a field Monte Carlo echoed back, not only the agent's own words."""
 
     def print(self, text: str = "") -> None:
-        super().print(self.redact(text))
+        super().print(redact_text(self.redact, text))
 
     def error(self, text: str) -> None:
-        super().error(self.redact(text))
+        super().error(redact_text(self.redact, text))
 
 
 # -- signals -----------------------------------------------------------------------------------
@@ -832,10 +875,16 @@ class Teardown:
 
     @staticmethod
     def _say(write: Callable[[str], None], text: str) -> None:
-        try:
-            write(text)
-        except KeyboardInterrupt:  # an interrupted message must not end the teardown
-            pass
+        say(write, text)
+
+
+def say(write: Callable[[str], None], text: str) -> None:
+    """Best-effort message: an interrupt, a closed terminal (SIGHUP) or a closed pipe must not
+    end the teardown."""
+    try:
+        write(text)
+    except (KeyboardInterrupt, OSError):
+        pass
 
 
 def delete_with_retry(delete: Callable[[], None]) -> None:
@@ -1105,7 +1154,7 @@ def _delete_test_deployment(
         ]
     for deployment_id in ids:
         delete_with_retry(lambda: client.delete_deployment(deployment_id))
-        out.print(f"teardown: deleted deployment {deployment_id}")
+        say(out.print, f"teardown: deleted deployment {deployment_id}")
 
 
 def _delete_test_tokens(
@@ -1171,7 +1220,7 @@ def _delete_test_agent(client: Client, out: Any, deployment_id: str) -> None:
             agent_id = str(agent.get("id") or "")
             if UUID_RE.match(agent_id):
                 ignore_404(lambda: client.delete_agent(agent_id))
-                out.print(f"teardown: deleted agent {agent_id}")
+                say(out.print, f"teardown: deleted agent {agent_id}")
 
 
 def _delete_connections(client: Client, out: Any, deployment_id: str) -> None:
@@ -1182,7 +1231,7 @@ def _delete_connections(client: Client, out: Any, deployment_id: str) -> None:
             connection_id = str(connection.get("id") or "")
             if UUID_RE.match(connection_id):
                 ignore_404(lambda: client.delete_connection(connection_id))
-                out.print(f"teardown: deleted connection {connection_id}")
+                say(out.print, f"teardown: deleted connection {connection_id}")
 
 
 def validate_credentials(
@@ -1351,7 +1400,7 @@ ROLLBACK = (
 
 def write_json(path: str, data: dict[str, Any], out: Any) -> bool:
     # Redacted too, as a second line of defence: it holds no message, but an error text could.
-    text = out.redact(json.dumps(data, indent=2))
+    text = json.dumps(redact_value(out.redact, data), indent=2)
     try:
         Path(path).write_text(text + "\n", encoding="utf-8")
     except OSError as exc:
@@ -1554,7 +1603,10 @@ def run(
                 write_json(
                     args.json_path,
                     _report(
-                        context, outcomes, "interrupted" if interrupted else "fail"
+                        context,
+                        outcomes,
+                        "interrupted" if interrupted else "fail",
+                        dry_run=args.dry_run,
                     ),
                     out,
                 )
@@ -1596,13 +1648,14 @@ def _report(
     outcomes: list[Outcome],
     result: str,
     counts: dict[str, int] | None = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     if counts is None:
         counts = {o: sum(r.outcome == o for r in outcomes) for o in OUTCOMES}
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": "monte_carlo_validation",
-        "dry_run": False,
+        "dry_run": dry_run,
         **context,
         "result": result,
         "counts": counts,
