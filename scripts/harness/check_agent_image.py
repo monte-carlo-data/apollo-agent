@@ -555,6 +555,8 @@ class Output:
     --show-agent-errors, to stderr, redacted (best-effort) and after a warning.
     """
 
+    show_option = "--show-agent-errors"  # named in the warning; stage 2 names its own
+
     def __init__(
         self,
         redact: Redactor,
@@ -587,7 +589,7 @@ class Output:
             return
         if not self._warned:
             self.error(
-                "warning: --show-agent-errors prints the agent's and drivers' own text."
+                f"warning: {self.show_option} prints the agent's and drivers' own text."
                 " Known secrets are redacted, but redaction is best-effort: read this"
                 " output before sharing it, and don't paste it in public places."
             )

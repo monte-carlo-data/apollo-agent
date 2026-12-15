@@ -539,6 +539,44 @@ def test_expect_refused_turns_the_refusal_into_expected(api, docker, tmp_path):
     assert "refused as expected" in out
 
 
+SELF_HOSTED_ONLY = "400 Client Error: Only self-hosted credentials are supported for url: https://x.test/op"
+
+
+def test_a_generic_agent_refusing_direct_credentials_says_what_to_use(
+    api, docker, tmp_path
+):
+    entries = [
+        {
+            "name": "sf",
+            "credentials_type": "snowflake",
+            "body": {"user": "u"},
+            "expect_refused": True,
+        }
+    ]
+    api.runs["credentials/snowflake/validate"] = run_payload(
+        "r2", [validation("connect", errors=[{"cause": SELF_HOSTED_ONLY}])]
+    )
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, out, _ = run_harness(api, argv)
+    assert code == 1
+    assert "sf (snowflake): FAIL" in out
+    assert "a Generic agent takes only self-hosted credentials" in out
+    # Not refused by the image: the note must not claim the integration is in it.
+    assert "the integration is in the image" not in out
+    assert "it was not refused" in out
+
+
+def test_show_messages_warning_names_the_harness_option(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect", errors=[{"friendly_message": "no route"}])]
+    )
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes", "--show-messages"))
+    assert code == 1
+    assert "warning: --show-messages prints" in err
+    assert "--show-agent-errors" not in err
+
+
 def test_expect_refused_that_passes_fails(api, docker, tmp_path):
     entries = [
         {
@@ -1406,6 +1444,27 @@ def test_api_key_from_env_is_stripped(api, docker, tmp_path):
     assert {r["headers"]["Authorization"] for r in rest} == {
         f"Bearer {KEY_ID}:{API_SECRET}"
     }
+
+
+def test_the_agent_gets_a_port_unless_one_is_passed(api, docker, tmp_path):
+    # The Generic image binds gunicorn to :$PORT, which its Helm chart sets (8080):
+    # without it the container exits before it connects.
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    create = next(args for args, _ in docker.calls if args[0] == "create")
+    assert "PORT=8080" in create
+
+    docker.calls.clear()
+    code, _, err = run_harness(
+        api, agent_args(tmp_path, "--yes", "--docker-env", "PORT")
+    )
+    assert code == 0, err
+    create = next(args for args, _ in docker.calls if args[0] == "create")
+    assert "PORT=8080" not in create
+    assert "PORT" in create
 
 
 @pytest.mark.parametrize(
