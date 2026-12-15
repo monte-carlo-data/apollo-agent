@@ -108,6 +108,17 @@ def sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The API never redirects. Following one would send the key to wherever it points (even
+    over plain http) and turn a POST into a GET: a 3xx is an HttpError instead."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http(
     method: str,
     url: str,
@@ -119,7 +130,7 @@ def http(
     OSError for network failures."""
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return Response(
                 response.status, dict(response.headers.items()), response.read()
             )

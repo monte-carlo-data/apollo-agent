@@ -399,6 +399,8 @@ collection agents. The harness reads it from the environment, `MCD_API_ID` and `
 input with `--api-key-stdin` (the key id on the first line, its secret on the second). It is
 never taken from an argument, and never printed or written. Calls go to
 `https://api.getmontecarlo.com` (`--api-url` or `MCD_API_BASE` to change it; `https://` only).
+A redirect is refused, not followed, so the key never goes anywhere else. The key is not passed
+to the `docker` command, and `--docker-env` refuses the key's variable names.
 
 ### Test before the switch (Generic agent): `test-agent`
 
@@ -425,14 +427,20 @@ platform: Docker would fetch the `linux/amd64` image of the same name instead). 
 5. reads the agent's record and compares it with `--expect-*` (see below);
 6. validates each set of credentials in the validations file on the test deployment.
 
-Then, **always**, also after a failure or Ctrl-C, it deletes any connection on the test
-deployment, deletes the deployment's agent (found by deployment, so also one whose
-registration answer was lost; this also deletes its tokens), removes the container, deletes
-the token, and deletes the deployment, which frees its slot. A step that fails is reported as
-`LEFT BEHIND:` with how to remove it by hand, and the run exits 1.
+Then, **always**, also after a failure, Ctrl-C, `SIGTERM` or a closed terminal (`SIGHUP`), it
+deletes any connection on the test deployment, deletes the deployment's agent, removes the
+container, deletes the token, and deletes the deployment, which frees its slot. Each step is
+set up before the call it undoes, so whatever Monte Carlo created when its answer was lost,
+broken or interrupted is still found: the deployment by its unique `mc-harness-test-...` name,
+the token and the agent by the deployment. The deployment and the token are created with one
+attempt each, never retried, so a retry cannot create a second one. A second Ctrl-C during the
+teardown cuts the current step short; the steps after it still run. A step that fails is
+reported as `LEFT BEHIND:` with how to remove it by hand, and the run exits 1.
 
 `test-agent` changes your Monte Carlo account, so it needs `--yes`. `--dry-run` prints the
 plan and runs only read-only checks: that the image exists, and how many deployments you have.
+A dry run of `validate-connections` reads the agent's record and the connections, and skips the
+live check, which would reach the running agent.
 
 Options for the container: `--backend-service-url` (the Monte Carlo endpoint the agent connects
 to, if not the default), `--network`, and `--docker-env NAME` (repeatable) to pass an
@@ -534,10 +542,13 @@ without ..."; the harness reports that as a FAIL that names the integration, or 
 with `expect_refused`. The validations' own messages can name hosts, users or databases, so
 they are printed only with `--show-messages`, to stderr, with known secrets redacted
 (best-effort). `--json PATH` writes the outcomes, the agent's record and warnings, and the
-teardown steps; never a key, a token, a credential or a message. Exit status: 0 something was
-validated and nothing failed (warnings allowed); 1 a validation failed, nothing was validated
-(every run `SKIP` or `BACKEND`), Monte Carlo or Docker refused a step of the test agent's setup
-(such as the deployment limit or the plan), or something was left behind; 2 a usage error or a
+teardown steps; never a key, a token, a credential or a message. The report is written also
+when the run is interrupted (`"result": "interrupted"`) or fails unexpectedly, with the
+teardown steps and anything left behind. Exit status: 0 something was validated, nothing
+failed and every check ran (warnings allowed); 1 a validation failed, a check did not run
+(`BACKEND`: its integration is unvalidated, so run it again), nothing was validated (every run
+`SKIP` or `BACKEND`), Monte Carlo or Docker refused a step of the test agent's setup (such as
+the deployment limit or the plan), or something was left behind; 2 a usage error or a
 read-only pre-check stopped the run before anything was created; 130 interrupted.
 
 ### Limits and prerequisites
