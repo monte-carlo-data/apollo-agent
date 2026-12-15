@@ -477,15 +477,16 @@ with the test deployment's id added (`scripts/harness/validations.example.json`)
 {
   "validations": [
     {
-      "name": "warehouse",
-      "credentials_type": "postgres",
-      "body": {"host": "db.example.com", "port": 5432, "db_name": "analytics",
-               "user": "monte_carlo_readonly", "password": {"$env": "WAREHOUSE_PASSWORD"}}
-    },
-    {
       "name": "warehouse-from-secrets-manager",
       "credentials_type": "self-hosted/aws",
       "body": {"connection_type": "postgres", "aws_secret": "monte-carlo/warehouse",
+               "aws_region": "us-east-1"}
+    },
+    {
+      "name": "left-out-on-purpose",
+      "credentials_type": "self-hosted/aws",
+      "expect_refused": true,
+      "body": {"connection_type": "snowflake", "aws_secret": "monte-carlo/snowflake",
                "aws_region": "us-east-1"}
     }
   ]
@@ -497,9 +498,10 @@ with the test deployment's id added (`scripts/harness/validations.example.json`)
   Manager. `body`: the fields that API takes for those credentials, without `deployment_id`.
 - `test-agent` runs a Generic agent, and Monte Carlo accepts only self-hosted credentials
   (`self-hosted/aws`, `self-hosted/gcp`, `self-hosted/azure`, `self-hosted/env-var`,
-  `self-hosted/file`) for a Generic agent's deployment: an entry such as `postgres` above fails
-  with "Only self-hosted credentials are supported", and the result says so. Direct types like
-  `postgres` work with `validate-credentials` on an agent that takes them.
+  `self-hosted/file`) for a Generic agent's deployment, so the example holds only those. A
+  direct type such as `postgres` fails there with "Only self-hosted credentials are supported",
+  and the result says so; direct types work with `validate-credentials` on an agent that
+  takes them.
 - Values follow the rules of the connections file above: `{"$env": NAME}` and
   `{"$file": PATH}` read a secret, and any value under a key that is not a listed connection
   setting is treated as a secret. Body values are sent only to Monte Carlo's API, never printed
@@ -510,6 +512,9 @@ with the test deployment's id added (`scripts/harness/validations.example.json`)
   production agent.
 - `"expect_refused": true` marks an integration you left out on purpose: the image refusing it
   is then reported as `EXPECTED`, and the image accepting it as `FAIL`.
+  With self-hosted credentials the agent reads the secret before it creates the client that the
+  image refuses, so the secret must be readable for the refusal to show. This path is covered by
+  unit tests only; it has not been run against a live agent.
 
 ### Switch, then validate: `validate-connections`
 

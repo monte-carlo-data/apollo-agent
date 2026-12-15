@@ -89,6 +89,7 @@ def test_output_redacts_debug_and_agent_text_and_hides_agent_text_by_default():
     shown.agent_text("x", f"line one\ne {SECRET}")
     assert "agent: x: e [REDACTED]" in stderr.getvalue()
     assert "best-effort" in stderr.getvalue()
+    assert "warning: --show-agent-errors prints" in stderr.getvalue()
     assert stdout.getvalue() == ""
 
 
