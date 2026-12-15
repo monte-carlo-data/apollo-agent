@@ -14,7 +14,7 @@
       "credentials_type": "self-hosted/env-var",
       "body": {
         "connection_type": "mysql",
-        "env_var_name": "MC_MYSQL_CREDENTIALS"
+        "env_var_name": "MCD_MYSQL_CREDENTIALS"
       }
     },
     {

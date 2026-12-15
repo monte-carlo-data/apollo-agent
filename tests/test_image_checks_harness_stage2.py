@@ -1025,6 +1025,10 @@ def test_example_validations_file_loads_and_is_all_self_hosted():
     assert len(checks) == 3
     assert all(c.credentials_type.startswith("self-hosted/") for c in checks)
     assert [c.expect_refused for c in checks] == [False, False, True]
+    # Monte Carlo refuses an env-var reference whose name lacks the MCD_ prefix.
+    env_names = [c.body["env_var_name"] for c in checks if "env_var_name" in c.body]
+    assert env_names
+    assert all(n.startswith("MCD_") for n in env_names)
 
 
 # -- review round 1 ----------------------------------------------------------------------------
