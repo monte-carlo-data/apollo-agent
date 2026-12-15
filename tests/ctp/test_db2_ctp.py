@@ -1,7 +1,8 @@
 import os
 from unittest import TestCase
 
-from apollo.integrations.ctp.defaults.db2 import DB2_DEFAULT_CTP
+from apollo.credentials.schema.validator import validate
+from apollo.integrations.ctp.defaults.db2 import DB2_CREDENTIALS_SCHEMA, DB2_DEFAULT_CTP
 from apollo.integrations.ctp.pipeline import CtpPipeline
 from apollo.integrations.ctp.registry import CtpRegistry
 
@@ -206,6 +207,13 @@ class TestDb2Ctp(TestCase):
         )
         self.assertNotIn("querytimeout", args)
         self.assertNotIn("connecttimeout", args)
+
+    def test_schema_type_checks_driver_timeout_keys(self):
+        base = {"hostname": "h", "port": 50000, "database": "d", "uid": "u", "pwd": "p"}
+        ok = {"connect_args": {**base, "querytimeout": 840, "connecttimeout": None}}
+        bad = {"connect_args": {**base, "querytimeout": "14m"}}
+        self.assertEqual({}, validate(DB2_CREDENTIALS_SCHEMA, ok))
+        self.assertIn("connect_args", validate(DB2_CREDENTIALS_SCHEMA, bad))
 
     def test_timeouts_absent_when_not_provided(self):
         args = _resolve({"host": "h", "db_name": "d", "user": "u", "password": "p"})
