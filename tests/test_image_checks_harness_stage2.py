@@ -81,6 +81,14 @@ class FakeApi:
         self.pending = []
         self.ignore_token_filter = False
         self.validate_seen = threading.Event()
+        self.rejection_creates = False  # a proxy's 503 after the backend created it
+        # Always listed: an agent of another deployment that teardown must never delete.
+        self.other_agents = [
+            {
+                "id": "ffffffff-0000-4000-8000-0000000000aa",
+                "deployment_id": PROD_DEPLOYMENT,
+            }
+        ]
         self.register_503 = 0
         self.register_answer = (201, {"id": AGENT})
         self.runs = {}  # validate path -> run payload, or an int status
@@ -121,6 +129,10 @@ class FakeApi:
             return 200, listed
         if (method, path) == ("POST", "deployments"):
             if self.create_rejections:
+                if self.rejection_creates and not self.created:
+                    self.created.append(
+                        {"id": DEPLOYMENT, "name": body["name"], "type": "X"}
+                    )
                 return self.create_rejections.pop(0)
             status, payload = self.create_deployment
             creates = self.create_creates
@@ -174,7 +186,7 @@ class FakeApi:
             self.registered = status == 201
             return status, payload
         if (method, path) == ("GET", "collection-agents"):
-            return 200, [self.agent] if self.registered else []
+            return 200, self.other_agents + ([self.agent] if self.registered else [])
         if (method, path) == ("GET", f"collection-agents/{AGENT}"):
             return 200, self.agent
         if (method, path) == ("DELETE", f"collection-agents/{AGENT}"):
@@ -1701,15 +1713,17 @@ def test_a_long_message_is_redacted_before_it_is_cut(api, docker, tmp_path):
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script stands in")
 def test_docker_stderr_is_redacted_before_it_is_cut(tmp_path, monkeypatch):
-    bin_dir = _fake_docker(tmp_path, f'echo "{"e" * 190}{API_SECRET}" >&2\nexit 1\n')
+    # Long enough to straddle a cut at 200 (the old one) and at 300 (stage 1's LINE_LIMIT).
+    secret = "fake-" + "long-secret-" + "y" * 133
+    bin_dir = _fake_docker(tmp_path, f'echo "{"e" * 180}{secret}" >&2\nexit 1\n')
     monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
     redact = harness.stage1.Redactor()
-    redact.add(API_SECRET)
+    redact.add(secret)
     stderr = io.StringIO()
     out = harness.Output(redact, io.StringIO(), stderr, False)
     _, _, message = harness.run_docker(["create"])
     out.error(f"docker create failed ({message})")
-    assert API_SECRET[:5] not in stderr.getvalue()
+    assert "fake-long" not in stderr.getvalue()
 
 
 # -- a real signal, in a real process -----------------------------------------------------------
@@ -1762,7 +1776,8 @@ def test_the_hold_is_off_again_after_the_teardown(api, docker, tmp_path):
     api.runs["credentials/postgres/validate"] = run_payload(
         "r1", [validation("connect")]
     )
-    run_harness(api, agent_args(tmp_path, "--yes"))
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
     assert harness._HOLD[0] is False
     with pytest.raises(KeyboardInterrupt):
         harness._terminate(15, None)
@@ -1781,3 +1796,135 @@ def test_only_uuids_are_known():
 )
 def test_never_ran(status, never_ran):
     assert harness.ApiError("x", status).never_ran() is never_ran
+
+
+# -- independent review round 3 -----------------------------------------------------------------
+
+
+def test_a_pending_signal_at_teardown_entry_skips_nothing(
+    api, docker, tmp_path, monkeypatch
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mc, "run_validation", interrupt)
+    original = harness.Teardown.run
+
+    def signal_then_run(self):
+        harness._terminate(15, None)  # pending, delivered as Teardown.run is entered
+        return original(self)
+
+    monkeypatch.setattr(harness.Teardown, "run", signal_then_run)
+    code, _, _ = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 130
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+
+
+def test_a_retried_create_is_looked_for_even_after_a_refusal(api, docker, tmp_path):
+    # A proxy's 503 after the backend created it; the retry then hits the limit.
+    api.rejection_creates = True
+    api.create_rejections = [(503, {"code": "service_unavailable"})]
+    api.create_deployment = (409, {"code": "deployment_limit_reached"})
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert paths(api, "DELETE") == [f"deployments/{DEPLOYMENT}"]
+    assert api.created == []
+    assert "LEFT BEHIND" not in err
+
+
+def test_the_report_survives_a_signal_after_the_teardown(
+    api, docker, tmp_path, monkeypatch
+):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    original = harness.summarize
+
+    def signal_then_summarize(outcomes, out):
+        harness._terminate(15, None)  # after the teardown, before the report
+        return original(outcomes, out)
+
+    monkeypatch.setattr(harness, "summarize", signal_then_summarize)
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    assert _report(tmp_path)["result"] == "pass"
+    assert harness._HOLD[0] is False
+
+
+def test_a_listed_entry_monte_carlo_skipped_fails_test_agent(api, docker, tmp_path):
+    argv = agent_args(tmp_path, "--yes")
+    write_validations(
+        tmp_path,
+        [
+            {"name": "pg", "credentials_type": "postgres", "body": {"host": "h"}},
+            {"name": "my", "credentials_type": "mysql", "body": {"host": "h"}},
+        ],
+    )
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    skipped = {**validation("connect"), "status": "skipped"}
+    api.runs["credentials/mysql/validate"] = run_payload("r2", [skipped])
+    code, out, err = run_harness(api, argv)
+    assert "PASS=1" in out and "SKIP=1" in out
+    assert code == 1
+    assert "not validated" in err
+    assert _report(tmp_path)["result"] == "fail"
+
+
+def test_a_stream_error_during_teardown_skips_nothing(
+    api, docker, tmp_path, monkeypatch
+):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    original = harness.Output.print
+
+    def closed_stream(self, text=""):
+        if text.startswith("teardown:"):
+            raise ValueError("I/O operation on closed file")
+        original(self, text)
+
+    monkeypatch.setattr(harness.Output, "print", closed_stream)
+    run_harness(api, agent_args(tmp_path, "--yes"))
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+    assert docker.subcommands()[-1] == "rm"
+
+
+def test_a_deployment_left_behind_names_the_agent(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.delete_deployment_409 = 1000
+    _, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    line = next(x for x in err.splitlines() if x.startswith("LEFT BEHIND: deployment"))
+    assert "agent" in line
+
+
+def test_the_report_survives_a_signal_before_it_in_validate_connections(
+    api, docker, tmp_path, monkeypatch
+):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "pg",
+        }
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    original = harness.summarize
+
+    def signal_then_summarize(outcomes, out):
+        harness._terminate(15, None)
+        return original(outcomes, out)
+
+    monkeypatch.setattr(harness, "summarize", signal_then_summarize)
+    code, _, err = run_harness(
+        api,
+        connections_args("--no-live-check", "--json", str(tmp_path / "result.json")),
+    )
+    assert code == 0, err
+    assert _report(tmp_path)["result"] == "pass"

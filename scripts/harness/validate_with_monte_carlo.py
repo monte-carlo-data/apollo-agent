@@ -29,8 +29,8 @@ that agent), and ALWAYS deletes them again, also after a failure or Ctrl-C. It n
 --dry-run prints the plan and runs only read-only checks.
 
 Exit status: 0 something was validated, nothing failed and every check ran (warnings allowed);
-1 a validation failed, a check did not run (BACKEND), nothing was validated, a setup step was
-refused, or something could not be cleaned up; 2 a usage, configuration or read-only pre-check
+1 a validation failed, a check did not run (BACKEND), a test-agent entry was skipped (SKIP),
+nothing was validated, a setup step was refused, or something could not be cleaned up; 2 a usage, configuration or read-only pre-check
 error; 130 interrupted.
 Stdlib only, Python 3.11+.
 """
@@ -937,7 +937,7 @@ def say(write: Callable[[str], None], text: str) -> None:
     end the teardown."""
     try:
         write(text)
-    except (KeyboardInterrupt, OSError):
+    except (KeyboardInterrupt, Exception):  # noqa: BLE001 - every step must run
         pass
 
 
@@ -1077,13 +1077,18 @@ def test_agent(
             lambda: _delete_test_deployment(client, out, name, created),
             lambda: f"deployment {created.get('deployment', name)}: delete it with"
             " `montecarlo` or DELETE /api/v2/deployments/<id> (GET /api/v2/deployments"
-            " lists it by name), or its slot stays taken",
+            " lists it by name), or its slot stays taken. If an agent is still on it, delete"
+            " that agent first (GET /api/v2/collection-agents lists it by deployment)",
         )
         created["deployment_sent"] = name
         try:
-            deployment = create_once(lambda: client.create_deployment(name))
+            deployment = create_once(
+                lambda: client.create_deployment(name),
+                lambda: created.setdefault("deployment_retried", name),
+            )
         except ApiError as error:
-            if error.never_ran():
+            # After a retry, the first attempt may have run after all (a proxy's 503): look.
+            if error.never_ran() and "deployment_retried" not in created:
                 created["deployment_refused"] = name
             raise SetupError(
                 explain_setup_error(error, creating_deployment=True)
@@ -1105,9 +1110,15 @@ def test_agent(
         )
         created["token_sent"] = deployment_id
         try:
-            token = create_once(lambda: client.create_token(deployment_id)) or {}
+            token = (
+                create_once(
+                    lambda: client.create_token(deployment_id),
+                    lambda: created.setdefault("token_retried", deployment_id),
+                )
+                or {}
+            )
         except ApiError as error:
-            if error.never_ran():
+            if error.never_ran() and "token_retried" not in created:
                 created["token_refused"] = deployment_id
             raise SetupError(explain_setup_error(error)) from None
         credential_id = str(token.get("id") or "")
@@ -1201,16 +1212,19 @@ def test_agent(
     finally:
         _HOLD[0] = True  # set before the call: see Teardown.run
         teardown.run()
-        _HOLD[0] = False
+        # Still held: run() releases the hold once the report is written.
 
 
-def create_once(create: Callable[[], Any]) -> Any:
+def create_once(create: Callable[[], Any], on_retry: Callable[[], Any]) -> Any:
     """Send a create, again only when Monte Carlo rejected it without running it (429, 503):
-    a retry after any other failure could create a second one."""
+    a retry after any other failure could create a second one. ``on_retry`` is called on
+    every 429/503, so teardown still looks for it: a proxy's 503 can follow a create."""
     for attempt in range(CREATE_ATTEMPTS):
         try:
             return create()
         except ApiError as error:
+            if error.status in (429, 503):
+                on_retry()
             if error.status not in (429, 503) or attempt == CREATE_ATTEMPTS - 1:
                 raise
             wait = error.retry_after
@@ -1698,66 +1712,82 @@ def run(
     context: dict[str, Any] = {}
     outcomes: list[Outcome] = []
     try:
-        if args.command == "test-agent":
-            test_agent(args, client, out, checks, context, outcomes)
-        elif args.command == "validate-credentials":
-            validate_credentials(args, client, out, checks, context, outcomes)
-        else:
-            validate_connections(args, client, out, context, outcomes)
-    except UsageError:
-        raise  # before anything was created or validated
-    except (KeyboardInterrupt, Exception) as error:
-        # Still write what is known: the teardown's steps and anything left behind.
-        if args.json_path and context:
-            interrupted = isinstance(error, KeyboardInterrupt)
-            if interrupted:
-                context["error"] = "interrupted"
-            elif isinstance(error, SetupError):
-                context["error"] = str(error)
+        try:
+            if args.command == "test-agent":
+                test_agent(args, client, out, checks, context, outcomes)
+            elif args.command == "validate-credentials":
+                validate_credentials(args, client, out, checks, context, outcomes)
             else:
-                context["error"] = f"the harness failed: {type(error).__name__}"
-            report = _report(
-                context,
-                outcomes,
-                "interrupted" if interrupted else "fail",
-                dry_run=args.dry_run,
-            )
-            _HOLD[0] = True
-            try:
+                validate_connections(args, client, out, context, outcomes)
+        except UsageError:
+            raise  # before anything was created or validated
+        except (KeyboardInterrupt, Exception) as error:
+            # Still write what is known: the teardown's steps and anything left behind.
+            if args.json_path and context:
+                interrupted = isinstance(error, KeyboardInterrupt)
+                if interrupted:
+                    context["error"] = "interrupted"
+                elif isinstance(error, SetupError):
+                    context["error"] = str(error)
+                else:
+                    context["error"] = f"the harness failed: {type(error).__name__}"
+                report = _report(
+                    context,
+                    outcomes,
+                    "interrupted" if interrupted else "fail",
+                    dry_run=args.dry_run,
+                )
+                _HOLD[0] = True
                 write_json(args.json_path, report, out)
-            finally:
-                _HOLD[0] = False
-        raise
-    if args.dry_run:
-        report = {
-            "schema_version": SCHEMA_VERSION,
-            "kind": "monte_carlo_validation",
-            "dry_run": True,
-            **context,
-            "result": "dry-run",
-            "results": [],
-        }
+            raise
+        # Held from here (test-agent: since its teardown) until the report is written.
+        _HOLD[0] = True
+        if args.dry_run:
+            report = {
+                "schema_version": SCHEMA_VERSION,
+                "kind": "monte_carlo_validation",
+                "dry_run": True,
+                **context,
+                "result": "dry-run",
+                "results": [],
+            }
+            if args.json_path and not write_json(args.json_path, report, out):
+                return EXIT_FAIL
+            return EXIT_OK
+        counts = summarize(outcomes, out)
+        left = context.get("left_behind") or []
+        validated = any(o.outcome in (PASS, WARN, EXPECTED) for o in outcomes)
+        # A check that never ran (BACKEND) is not a pass: its integration is unvalidated.
+        # test-agent: every entry was listed on purpose, so one Monte Carlo skipped was not
+        # validated either. (validate-connections: SKIP is a connection with no checks.)
+        skipped = counts[SKIP] if args.command == "test-agent" else 0
+        failed = (
+            counts[FAIL] > 0
+            or counts[BACKEND] > 0
+            or skipped > 0
+            or bool(left)
+            or not validated
+        )
+        if not validated:
+            out.error("nothing was validated")
+        elif counts[BACKEND]:
+            out.error(
+                f"{counts[BACKEND]} check(s) did not run (BACKEND): their result is unknown, so"
+                " this run is not a pass. Run it again"
+            )
+        if validated and skipped:
+            out.error(
+                f"{skipped} listed check(s) were skipped by Monte Carlo (SKIP): not"
+                " validated, so this run is not a pass"
+            )
+        if context.get("rollback"):
+            out.print(ROLLBACK)
+        report = _report(context, outcomes, "fail" if failed else "pass", counts)
         if args.json_path and not write_json(args.json_path, report, out):
             return EXIT_FAIL
-        return EXIT_OK
-    counts = summarize(outcomes, out)
-    left = context.get("left_behind") or []
-    validated = any(o.outcome in (PASS, WARN, EXPECTED) for o in outcomes)
-    # A check that never ran (BACKEND) is not a pass: its integration is unvalidated.
-    failed = counts[FAIL] > 0 or counts[BACKEND] > 0 or bool(left) or not validated
-    if not validated:
-        out.error("nothing was validated")
-    elif counts[BACKEND]:
-        out.error(
-            f"{counts[BACKEND]} check(s) did not run (BACKEND): their result is unknown, so"
-            " this run is not a pass. Run it again"
-        )
-    if context.get("rollback"):
-        out.print(ROLLBACK)
-    report = _report(context, outcomes, "fail" if failed else "pass", counts)
-    if args.json_path and not write_json(args.json_path, report, out):
-        return EXIT_FAIL
-    return EXIT_FAIL if failed else EXIT_OK
+        return EXIT_FAIL if failed else EXIT_OK
+    finally:
+        _HOLD[0] = False
 
 
 def _report(
