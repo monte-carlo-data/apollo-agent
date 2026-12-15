@@ -80,7 +80,9 @@ cloud the image was built for (`aws`, `gcp`, `azure` or `none`; see
 storage of any other cloud (the manifest's `[clouds]` lists which belong to which) with
 `IntegrationNotAvailableError`, before importing that cloud's SDK. A marker that cannot be read
 or names an unknown cloud is treated as `none` (only environment-variable and file credentials,
-`S3_COMPATIBLE` storage) and reported in the health `warnings`. Without the marker (a full
+`S3_COMPATIBLE` storage) and reported in the health `warnings`. Health reports the cloud as
+`platform_info.custom_build_cloud`. A cloud marker counts only next to the custom build marker:
+alone (a stray local file), it is ignored. Without the marker (a full
 image) every cloud is allowed.
 
 ## Adding an integration

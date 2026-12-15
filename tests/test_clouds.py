@@ -11,6 +11,7 @@ from apollo.agent.clouds import (
     NO_CLOUD,
     CloudNotAvailableError,
     check_cloud_allowed,
+    check_credentials_backend_allowed,
     get_image_cloud,
 )
 from apollo.agent.integrations import (
@@ -49,6 +50,7 @@ from apollo.interfaces.generic.main import execute_agent_operation
 from tests.platform_provider import TestPlatformProvider
 
 _MARKER_PATH = "apollo.agent.clouds.CLOUD_MARKER_PATH"
+_CUSTOM_BUILD_MARKER_PATH = "apollo.agent.custom_build.CUSTOM_BUILD_MARKER_PATH"
 _NEUTRAL_CREDENTIALS = {SELF_HOSTED_CREDENTIALS_ENV_VAR, SELF_HOSTED_CREDENTIALS_FILE}
 _STORAGE_TYPES = {
     STORAGE_TYPE_S3,
@@ -66,11 +68,18 @@ class _MarkerTestCase(TestCase):
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
         self._marker = Path(self._dir.name) / "custom_build_cloud"
-        patcher = patch(_MARKER_PATH, self._marker)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        self._custom_build = Path(self._dir.name) / "custom_build"
+        for target, path in (
+            (_MARKER_PATH, self._marker),
+            (_CUSTOM_BUILD_MARKER_PATH, self._custom_build),
+        ):
+            patcher = patch(target, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def _write(self, content: str) -> None:
+        """A custom image built for cloud `content`: both markers, as the build writes them."""
+        self._custom_build.write_text("snowflake\n")
         self._marker.write_text(content)
 
 
@@ -125,6 +134,7 @@ class ImageCloudTests(_MarkerTestCase):
         self.assertIn("unknown cloud", cloud.problems[0])
 
     def test_unreadable_marker_serves_none(self):
+        self._custom_build.write_text("snowflake\n")
         self._marker.mkdir()
         cloud = get_image_cloud()
         assert cloud is not None
@@ -152,7 +162,8 @@ class CredentialsBackendTests(_MarkerTestCase):
         self.assertEqual(
             "This agent image was built without Azure support (cloud-azure), so it cannot "
             "use self-hosted credentials of type azure_key_vault. A custom agent image serves "
-            "only the cloud it was built for, here AWS. To use it, use a full agent image.",
+            "only the cloud it was built for, here AWS. To use it, use a full agent image, or a "
+            "generic custom image built with MCD_CLOUD=azure.",
             str(error),
         )
         self.assertEqual(
@@ -276,7 +287,7 @@ class CredentialsBackendTests(_MarkerTestCase):
         )
         self.assertTrue(
             response.result[ATTRIBUTE_NAME_ERROR].startswith(
-                "This agent image was built without AWS support (cloud-aws)"
+                "This agent image was built without AWS support, so it cannot use"
             ),
             response.result[ATTRIBUTE_NAME_ERROR],
         )
@@ -311,6 +322,26 @@ class StorageTypeTests(_MarkerTestCase):
                             f"cannot use storage type {storage_type}",
                             str(context.exception),
                         )
+
+    def test_refused_before_the_storage_sdk_is_imported(self):
+        self._write("aws")
+        with patch.dict(os.environ, {STORAGE_TYPE_ENV_VAR: STORAGE_TYPE_GCS}):
+            with patch(
+                "apollo.integrations.storage.factory._storage_class",
+                side_effect=ModuleNotFoundError(
+                    "No module named 'google'", name="google"
+                ),
+            ) as storage_class:
+                with self.assertRaises(CloudNotAvailableError) as context:
+                    get_storage_client()
+        storage_class.assert_not_called()
+        self.assertIsNone(context.exception.missing_module)
+
+    def test_a_cloud_marker_without_the_custom_build_marker_is_ignored(self):
+        # A stray cloud marker (a local file that reached a full image's build context) must
+        # not turn a full image into a one-cloud one: only the build writes both markers.
+        self._marker.write_text("aws")
+        self._client(STORAGE_TYPE_GCS).assert_called_once_with(STORAGE_TYPE_GCS)
 
     def test_full_image_serves_every_storage_type(self):
         for storage_type in _STORAGE_TYPES:
@@ -355,6 +386,22 @@ class CloudFeatureTests(_MarkerTestCase):
         credential.assert_not_called()
         self.assertIn("Azure managed identity authentication", str(context.exception))
 
+    def test_azure_managed_identity_is_refused_before_the_sdk_import(self):
+        # With the SDK import failing, a refusal raised before it has no missing module.
+        self._write("aws")
+        step = TransformStep(
+            type="resolve_azure_managed_identity_token",
+            input={"host": "srv.postgres.database.azure.com"},
+            output={"password": "token"},
+        )
+        with patch.dict("sys.modules", {"azure.identity": None}):
+            with self.assertRaises(CloudNotAvailableError) as context:
+                ResolveAzureManagedIdentityTokenTransform().execute(
+                    step, PipelineState(raw={}, context={})
+                )
+        self.assertIsNone(context.exception.missing_module)
+        self.assertEqual("aws", context.exception.image_cloud)
+
     def test_azure_managed_identity_without_the_sdk_is_the_clear_error(self):
         # No marker (a full install that left cloud-azure out): the missing SDK is reported as
         # the cloud's refusal, not as a bare ModuleNotFoundError.
@@ -376,7 +423,51 @@ class CloudFeatureTests(_MarkerTestCase):
         )
 
 
+class RefusalWordingTests(_MarkerTestCase):
+    def test_aws_has_no_extra_and_names_the_remedy(self):
+        # AWS runs on core (boto3): there is no cloud-aws extra to name.
+        self._write("gcp")
+        with self.assertRaises(CloudNotAvailableError) as context:
+            check_credentials_backend_allowed(SELF_HOSTED_CREDENTIALS_ASM)
+        message = str(context.exception)
+        self.assertTrue(
+            message.startswith("This agent image was built without AWS support,")
+        )
+        self.assertNotIn("cloud-aws", message)
+        self.assertIn("MCD_CLOUD=aws", message)
+        self.assertIn("full agent image", message)
+
+    def test_cloud_with_an_extra_names_it_and_the_remedy(self):
+        self._write("none")
+        with self.assertRaises(CloudNotAvailableError) as context:
+            check_credentials_backend_allowed(SELF_HOSTED_CREDENTIALS_AKV)
+        message = str(context.exception)
+        self.assertTrue(
+            message.startswith(
+                "This agent image was built without Azure support (cloud-azure),"
+            )
+        )
+        self.assertIn("MCD_CLOUD=azure", message)
+
+
 class CloudHealthTests(_MarkerTestCase):
+    def test_health_reports_the_cloud_of_a_custom_image(self):
+        self._write("gcp")
+        agent = Agent(LoggingUtils())
+        agent.platform_provider = TestPlatformProvider("test", {"key": "value"})
+        platform_info = agent.health_information(trace_id="1").to_dict()[
+            "platform_info"
+        ]
+        self.assertEqual("gcp", platform_info["custom_build_cloud"])
+
+    def test_health_of_a_full_image_has_no_cloud(self):
+        agent = Agent(LoggingUtils())
+        agent.platform_provider = TestPlatformProvider("test", {"key": "value"})
+        platform_info = agent.health_information(trace_id="1").to_dict()[
+            "platform_info"
+        ]
+        self.assertNotIn("custom_build_cloud", platform_info)
+
     def test_health_reports_a_broken_cloud_marker_of_a_custom_image(self):
         self._write("mars")
         agent = Agent(LoggingUtils())

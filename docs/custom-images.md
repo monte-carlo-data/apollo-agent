@@ -142,7 +142,7 @@ in another cloud, deploy a full image. A custom image refuses such a request wit
 `IntegrationNotAvailableError`, for example:
 
 ```
-This agent image was built without Azure support (cloud-azure), so it cannot use self-hosted credentials of type azure_key_vault. A custom agent image serves only the cloud it was built for, here AWS. To use it, use a full agent image.
+This agent image was built without Azure support (cloud-azure), so it cannot use self-hosted credentials of type azure_key_vault. A custom agent image serves only the cloud it was built for, here AWS. To use it, use a full agent image, or a generic custom image built with MCD_CLOUD=azure.
 ```
 
 Postgres connections that authenticate with an Azure managed identity need an `azure` image (or
@@ -168,7 +168,8 @@ a `generic` one with `MCD_CLOUD=azure`).
   `azure` or `none`); the agent refuses credential backends and storage of any other cloud.
 - A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent's
   health response reports `platform_info.custom_build: true` and the integrations
-  (`platform_info.custom_build_integrations`), and the agent refuses every remote update
+  (`platform_info.custom_build_integrations`) and the image's cloud
+  (`platform_info.custom_build_cloud`: `aws`, `gcp`, `azure` or `none`), and the agent refuses every remote update
   request (new image, new parameters, restart) with `RemoteUpgradeNotSupportedError`, whatever
   `MCD_AGENT_IS_REMOTE_UPGRADABLE` says: an upgrade would replace your image with a full one.
   To upgrade, build a new image from the new agent version and redeploy it
@@ -253,8 +254,10 @@ docker build --platform linux/amd64 --target system-base \
 
 Built with `all` (the default) it has every integration's system packages, as the published
 `<version>-system-base` image does. An image built on a custom `system-base` must install the
-same selection's Python packages (`pip install "mcd-agent[snowflake,postgres]"`, see
-[requirements.md](requirements.md)) and set `MCD_INTEGRATIONS` to it.
+same selection's Python packages, plus the SDK extra of the cloud it runs on (`cloud-gcp` or
+`cloud-azure`; none for AWS, whose SDK is core), for example
+`pip install "mcd-agent[snowflake,postgres,cloud-gcp]"` (see [requirements.md](requirements.md)),
+and set `MCD_INTEGRATIONS` to it.
 
 ## Errors
 
@@ -275,8 +278,9 @@ select_integrations: MCD_INTEGRATIONS=snowflake is a custom build: pass --build-
 Read the pair from the published image of your version and pass both values.
 
 A `generic` build with a list of integrations fails without `MCD_CLOUD`, and any build fails
-when `MCD_CLOUD` names an unknown cloud, is combined with `MCD_INTEGRATIONS=all`, or is set for
-a target other than `generic` (see [Cloud](#cloud)).
+when `MCD_CLOUD` names an unknown cloud or is combined with `MCD_INTEGRATIONS=all`. The
+`lambda`, `aws_proxied`, `cloudrun` and `azure` targets fail when it is set at all: their cloud
+follows the target (see [Cloud](#cloud)).
 
 ## Checking an image
 
