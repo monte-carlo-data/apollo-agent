@@ -37,6 +37,9 @@ DB2_CREDENTIALS_SCHEMA = {
             "pwd": {"type": "string", "required": True, "empty": False},
             "query_timeout_in_seconds": {"type": "integer"},
             "connect_timeout": {"type": "integer"},
+            # ibm_db keyword spellings, as the data-collector sends them.
+            "querytimeout": {"type": "integer", "nullable": True},
+            "connecttimeout": {"type": "integer", "nullable": True},
         },
     },
     "ssl_options": SSL_OPTIONS_FIELD,
