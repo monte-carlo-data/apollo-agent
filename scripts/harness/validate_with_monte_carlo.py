@@ -30,8 +30,8 @@ that agent), and ALWAYS deletes them again, also after a failure or Ctrl-C. It n
 
 Exit status: 0 something was validated, nothing failed and every check ran (warnings allowed);
 1 a validation failed, a check did not run (BACKEND), a test-agent entry was skipped (SKIP),
-nothing was validated, a setup step was refused, or something could not be cleaned up; 2 a usage, configuration or read-only pre-check
-error; 130 interrupted.
+nothing was validated, a setup step was refused, or something could not be cleaned up;
+2 a usage, configuration or read-only pre-check error; 130 interrupted.
 Stdlib only, Python 3.11+.
 """
 
