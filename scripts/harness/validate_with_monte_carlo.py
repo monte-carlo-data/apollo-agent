@@ -135,9 +135,20 @@ _KEEP_RE = re.compile(
 
 
 def redact_text(redact: Any, text: str) -> str:
-    parts = _KEEP_RE.split(text)
-    # split() with one group: odd indexes are the kept matches.
-    return "".join(part if i % 2 else redact(part) for i, part in enumerate(parts))
+    """Redact like stage 1, except a match that lies wholly inside an id, an outcome or the
+    test's name. A secret that merely contains one of them is still redacted whole."""
+    pattern = getattr(redact, "_pattern", None)
+    if not isinstance(pattern, re.Pattern):
+        return redact(text)
+    kept = [m.span() for m in _KEEP_RE.finditer(text)]
+
+    def replace(match: re.Match[str]) -> str:
+        start, end = match.span()
+        if any(k_start <= start and end <= k_end for k_start, k_end in kept):
+            return match.group(0)
+        return stage1.REDACTED
+
+    return pattern.sub(replace, text)
 
 
 # Report fields that hold the harness's own words, never a message: left as they are.

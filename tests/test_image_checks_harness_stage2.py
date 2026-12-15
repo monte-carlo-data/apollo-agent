@@ -1485,3 +1485,15 @@ def test_an_interrupted_dry_run_is_reported_as_a_dry_run(
     report = _report(tmp_path)
     assert report["dry_run"] is True
     assert report["result"] == "interrupted"
+
+
+def test_a_secret_containing_an_outcome_word_or_an_id_is_still_redacted():
+    redact = harness.stage1.Redactor()
+    redact.add("PASS-fake-1234")
+    redact.add(f"x{DEPLOYMENT}y")
+    redact.add("8000")
+    out = harness.redact_text(
+        redact, f"a PASS-fake-1234 b x{DEPLOYMENT}y c {DEPLOYMENT} PASS"
+    )
+    assert "fake-1234" not in out and f"x{DEPLOYMENT}y" not in out
+    assert out.endswith(f" c {DEPLOYMENT} PASS")
