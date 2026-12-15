@@ -662,7 +662,7 @@ def classify(
             )
     elif expect_refused:
         result.outcome = FAIL
-        if layer3.failed_validations:
+        if layer3.outcome == FAIL:
             result.notes.append(
                 "expected the image to refuse this (expect_refused), but it was not refused:"
                 " the check failed for another reason first"
@@ -672,7 +672,7 @@ def classify(
                 "expected the image to refuse this (expect_refused), but it did not: the"
                 " integration is in the image"
             )
-    if any(SELF_HOSTED_ONLY_RE.search(t) for t in texts):
+    if any(SELF_HOSTED_ONLY_RE.search(t) for t in _texts(run, ("errors",))):
         result.notes.append(
             "a Generic agent takes only self-hosted credentials: use a self-hosted/..."
             " credentials_type (such as self-hosted/aws) for this entry"
@@ -1165,10 +1165,13 @@ def test_agent(
         create += ["-e", f"MCD_TOKEN_FILE_PATH={TOKEN_FILE_IN_CONTAINER}"]
         if args.backend_service_url:
             create += ["-e", f"BACKEND_SERVICE_URL={args.backend_service_url}"]
-        if "PORT" not in args.docker_env:
-            # The image binds to :$PORT, which its Helm chart sets; without it, it exits.
+        # The image binds to :$PORT, which its Helm chart sets; unset or empty, it exits.
+        # docker leaves a name passed bare unset when this process has no value for it.
+        env_names = list(args.docker_env)
+        if "PORT" not in env_names or not os.environ.get("PORT"):
+            env_names = [n for n in env_names if n != "PORT"]
             create += ["-e", f"PORT={AGENT_PORT}"]
-        for env_name in args.docker_env:
+        for env_name in env_names:
             create += [
                 "-e",
                 env_name,

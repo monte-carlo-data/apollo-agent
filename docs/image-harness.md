@@ -454,7 +454,8 @@ to, if not the default), `--network`, and `--docker-env NAME` (repeatable) to pa
 environment variable of yours, such as a proxy setting, to the agent by name. The container
 runs with `--log-driver none`; to see an agent that won't connect, run the image by hand.
 The harness sets `PORT=8080` in the container, as the agent's Helm chart does (the image
-binds to `$PORT` and exits without it); `--docker-env PORT` passes yours instead.
+binds to `$PORT` and exits without it); `--docker-env PORT` passes yours instead when it
+is set and not empty.
 
 ### Test before the switch, on an agent you deployed: `validate-credentials`
 

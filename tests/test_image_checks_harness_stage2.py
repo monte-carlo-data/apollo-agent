@@ -1446,25 +1446,67 @@ def test_api_key_from_env_is_stripped(api, docker, tmp_path):
     }
 
 
-def test_the_agent_gets_a_port_unless_one_is_passed(api, docker, tmp_path):
+@pytest.mark.parametrize(
+    "listed, host_port, expected",
+    [
+        (False, None, "PORT=8080"),  # not passed: the Helm chart's default
+        (False, "9000", "PORT=8080"),  # the host's PORT is not passed unless asked
+        (True, "9000", "PORT"),  # passed by name: docker copies the host's value
+        (True, None, "PORT=8080"),  # passed but unset: docker would leave it unset
+        (True, "", "PORT=8080"),  # passed but empty: gunicorn would bind ":"
+    ],
+)
+def test_the_agent_always_gets_a_port(
+    api, docker, tmp_path, monkeypatch, listed, host_port, expected
+):
     # The Generic image binds gunicorn to :$PORT, which its Helm chart sets (8080):
-    # without it the container exits before it connects.
+    # without it, or with it empty, the container exits before it connects.
+    if host_port is None:
+        monkeypatch.delenv("PORT", raising=False)
+    else:
+        monkeypatch.setenv("PORT", host_port)
     api.runs["credentials/postgres/validate"] = run_payload(
         "r1", [validation("connect")]
     )
-    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    extra = ["--docker-env", "PORT"] if listed else []
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes", *extra))
     assert code == 0, err
     create = next(args for args, _ in docker.calls if args[0] == "create")
-    assert "PORT=8080" in create
+    ports = [a for a in create if a == "PORT" or a.startswith("PORT=")]
+    assert ports == [expected]
 
-    docker.calls.clear()
-    code, _, err = run_harness(
-        api, agent_args(tmp_path, "--yes", "--docker-env", "PORT")
+
+def test_expect_refused_on_a_run_with_only_warnings_says_it_was_not_refused(
+    api, docker, tmp_path
+):
+    entries = [
+        {
+            "name": "sf",
+            "credentials_type": "snowflake",
+            "body": {"user": "u"},
+            "expect_refused": True,
+        }
+    ]
+    api.runs["credentials/snowflake/validate"] = run_payload(
+        "r2", [validation("connect", warnings=[{"friendly_message": "slow"}])]
     )
-    assert code == 0, err
-    create = next(args for args, _ in docker.calls if args[0] == "create")
-    assert "PORT=8080" not in create
-    assert "PORT" in create
+    argv = agent_args(tmp_path, "--yes")
+    argv[argv.index("--validations") + 1] = str(write_validations(tmp_path, entries))
+    code, out, _ = run_harness(api, argv)
+    assert code == 1
+    assert "sf (snowflake): FAIL" in out
+    assert "but it did not: the integration is in the image" in out
+    assert "failed for another reason" not in out
+
+
+def test_the_self_hosted_note_ignores_a_warning_quoting_the_words(
+    api, docker, tmp_path
+):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect", warnings=[{"cause": SELF_HOSTED_ONLY}])]
+    )
+    code, out, _ = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert "takes only self-hosted credentials" not in out
 
 
 @pytest.mark.parametrize(
