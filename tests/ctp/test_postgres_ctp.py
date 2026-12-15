@@ -1,5 +1,7 @@
 # tests/ctp/test_postgres_ctp.py
 import os
+import sys
+import types
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 
@@ -95,8 +97,13 @@ _PASSWORD_CONNECT_ARGS = {
 
 class TestPostgresAzureManagedIdentityCtp(TestCase):
     def setUp(self):
-        patcher = patch("azure.identity.ManagedIdentityCredential")
-        self.mock_cls = patcher.start()
+        # A stand-in azure.identity module: mcd-agent[postgres] installs no Azure SDK (it is
+        # cloud-azure's), and these tests run there too (slim-extras).
+        self.mock_cls = MagicMock()
+        fake = types.ModuleType("azure.identity")
+        fake.ManagedIdentityCredential = self.mock_cls  # type: ignore[attr-defined]
+        patcher = patch.dict(sys.modules, {"azure.identity": fake})
+        patcher.start()
         self.addCleanup(patcher.stop)
         self.credential = self.mock_cls.return_value.__enter__.return_value
         self.credential.get_token.return_value = MagicMock(token=_FAKE_TOKEN)
