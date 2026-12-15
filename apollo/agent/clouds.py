@@ -58,6 +58,16 @@ def _has_sdk_extra(cloud: str) -> bool:
     return bool(found and found.imports)
 
 
+def _remedy(cloud: str, image_cloud: str | None) -> str:
+    if image_cloud is None and _has_sdk_extra(cloud):
+        # No cloud marker: not a custom image but a package install without the cloud's SDKs.
+        return f"To use it, install mcd-agent[{cloud_extra(cloud)}] or use a full agent image."
+    return (
+        "To use it, use a full agent image, or a generic custom image built with "
+        f"MCD_CLOUD={cloud}."
+    )
+
+
 class CloudNotAvailableError(IntegrationNotAvailableError):
     """
     Raised on a custom image for a credential backend, storage type or other feature that
@@ -91,8 +101,7 @@ class CloudNotAvailableError(IntegrationNotAvailableError):
             message=(
                 f"This agent image was built without {cloud_label(cloud)} support"
                 f"{f' ({cloud_extra(cloud)})' if _has_sdk_extra(cloud) else ''}, so it "
-                f"cannot use {feature}. {built_for}To use it, use a full agent image, or a "
-                f"generic custom image built with MCD_CLOUD={cloud}."
+                f"cannot use {feature}. {built_for}{_remedy(cloud, image_cloud)}"
             ),
         )
         self.cloud = cloud
