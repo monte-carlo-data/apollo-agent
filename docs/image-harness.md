@@ -510,6 +510,9 @@ with the test deployment's id added (`scripts/harness/validations.example.json`)
   environment variable or a file on the agent), the body holds only a reference and the test
   agent reads the secret itself, so it needs the same access to your secret store as your
   production agent.
+  For `self-hosted/env-var`, Monte Carlo requires the variable's name to start with `MCD_`
+  (the example's `MCD_MYSQL_CREDENTIALS`); under `test-agent`, pass it to the container with
+  `--docker-env MCD_MYSQL_CREDENTIALS`.
 - `"expect_refused": true` marks an integration you left out on purpose: the image refusing it
   is then reported as `EXPECTED`, and the image accepting it as `FAIL`.
   With self-hosted credentials the agent reads the secret before it creates the client that the
