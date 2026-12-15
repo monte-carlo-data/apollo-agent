@@ -432,8 +432,11 @@ deletes any connection on the test deployment, deletes the deployment's agent, r
 container, deletes the token, and deletes the deployment, which frees its slot. Each step is
 set up before the call it undoes, so whatever Monte Carlo created when its answer was lost,
 broken or interrupted is still found: the deployment by its unique `mc-harness-test-...` name,
-the token and the agent by the deployment. The deployment and the token are created with one
-attempt each, never retried, so a retry cannot create a second one. A second Ctrl-C during the
+the token and the agent by the deployment. The harness looks a few times over about 15 seconds,
+since such a create can show up late; if it still finds nothing, it reports `LEFT BEHIND`
+("could not confirm"), never "done". The deployment and the token are sent again only when
+Monte Carlo rejected the request without running it (429 or 503), so a retry cannot create a
+second one. A second Ctrl-C during the
 teardown cuts the current step short; the steps after it still run. A step that fails is
 reported as `LEFT BEHIND:` with how to remove it by hand, and the run exits 1.
 

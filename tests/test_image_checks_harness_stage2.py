@@ -76,6 +76,11 @@ class FakeApi:
         self.token_creates = None
         self.tokens = []
         self.redirect = None  # a URL every POST /deployments is redirected to
+        self.create_rejections = []  # answered first, creating nothing (429, 503)
+        self.late_create = 0  # the deployment shows up only after this many lists
+        self.pending = []
+        self.ignore_token_filter = False
+        self.validate_seen = threading.Event()
         self.register_503 = 0
         self.register_answer = (201, {"id": AGENT})
         self.runs = {}  # validate path -> run payload, or an int status
@@ -106,14 +111,26 @@ class FakeApi:
             }
         path = path.removeprefix("/api/v2/")
         if (method, path) == ("GET", "deployments"):
-            return 200, self.deployments + self.created
+            listed = self.deployments + self.created
+            if self.pending:
+                if self.late_create:
+                    self.late_create -= 1
+                else:
+                    self.created += self.pending
+                    self.pending = []
+            return 200, listed
         if (method, path) == ("POST", "deployments"):
+            if self.create_rejections:
+                return self.create_rejections.pop(0)
             status, payload = self.create_deployment
             creates = self.create_creates
             if creates if creates is not None else 200 <= status < 300:
-                self.created.append(
-                    {"id": DEPLOYMENT, "name": body["name"], "type": "COLLECTION_AGENT"}
-                )
+                deployment = {
+                    "id": DEPLOYMENT,
+                    "name": body["name"],
+                    "type": "COLLECTION_AGENT",
+                }
+                (self.pending if self.late_create else self.created).append(deployment)
             return status, payload
         if (method, path) == ("DELETE", f"deployments/{DEPLOYMENT}"):
             if self.delete_deployment_409:
@@ -140,6 +157,8 @@ class FakeApi:
             "collection-agents/generic/credentials?"
         ):
             wanted = path.partition("deployment_id=")[2]
+            if self.ignore_token_filter:
+                return 200, self.tokens
             return 200, [t for t in self.tokens if t["deployment_id"] == wanted]
         if (method, path) == (
             "DELETE",
@@ -164,7 +183,10 @@ class FakeApi:
             return 200, {"items": self.connections, "next_cursor": None}
         if method == "DELETE" and path.startswith("connections/"):
             return 204, None
+        if method == "GET" and path.startswith("validations/"):
+            return 200, {"id": path.partition("/")[2], "status": "running"}
         if method == "POST" and path in self.runs:
+            self.validate_seen.set()
             run = self.runs[path]
             return (run, {"code": "x"}) if isinstance(run, int) else (202, run)
         return 404, {"code": "not_found"}
@@ -1493,7 +1515,243 @@ def test_a_secret_containing_an_outcome_word_or_an_id_is_still_redacted():
     redact.add(f"x{DEPLOYMENT}y")
     redact.add("8000")
     out = harness.redact_text(
-        redact, f"a PASS-fake-1234 b x{DEPLOYMENT}y c {DEPLOYMENT} PASS"
+        redact, f"a PASS-fake-1234 b x{DEPLOYMENT}y c {DEPLOYMENT} PASS", {DEPLOYMENT}
     )
     assert "fake-1234" not in out and f"x{DEPLOYMENT}y" not in out
     assert out.endswith(f" c {DEPLOYMENT} PASS")
+
+
+# -- independent review round 2 -----------------------------------------------------------------
+
+OTHER_TEST_DEPLOYMENT = "eeeeeeee-0000-4000-8000-000000000006"
+UNRELATED = [
+    {"id": OTHER_TEST_DEPLOYMENT, "name": "mc-harness-test-0badc0de"},
+    {"id": PROD_DEPLOYMENT, "name": "production", "type": "COLLECTION_AGENT"},
+]
+
+
+def test_a_deployment_that_appears_late_is_still_deleted(api, docker, tmp_path):
+    # The create's answer never arrived and the server committed it a moment later.
+    api.deployments = list(UNRELATED)
+    api.create_deployment = (502, {"code": "bad_gateway"})
+    api.create_creates = True
+    api.late_create = 2  # the precheck's list does not count: created after it
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert paths(api, "DELETE") == [f"deployments/{DEPLOYMENT}"]
+    assert api.created == [] and api.pending == []
+    assert "LEFT BEHIND" not in err
+
+
+def test_an_unconfirmed_create_is_left_behind_not_done(api, docker, tmp_path):
+    api.deployments = list(UNRELATED)
+    api.create_deployment = (502, {"code": "bad_gateway"})
+    api.create_creates = False  # nothing shows up, but nothing proves it never will
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert paths(api, "DELETE") == []  # never another run's or a real deployment
+    assert "LEFT BEHIND: deployment mc-harness-test-" in err
+    assert "could not confirm" in err
+    report = _report(tmp_path)
+    assert len(report["left_behind"]) == 1
+    assert report["teardown"][-1]["ok"] is False
+
+
+def test_a_definite_refusal_needs_no_lookup(api, docker, tmp_path):
+    api.create_deployment = (409, {"code": "deployment_limit_reached"})
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert paths(api, "GET").count("deployments") == 1  # the pre-check only
+    assert "LEFT BEHIND" not in err
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_a_rejected_create_is_retried(api, docker, tmp_path, status):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.create_rejections = [(status, {"code": "rate_limited"})]
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    assert paths(api, "POST").count("deployments") == 2
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+
+
+def test_an_unconfirmed_token_is_left_behind(api, docker, tmp_path):
+    api.token_answer = (502, {"code": "bad_gateway"})
+    api.token_creates = False
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "LEFT BEHIND: agent token" in err
+    assert paths(api, "DELETE") == [f"deployments/{DEPLOYMENT}"]
+
+
+def test_token_lookup_deletes_only_this_deployments_tokens(api, docker, tmp_path):
+    api.token_answer = (502, {"code": "bad_gateway"})
+    api.token_creates = True
+    api.ignore_token_filter = True  # the server ignores ?deployment_id=
+    api.tokens = [
+        {"id": "other-token", "type": "TOKEN", "deployment_id": PROD_DEPLOYMENT},
+        {"id": "oauth", "type": "OAUTH_CLIENT", "deployment_id": DEPLOYMENT},
+    ]
+    run_harness(api, agent_args(tmp_path, "--yes"))
+    deleted = paths(api, "DELETE")
+    assert f"collection-agents/generic/credentials/token/{CREDENTIAL}" in deleted
+    assert not any(p.endswith(("other-token", "oauth")) for p in deleted)
+
+
+def test_a_signal_between_teardown_steps_is_held():
+    out = harness.Output(harness.stage1.Redactor(), io.StringIO(), io.StringIO(), False)
+    teardown = harness.Teardown(out)
+
+    class Signalling(list):
+        def append(self, item):
+            harness._terminate(15, None)  # bookkeeping, outside any step and any print
+            super().append(item)
+
+    class SignallingSteps(list):
+        def pop(self, *args):
+            harness._terminate(15, None)  # before a step starts, the first one included
+            return super().pop(*args)
+
+    teardown.report = Signalling()
+    teardown.steps = SignallingSteps()
+    done = []
+    for step in ("first", "second", "third"):
+        teardown.add(step, lambda step=step: done.append(step), f"{step} left")
+    assert teardown.run() == []
+    assert done == ["third", "second", "first"]
+
+
+def test_the_interrupt_report_is_written_under_a_held_signal(
+    api, docker, tmp_path, monkeypatch
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mc, "run_validation", interrupt)
+    original = harness.write_json
+
+    def signal_then_write(path, data, out):
+        harness._terminate(15, None)  # another signal while the report is written
+        return original(path, data, out)
+
+    monkeypatch.setattr(harness, "write_json", signal_then_write)
+    code, _, _ = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 130
+    assert _report(tmp_path)["result"] == "interrupted"
+
+
+def test_an_http_protocol_error_on_an_api_call_is_an_api_error(monkeypatch):
+    import http.client
+
+    def broken(*args, **kwargs):
+        raise http.client.BadStatusLine("x")
+
+    monkeypatch.setattr(mc, "request_with_retry", broken)
+    client = harness.Client(mc.Api("http://127.0.0.1:1", KEY_ID, API_SECRET))
+    with pytest.raises(harness.ApiError, match="BadStatusLine"):
+        client.list_deployments()
+
+
+def test_the_key_id_is_redacted(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.agent["image_version"] = KEY_ID
+    _, out, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert KEY_ID not in out + err
+
+
+def test_a_control_character_in_the_env_key_is_refused(api, docker, tmp_path):
+    code, _, err = run_harness(
+        api,
+        agent_args(tmp_path, "--yes"),
+        extra_env={"MCD_API_TOKEN": "fake-\x01-secret"},
+    )
+    assert code == 2
+    assert "control character" in err
+    assert api.requests == []
+
+
+def test_a_uuid_shaped_secret_is_redacted(api, docker, tmp_path):
+    secret = "ffffffff-0000-4000-8000-00000000000f"
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.agent["image_version"] = secret
+    _, out, err = run_harness(
+        api, agent_args(tmp_path, "--yes"), extra_env={"WAREHOUSE_PASSWORD": secret}
+    )
+    assert secret not in out + err
+    assert secret not in (tmp_path / "result.json").read_text()
+    assert f"created deployment {DEPLOYMENT}" in out  # known ids stay
+
+
+def test_a_long_message_is_redacted_before_it_is_cut(api, docker, tmp_path):
+    long = "x" * 290 + DB_PASSWORD  # the password straddles the 300-character cut
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect", errors=[{"friendly_message": long}])]
+    )
+    _, _, err = run_harness(api, agent_args(tmp_path, "--yes", "--show-messages"))
+    assert DB_PASSWORD[:8] not in err
+    assert "[REDACTED]" in err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell script stands in")
+def test_docker_stderr_is_redacted_before_it_is_cut(tmp_path, monkeypatch):
+    bin_dir = _fake_docker(tmp_path, f'echo "{"e" * 190}{API_SECRET}" >&2\nexit 1\n')
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    redact = harness.stage1.Redactor()
+    redact.add(API_SECRET)
+    stderr = io.StringIO()
+    out = harness.Output(redact, io.StringIO(), stderr, False)
+    _, _, message = harness.run_docker(["create"])
+    out.error(f"docker create failed ({message})")
+    assert API_SECRET[:5] not in stderr.getvalue()
+
+
+# -- a real signal, in a real process -----------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signals")
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_a_real_signal_tears_everything_down(api, tmp_path, name):
+    import os
+    import signal
+    import subprocess
+
+    api.runs["credentials/postgres/validate"] = {"id": "r1", "status": "running"}
+    bin_dir = _fake_docker(
+        tmp_path,
+        'case "$1" in\n'
+        "  image) echo linux/amd64 ;;\n"
+        "  inspect) echo true ;;\n"
+        "  cp) cat > /dev/null ;;\n"
+        "esac\nexit 0\n",
+    )
+    env = {
+        "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "MCD_API_ID": KEY_ID,
+        "MCD_API_TOKEN": API_SECRET,
+        "WAREHOUSE_PASSWORD": DB_PASSWORD,
+    }
+    proc = subprocess.Popen(
+        [sys.executable, str(HARNESS), *agent_args(tmp_path, "--yes")]
+        + ["--api-url", api.url],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        assert api.validate_seen.wait(30), "the run never reached its validation"
+        proc.send_signal(getattr(signal, name))
+        _, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 130, err
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+    report = _report(tmp_path)
+    assert report["result"] == "interrupted"
+    assert report["left_behind"] == []
