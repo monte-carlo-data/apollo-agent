@@ -126,10 +126,20 @@ Whatever the cloud, credentials in environment variables or files and `S3_COMPAT
 always work. An integration keeps the libraries it needs itself, whatever the cloud: a
 `cloudrun` image with `bigquery` has Google's BigQuery libraries, and so does a `lambda` one.
 
-Crossing clouds is not supported in a custom image: a `lambda` image cannot read credentials
-from GCP Secret Manager or Azure Key Vault, nor use `GCS` or `AZURE_BLOB` storage, and so on for
-the other targets. The agent refuses such a request with `IntegrationNotAvailableError`, for
-example:
+**Limitation: a custom image serves only its own cloud.** It cannot use credentials or storage
+from a cloud other than the one it runs on:
+
+| Target | Not supported in a custom image |
+|---|---|
+| `lambda`, `aws_proxied` | credentials in GCP Secret Manager or Azure Key Vault; `GCS` or `AZURE_BLOB` storage |
+| `cloudrun` | credentials in AWS Secrets Manager or Azure Key Vault; `S3` or `AZURE_BLOB` storage |
+| `azure` | credentials in AWS Secrets Manager or GCP Secret Manager; `S3` or `GCS` storage |
+| `generic` | the credential backends and storage of every cloud but `MCD_CLOUD`'s (all of them with `none`) |
+
+Full images (`MCD_INTEGRATIONS=all`, the images Monte Carlo publishes) are not affected: they
+ship every cloud's SDK and serve every combination. If your agent needs credentials or storage
+in another cloud, deploy a full image. A custom image refuses such a request with
+`IntegrationNotAvailableError`, for example:
 
 ```
 This agent image was built without Azure support (cloud-azure), so it cannot use self-hosted credentials of type azure_key_vault. A custom agent image serves only the cloud it was built for, here AWS. To use it, use a full agent image.
