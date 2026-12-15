@@ -211,7 +211,7 @@ def know(out: Any, *ids: Any) -> None:
     """Ids the harness created or was given: printed as they are, never redacted."""
     known = getattr(out, "known", None)
     if known is not None:
-        known.update(str(i) for i in ids if i)
+        known.update(str(i) for i in ids if i and UUID_RE.match(str(i)))
 
 
 # -- signals -----------------------------------------------------------------------------------
@@ -297,10 +297,11 @@ class ApiError(Exception):
         self.retry_after = retry_after
 
     def never_ran(self) -> bool:
-        """Monte Carlo answered that it did not run the request: a 4xx, or a 503 (the API
-        marks its creates safe to retry on 429 and 503). Anything else may have run."""
+        """Monte Carlo answered that it did not run the request: a 4xx other than 408 (a
+        timeout, which may have run), or a 503 (the API marks its creates safe to retry on 429
+        and 503). Anything else may have run."""
         return self.status is not None and (
-            400 <= self.status < 500 or self.status == 503
+            (400 <= self.status < 500 and self.status != 408) or self.status == 503
         )
 
 
@@ -1200,6 +1201,7 @@ def test_agent(
     finally:
         _HOLD[0] = True  # set before the call: see Teardown.run
         teardown.run()
+        _HOLD[0] = False
 
 
 def create_once(create: Callable[[], Any]) -> Any:
