@@ -281,6 +281,7 @@ def no_waiting(monkeypatch):
 
     monkeypatch.setattr(mc, "sleep", sleep)
     monkeypatch.setattr(harness.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(harness, "_HOLD", [False])  # no hold carried between tests
 
 
 def write_validations(tmp_path, entries=None):
@@ -1755,3 +1756,28 @@ def test_a_real_signal_tears_everything_down(api, tmp_path, name):
     report = _report(tmp_path)
     assert report["result"] == "interrupted"
     assert report["left_behind"] == []
+
+
+def test_the_hold_is_off_again_after_the_teardown(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    run_harness(api, agent_args(tmp_path, "--yes"))
+    assert harness._HOLD[0] is False
+    with pytest.raises(KeyboardInterrupt):
+        harness._terminate(15, None)
+
+
+def test_only_uuids_are_known():
+    out = harness.Output(harness.stage1.Redactor(), io.StringIO(), io.StringIO(), False)
+    harness.know(out, "not-an-id-maybe-a-secret", DEPLOYMENT, None)
+    assert out.known == {DEPLOYMENT}
+
+
+@pytest.mark.parametrize(
+    "status,never_ran",
+    [(400, True), (403, True), (409, True), (429, True), (503, True)]
+    + [(408, False), (500, False), (502, False), (None, False)],
+)
+def test_never_ran(status, never_ran):
+    assert harness.ApiError("x", status).never_ran() is never_ran
