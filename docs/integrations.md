@@ -74,6 +74,17 @@ by mistake silently replaces it). The problem is reported in the health `warning
 
 Without the marker nothing changes: upgrades and health behave as before.
 
+A custom image also has a cloud marker, `apollo/agent/custom_build_cloud`: one line naming the
+cloud the image was built for (`aws`, `gcp`, `azure` or `none`; see
+[custom-images.md](custom-images.md#cloud)). The agent refuses self-hosted credentials and
+storage of any other cloud (the manifest's `[clouds]` lists which belong to which) with
+`IntegrationNotAvailableError`, before importing that cloud's SDK. A marker that cannot be read
+or names an unknown cloud is treated as `none` (only environment-variable and file credentials,
+`S3_COMPATIBLE` storage) and reported in the health `warnings`. Health reports the cloud as
+`platform_info.custom_build_cloud`. A cloud marker counts only next to the custom build marker:
+alone (a stray local file), it is ignored. Without the marker (a full
+image) every cloud is allowed.
+
 ## Adding an integration
 
 Add its factory method to `_CLIENT_FACTORY_MAPPING` with the client imported inside the method,

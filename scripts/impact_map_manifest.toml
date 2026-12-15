@@ -158,6 +158,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 "apollo/credentials/gsm.py" = { manual = "Self-hosted credentials in GCP Secret Manager: validate a connection whose credentials live there" }
 "apollo/credentials/akv.py" = { manual = "Self-hosted credentials in Azure Key Vault: validate a connection whose credentials live there" }
 "apollo/agent/upgrade_validation.py" = { manual = "Self-upgrade validation rules: upgrade each platform's agent through the Monte Carlo API" }
+"apollo/agent/clouds.py" = { manual = "Cloud allow-list of custom images: validate a connection with self-hosted credentials, and run an operation that writes to agent storage, on each platform's agent" }
 "apollo/interfaces/lambda_function/cf_updater.py" = { manual = "Lambda self-upgrade (cf_updater): upgrade a CloudFormation-deployed AWS agent through the Monte Carlo API" }
 "apollo/interfaces/lambda_function/cf_utils.py" = { manual = "Lambda self-upgrade (cf_updater): upgrade a CloudFormation-deployed AWS agent through the Monte Carlo API" }
 "apollo/interfaces/lambda_function/direct_updater.py" = { manual = "Lambda self-upgrade (direct_updater): upgrade the AWS agent through the Monte Carlo API" }
@@ -183,7 +184,8 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 #                    connection type for each of these areas the type supports
 #   manual           extra manual checks, [{ area = "...", reason = "..." }]
 [packages]
-# --- requirements/core.in and requirements/<integration>.in (all compiled into requirements.txt)
+# --- requirements/core.in, requirements/cloud-<name>.in and requirements/<integration>.in (all
+# compiled into requirements.txt)
 agent-base = { scope = "runtime", imports = [] }  # provides apollo.common, imported everywhere
 azure-identity = { scope = "direct", imports = ["azure.identity"] }
 azure-core = { scope = "transitive", imports = ["azure.core"] }

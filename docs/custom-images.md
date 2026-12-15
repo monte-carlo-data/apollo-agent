@@ -95,7 +95,7 @@ the version and build number (see [Before you build](#before-you-build)), shown 
 | Platform | Target | Example |
 |---|---|---|
 | AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:lambda .` |
-| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:generic .` |
+| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake --build-arg MCD_CLOUD=aws <version args> -t my-agent:generic .` |
 | AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:aws-proxied .` |
 | GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:cloudrun .` |
 | Azure Functions | `azure` | `docker build --platform linux/amd64 --target azure --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:azure .` |
@@ -103,10 +103,55 @@ the version and build number (see [Before you build](#before-you-build)), shown 
 A full image (`MCD_INTEGRATIONS=all`, the default) builds without them, but reports version
 `local`, build `0`: pass the release's values there too if you deploy it.
 
+## Cloud
+
+A custom image ships the SDK of one cloud only: the cloud the agent runs on. The agent uses it
+for its credential backend (self-hosted credentials kept in a secret manager) and for its
+storage bucket. The cloud follows the target:
+
+| Target | Cloud | Credential backend | Storage (`MCD_STORAGE`) |
+|---|---|---|---|
+| `lambda`, `aws_proxied` | AWS | AWS Secrets Manager | `S3` |
+| `cloudrun` | GCP | GCP Secret Manager | `GCS` |
+| `azure` | Azure | Azure Key Vault | `AZURE_BLOB` |
+| `generic` | `MCD_CLOUD` build argument | that cloud's | that cloud's |
+
+For `generic`, a custom image needs the `MCD_CLOUD` build argument: `aws`, `gcp`, `azure`, or
+`none` for an agent that uses no cloud service (credentials in environment variables or files,
+storage `S3_COMPATIBLE`, for example MinIO). `MCD_CLOUD` is for `generic` only: the other
+targets fail the build when it is set. A full image ships every cloud's SDK and takes no
+`MCD_CLOUD`.
+
+Whatever the cloud, credentials in environment variables or files and `S3_COMPATIBLE` storage
+always work. An integration keeps the libraries it needs itself, whatever the cloud: a
+`cloudrun` image with `bigquery` has Google's BigQuery libraries, and so does a `lambda` one.
+
+**Limitation: a custom image serves only its own cloud.** It cannot use credentials or storage
+from a cloud other than the one it runs on:
+
+| Target | Not supported in a custom image |
+|---|---|
+| `lambda`, `aws_proxied` | credentials in GCP Secret Manager or Azure Key Vault; `GCS` or `AZURE_BLOB` storage |
+| `cloudrun` | credentials in AWS Secrets Manager or Azure Key Vault; `S3` or `AZURE_BLOB` storage |
+| `azure` | credentials in AWS Secrets Manager or GCP Secret Manager; `S3` or `GCS` storage |
+| `generic` | the credential backends and storage of every cloud but `MCD_CLOUD`'s (all of them with `none`) |
+
+Full images (`MCD_INTEGRATIONS=all`, the images Monte Carlo publishes) are not affected: they
+ship every cloud's SDK and serve every combination. If your agent needs credentials or storage
+in another cloud, deploy a full image. A custom image refuses such a request with
+`IntegrationNotAvailableError`, for example:
+
+```
+This agent image was built without Azure support (cloud-azure), so it cannot use self-hosted credentials of type azure_key_vault. A custom agent image serves only the cloud it was built for, here AWS. To use it, use a full agent image, or a generic custom image built with MCD_CLOUD=azure.
+```
+
+Postgres connections that authenticate with an Azure managed identity need an `azure` image (or
+a `generic` one with `MCD_CLOUD=azure`).
+
 ## What the image contains
 
-- Core (the agent itself, its web server and the cloud SDKs it runs on) plus the Python
-  packages of the listed integrations, at the versions pinned in `requirements.txt`: the image
+- Core (the agent itself and its web server), the SDK of the cloud it runs on (see
+  [Cloud](#cloud)), plus the Python packages of the listed integrations, at the versions pinned in `requirements.txt`: the image
   installs the subset of the lock those integrations need (`scripts/select_requirements.py`,
   see [requirements.md](requirements.md)). Nothing is resolved anew and nothing is downloaded
   when the agent runs.
@@ -122,15 +167,18 @@ packages of `sql-server` and `oracle` unless you list them, which are most of th
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
+- A cloud marker, `apollo/agent/custom_build_cloud`, naming the image's cloud (`aws`, `gcp`,
+  `azure` or `none`); the agent refuses credential backends and storage of any other cloud.
 - A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent's
   health response reports `platform_info.custom_build: true` and the integrations
-  (`platform_info.custom_build_integrations`), and the agent refuses every remote update
+  (`platform_info.custom_build_integrations`) and the image's cloud
+  (`platform_info.custom_build_cloud`: `aws`, `gcp`, `azure` or `none`), and the agent refuses every remote update
   request (new image, new parameters, restart) with `RemoteUpgradeNotSupportedError`, whatever
   `MCD_AGENT_IS_REMOTE_UPGRADABLE` says: an upgrade would replace your image with a full one.
   To upgrade, build a new image from the new agent version and redeploy it
   ([integrations.md](integrations.md#custom-images-and-remote-upgrades)).
 
-An image built with `all` has no marker, its environment says `MCD_INTEGRATIONS=all`, and it
+An image built with `all` has no markers, its environment says `MCD_INTEGRATIONS=all`, and it
 behaves like the images Monte Carlo publishes.
 
 ## System packages
@@ -209,8 +257,10 @@ docker build --platform linux/amd64 --target system-base \
 
 Built with `all` (the default) it has every integration's system packages, as the published
 `<version>-system-base` image does. An image built on a custom `system-base` must install the
-same selection's Python packages (`pip install "mcd-agent[snowflake,postgres]"`, see
-[requirements.md](requirements.md)) and set `MCD_INTEGRATIONS` to it.
+same selection's Python packages, plus the SDK extra of the cloud it runs on (`cloud-gcp` or
+`cloud-azure`; none for AWS, whose SDK is core), for example
+`pip install "mcd-agent[snowflake,postgres,cloud-gcp]"` (see [requirements.md](requirements.md)),
+and set `MCD_INTEGRATIONS` to it.
 
 ## Errors
 
@@ -230,15 +280,21 @@ select_integrations: MCD_INTEGRATIONS=snowflake is a custom build: pass --build-
 
 Read the pair from the published image of your version and pass both values.
 
+A `generic` build with a list of integrations fails without `MCD_CLOUD`, and any build fails
+when `MCD_CLOUD` names an unknown cloud or is combined with `MCD_INTEGRATIONS=all`. The
+`lambda`, `aws_proxied`, `cloudrun` and `azure` targets fail when it is set at all: their cloud
+follows the target (see [Cloud](#cloud)).
+
 ## Checking an image
 
 With Docker and Python 3.11+ on the build host, `make image-check` runs the same image
 contract checks the agent's CI runs ([image-contract-tests.md](image-contract-tests.md)): the
 selected integrations' drivers import, the others are absent (except modules of a package the
-selection itself needs), the selected integrations' system packages are there and work (the
+selection itself needs), the image's cloud SDK imports and no other cloud's SDK is there, the
+selected integrations' system packages are there and work (the
 ODBC driver loads, `kinit` runs, `orapki` creates a wallet, Oracle thick mode starts, `ssh`
-runs) and the others' are absent, every native library resolves, the marker matches, the
-entrypoint answers health, and the image reports a release version and build number (not the
+runs) and the others' are absent, every native library resolves, the markers match the selection
+and the target's cloud, the entrypoint answers health, and the image reports a release version and build number (not the
 defaults `local` and `0`). Run the checks from the checkout the image was built from: they
 compare the image with that checkout's lock.
 
@@ -248,6 +304,8 @@ sharing a Docker daemon don't overwrite each other):
 ```shell
 make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 ```
+
+For `generic`, add the cloud: `make image-check TARGET=generic MCD_INTEGRATIONS=snowflake MCD_CLOUD=aws`.
 
 This build reports version `0.0.0-local`, build `1`, stand-ins for a check only: build the image
 you deploy with the release's values.
@@ -259,8 +317,8 @@ make image-check TARGET=lambda IMAGE=my-agent:lambda
 ```
 
 or `python3 scripts/image_checks/check_image.py --target lambda --image my-agent:lambda`. Only
-values given on make's command line count: an `MCD_INTEGRATIONS` or `IMAGE` exported in your
-shell is ignored.
+values given on make's command line count: an `MCD_INTEGRATIONS`, `MCD_CLOUD` or `IMAGE`
+exported in your shell is ignored.
 
 The checks run each image with no network, except for `azure`: its health check pulls the
 Azurite storage emulator (`mcr.microsoft.com/azure-storage/azurite`) and starts the Functions

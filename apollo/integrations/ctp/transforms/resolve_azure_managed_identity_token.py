@@ -1,8 +1,7 @@
 import re
 from typing import Optional
 
-from azure.identity import ManagedIdentityCredential
-
+from apollo.agent.clouds import check_cloud_allowed, missing_cloud_module_error
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
@@ -69,6 +68,16 @@ class ResolveAzureManagedIdentityTokenTransform(Transform):
     def _execute(self, step: TransformStep, state: PipelineState) -> None:
         _check_host(step, state)
         client_id = _render_client_id(step, state)
+        # The host's managed identity exists only on Azure: a custom image built for another
+        # cloud has no Azure SDK and refuses it (apollo.agent.clouds). Imported here, not at
+        # the top: the transform registry imports every transform, on every image.
+        check_cloud_allowed("azure", _FEATURE)
+        try:
+            from azure.identity import ManagedIdentityCredential
+        except ModuleNotFoundError as exc:
+            # Installed without the Azure SDK (no cloud-azure): the cloud's refusal.
+            raise missing_cloud_module_error("azure", _FEATURE, exc) from exc
+
         try:
             with ManagedIdentityCredential(client_id=client_id) as credential:
                 token = credential.get_token(AZURE_OSSRDBMS_SCOPE).token
@@ -86,6 +95,9 @@ class ResolveAzureManagedIdentityTokenTransform(Transform):
                 message=f"the managed identity token is empty.{_HINT}",
             )
         state.derived[step.output["password"]] = token
+
+
+_FEATURE = "Azure managed identity authentication"
 
 
 def _check_host(step: TransformStep, state: PipelineState) -> None:

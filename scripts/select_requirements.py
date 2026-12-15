@@ -115,12 +115,27 @@ def parse_selection(selection: str, known: list[str]) -> list[str] | None:
     return list(dict.fromkeys(names))
 
 
+CLOUD_PREFIX = "cloud-"
+
+
+def cloud_requirements(manifest: dict) -> dict[str, list[str]]:
+    """Cloud name (manifest ``[clouds]``) -> the requirement names (``select``'s ``names``) its
+    SDKs add: ``cloud-<name>`` when it has SDKs of its own (``imports``), none for a cloud that
+    runs on core (aws)."""
+    return {
+        name: [f"{CLOUD_PREFIX}{name}"] if cloud.get("imports") else []
+        for name, cloud in manifest.get("clouds", {}).items()
+    }
+
+
 def requirement_file(name: str) -> str:
     return f"{REQUIREMENTS_DIR}/{name}.in"
 
 
 def select(packages: list[LockedPackage], names: list[str]) -> list[LockedPackage]:
-    """Packages that core plus ``names`` need, in lock order."""
+    """Packages that core plus ``names`` need, in lock order. ``names`` are requirement file
+    stems: integrations, and ``cloud-<name>`` for a cloud's SDKs (``cloud_requirements``).
+    """
     files = {requirement_file(CORE)} | {requirement_file(n) for n in names}
     selected = {p.name for p in packages if p.files & files}
     changed = True

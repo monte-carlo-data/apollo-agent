@@ -31,6 +31,8 @@ CUSTOM_BUILD_MARKER_PATH = Path(__file__).parent / "custom_build"
 # Health response, `platform_info` keys; present only for a custom image.
 PLATFORM_INFO_KEY_CUSTOM_BUILD = "custom_build"
 PLATFORM_INFO_KEY_CUSTOM_BUILD_INTEGRATIONS = "custom_build_integrations"
+# The cloud a custom image was built for (apollo.agent.clouds), `none` for no cloud.
+PLATFORM_INFO_KEY_CUSTOM_BUILD_CLOUD = "custom_build_cloud"
 
 REMOTE_UPGRADE_NOT_SUPPORTED_ERROR_TYPE = "RemoteUpgradeNotSupportedError"
 

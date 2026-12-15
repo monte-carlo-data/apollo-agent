@@ -8,7 +8,8 @@ versions from it.
 
 | file | what it holds |
 |---|---|
-| `requirements/core.in` | what every agent installs: the agent runtime (Flask, gunicorn, agent-base with boto3), credentials, storage and the cloud SDKs the agent itself uses, HTTP and templating |
+| `requirements/core.in` | what every agent installs: the agent runtime (Flask, gunicorn, agent-base with boto3, so AWS needs no file of its own), credentials, storage, HTTP and templating |
+| `requirements/cloud-<name>.in` | one per cloud with an SDK of its own in the manifest's `[clouds]` (`cloud-gcp`, `cloud-azure`): the SDKs of that cloud's credential backend and storage, which an agent installs only when it runs on that cloud |
 | `requirements/<name>.in` | one per integration in [`apollo/integrations/integrations.toml`](../apollo/integrations/integrations.toml), named after it: its driver and the version floors of what the driver pulls in. Empty (a comment only) when the integration runs on core packages, for example `aws-services` (boto3) |
 | `requirements.in` | `-r` includes of all the files above, nothing else |
 | `requirements.txt` | the lock, compiled from `requirements.in`: every integration. The full images install it |
@@ -16,8 +17,12 @@ versions from it.
 
 Rules, checked by `tests/test_requirements.py`:
 
-- `requirements/` holds `core.in` and one `<name>.in` per integration in the manifest, and no
-  other file; `requirements.in` includes exactly those.
+- `requirements/` holds `core.in`, one `cloud-<name>.in` per cloud with SDK modules in the
+  manifest, one `<name>.in` per integration, and no other file; `requirements.in` includes
+  exactly those.
+- No package of a cloud SDK is in `core.in` or installed by core alone. An integration that
+  needs one of those packages lists it itself (BigQuery lists the Google libraries it uses,
+  Power BI lists msal), whatever cloud the agent runs on.
 - A package has one owner: `core.in`, or one or more integration files that all give it the
   same specifier (for example `lz4`, needed by ClickHouse, Databricks and Trino). An integration
   file never repeats a core package.
@@ -48,15 +53,20 @@ the [README](../README.md#1-updating-vulnerable-dependencies) describes.
   starts and serves `http` and `storage` connections, and no integration.
 - `pip install "mcd-agent[snowflake,postgres]"`: core plus those integrations. Each integration
   in the manifest is an extra of the same name.
-- `pip install "mcd-agent[all]"`: every integration, the same packages as `requirements.txt` plus
-  setuptools (for `looker-git`, see below).
+- `pip install "mcd-agent[cloud-gcp]"`, `"mcd-agent[cloud-azure]"`: core plus that cloud's
+  SDKs (GCP Secret Manager and Storage; Azure identity, Key Vault and Blob Storage). AWS needs no
+  extra: boto3 is core.
+- `pip install "mcd-agent[all]"`: every integration and every cloud, the same packages as
+  `requirements.txt` plus setuptools (for `looker-git`, see below).
 
 Extras carry the `.in` specifiers, not the lock's pins. Add `-c requirements.txt` to get the
 locked versions, for example `pip install ".[snowflake]" -c requirements.txt`.
 
 A project that installs `mcd-agent` as a dependency and wants every integration must ask for
 `mcd-agent[all]` and recompile its own lock when it moves to a version with this layout; the
-bare `mcd-agent` gives it core only.
+bare `mcd-agent` gives it core only. The Azure and GCP SDKs left core later than the
+integrations: a project that uses them with only some integrations asks for the cloud's extra
+too, for example `mcd-agent[snowflake,cloud-gcp]`.
 
 ## Installing a selection
 
@@ -83,6 +93,9 @@ while `--no-deps` leaves it out and `pip check` fails on it.
 depends on it. The pins, direct URLs and environment markers are the lock's own lines.
 `all` (or an empty selection) prints the whole lock. An unknown name exits with status 2, also
 next to `all`. There is no core-only selection: every agent runs at least one integration.
+The selection holds no Azure or GCP SDK: the images add the lines of their own cloud's file
+(`scripts/select_integrations.py`, see [custom-images.md](custom-images.md#cloud)); by hand,
+add `-r requirements/cloud-<name>.in` to the resolving install below.
 
 The same set, letting pip walk the dependencies instead:
 

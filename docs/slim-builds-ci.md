@@ -9,6 +9,7 @@ it cannot see a slim build break. These jobs can:
 |---|---|
 | A driver imported at module level on the agent's start-up path | `slim-core` |
 | A driver package added to `requirements/core.in` (it ships in every slim image) | `slim-core` |
+| A cloud's SDK that no longer installs with its cloud, or that comes with another cloud (or core) | `slim-core` (clouds) |
 | An extra that no longer installs everything its driver or client modules import | `slim-extras` |
 | An integration whose unit tests need another integration's driver | `slim-extras` |
 | A slim image whose selection, system libraries or entry points are broken | slim image checks |
@@ -45,7 +46,12 @@ venv. Then:
 4. `tests/test_core_starts_alone.py`: the entry points import no driver, and with every driver
    blocked the agent answers health, lists the connector types and refuses a Snowflake request
    with `IntegrationNotAvailableError`;
-5. the slim check script's own tests (`tests/test_slim_check.py`).
+5. the slim check script's own tests (`tests/test_slim_check.py`);
+6. for each cloud of the manifest's `[clouds]`, a fresh venv without the platform add-ons, with
+   the wheel and that cloud's extra (`mcd-agent[cloud-<name>]`; plain `mcd-agent` for `aws`,
+   which runs on core), run from outside the checkout: the cloud's SDK modules (`imports`) and
+   the agent's credential backend and storage modules for it import, and no other cloud's SDK
+   module is installed (`slim_check.py cloud <name>`).
 
 The unit tests (here and in `slim-extras`) run from the checkout, against the checkout's
 `apollo`: they test the code, the venv decides which drivers are there.
@@ -103,7 +109,8 @@ When it runs, and for which integrations:
 ### Slim image checks
 
 The `image-check` job with `integrations` set builds the image with `--build-arg
-MCD_INTEGRATIONS=<selection>` and runs the [image contract checks](image-contract-tests.md),
+MCD_INTEGRATIONS=<selection>` (and, for `generic`, `cloud`: `--build-arg MCD_CLOUD=<cloud>`) and
+runs the [image contract checks](image-contract-tests.md),
 which follow the image's own selection.
 
 A step before the contract checks fails if the image's `MCD_INTEGRATIONS` is not the
@@ -111,11 +118,14 @@ selection it was built with.
 
 - Pull requests, on the same packaging changes as `slim-extras` (not on client-only changes, not
   on `main` or in the merge queue):
-  `slim-image-check-generic`, `generic` with `oracle,sql-server`. Oracle (Instant Client) and SQL
-  Server (ODBC) need the most from the image, and two integrations at once exercise the
-  selection's merge, so one build covers all three. `build-ok` requires it when it runs.
+  `slim-image-check-generic`, `generic` with `oracle,sql-server` and `MCD_CLOUD=none`. Oracle
+  (Instant Client) and SQL Server (ODBC) need the most from the image, and two integrations at
+  once exercise the selection's merge, so one build covers all three; with no cloud the image
+  must ship no cloud SDK at all. `build-ok` requires it when it runs.
 - Nightly, one per shipped target: `lambda` with `snowflake` (one integration), `cloudrun` with
-  `databricks,postgres` (two), `generic` with `oracle`, `azure` with `sql-server` (ODBC).
+  `databricks,postgres` (two), `generic` with `oracle` and `MCD_CLOUD=gcp`, `azure` with
+  `sql-server` (ODBC). Each ships its own cloud's SDK and no other cloud's (the `imports`
+  check).
 
 ### Nightly
 
@@ -195,8 +205,9 @@ make slim-extras SLIM_INTEGRATIONS="snowflake postgres"
 docker run --rm --platform linux/amd64 -v "$PWD":/src:ro cimg/python:3.13 bash -c 'cp -r /src /tmp/w && cd /tmp/w && scripts/slim_checks/run.sh extras snowflake'
 ```
 
-A slim image: `make image-check TARGET=generic MCD_INTEGRATIONS=oracle,sql-server`.
+A slim image: `make image-check TARGET=generic MCD_INTEGRATIONS=oracle,sql-server MCD_CLOUD=none`.
 
 The check script alone, in a venv you prepared: `python scripts/slim_checks/slim_check.py core`,
-`... extra <name>`, `... tests <name>` (the test files of one integration), `... names`,
+`... extra <name>`, `... cloud <name>`, `... clouds` (the manifest's cloud names), `... tests
+<name>` (the test files of one integration), `... names`,
 `... affected <changed files>` (the integrations a change can break, or `all`).

@@ -1,7 +1,9 @@
-# Every integration, compiled into the single lock requirements.txt. The packages live in
-# requirements/: core.in plus one file per integration (docs/requirements.md). Add a package to
-# the file of the integration that needs it, never here.
+# Every integration and cloud, compiled into the single lock requirements.txt. The packages live
+# in requirements/: core.in, cloud-<name>.in per cloud and one file per integration
+# (docs/requirements.md). Add a package to the file that needs it, never here.
 -r requirements/core.in
+-r requirements/cloud-gcp.in
+-r requirements/cloud-azure.in
 -r requirements/snowflake.in
 -r requirements/bigquery.in
 -r requirements/gcp-dataform.in

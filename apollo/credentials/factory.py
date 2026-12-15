@@ -1,5 +1,10 @@
 from typing import Callable, Dict
 
+from apollo.agent.clouds import (
+    CREDENTIALS,
+    check_credentials_backend_allowed,
+    missing_cloud_sdk_error,
+)
 from apollo.credentials.base import BaseCredentialsService
 from apollo.credentials.env_var import EnvVarCredentialsService
 from apollo.credentials.asm import AwsSecretsManagerCredentialsService
@@ -48,7 +53,18 @@ class CredentialsFactory:
             self_hosted_credentials_type
             and self_hosted_credentials_type in SELF_HOSTED_CREDENTIALS_TYPES
         ):
-            return SELF_HOSTED_CREDENTIALS_TYPES[self_hosted_credentials_type]()
+            # A custom image refuses the backends of another cloud (apollo.agent.clouds).
+            check_credentials_backend_allowed(self_hosted_credentials_type)
+            try:
+                return SELF_HOSTED_CREDENTIALS_TYPES[self_hosted_credentials_type]()
+            except ModuleNotFoundError as exc:
+                # The backend's cloud SDK is not installed: report the cloud, not the module.
+                error = missing_cloud_sdk_error(
+                    CREDENTIALS, self_hosted_credentials_type, exc
+                )
+                if error:
+                    raise error from exc
+                raise
         elif self_hosted_credentials_type:
             raise ValueError(
                 f"Invalid self hosted credentials type: {self_hosted_credentials_type}. Supported types: {SELF_HOSTED_CREDENTIALS_TYPES.keys()}"
