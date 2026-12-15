@@ -435,8 +435,9 @@ broken or interrupted is still found: the deployment by its unique `mc-harness-t
 the token and the agent by the deployment. The harness looks a few times over about 15 seconds,
 since such a create can show up late; if it still finds nothing, it reports `LEFT BEHIND`
 ("could not confirm"), never "done". The deployment and the token are sent again only when
-Monte Carlo rejected the request without running it (429 or 503), so a retry cannot create a
-second one. Any signal that arrives while a teardown step runs (a second Ctrl-C, or the first
+Monte Carlo answered 429 or 503. A 503 can come from a proxy after the create ran, and names
+are not unique, so after a 503 the teardown deletes every deployment with the run's name and
+every token of its deployment. Any signal that arrives while a teardown step runs (a second Ctrl-C, or the first
 one, such as a CI job's timeout during the teardown of a run that went well) abandons that step
 only: it is reported as `LEFT BEHIND:` and the steps after it still run. A signal between steps,
 or after the teardown until the report is written, is ignored. A step that fails or is
@@ -552,7 +553,7 @@ teardown steps; never a key, a token, a credential or a message. The report is w
 when the run is interrupted (`"result": "interrupted"`) or fails unexpectedly, with the
 teardown steps and anything left behind. Exit status: 0 something was validated, nothing
 failed and every check ran (warnings allowed); 1 a validation failed, a check did not run
-(`BACKEND`: its integration is unvalidated, so run it again), an entry of `test-agent`'s
+(`BACKEND`: its integration is unvalidated, so run it again), an entry of the
 validations file was skipped by Monte Carlo (`SKIP`), nothing was validated (every run
 `SKIP` or `BACKEND`), Monte Carlo or Docker refused a step of the test agent's setup (such as
 the deployment limit or the plan), or something was left behind; 2 a usage error or a
