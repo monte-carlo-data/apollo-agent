@@ -29,7 +29,7 @@ that agent), and ALWAYS deletes them again, also after a failure or Ctrl-C. It n
 --dry-run prints the plan and runs only read-only checks.
 
 Exit status: 0 something was validated, nothing failed and every check ran (warnings allowed);
-1 a validation failed, a check did not run (BACKEND), a test-agent entry was skipped (SKIP),
+1 a validation failed, a check did not run (BACKEND), a listed entry was skipped (SKIP),
 nothing was validated, a setup step was refused, or something could not be cleaned up;
 2 a usage, configuration or read-only pre-check error; 130 interrupted.
 Stdlib only, Python 3.11+.
@@ -1218,12 +1218,15 @@ def test_agent(
 def create_once(create: Callable[[], Any], on_retry: Callable[[], Any]) -> Any:
     """Send a create, again only when Monte Carlo rejected it without running it (429, 503):
     a retry after any other failure could create a second one. ``on_retry`` is called on
-    every 429/503, so teardown still looks for it: a proxy's 503 can follow a create."""
+    every 503, so teardown still looks for what it may have created: a proxy's 503 can
+    follow a create, and names are not unique, so a retry can then create a second one.
+    """
     for attempt in range(CREATE_ATTEMPTS):
         try:
             return create()
         except ApiError as error:
-            if error.status in (429, 503):
+            # A 429 never ran; a proxy's 503 may follow a create.
+            if error.status == 503:
                 on_retry()
             if error.status not in (429, 503) or attempt == CREATE_ATTEMPTS - 1:
                 raise
@@ -1253,6 +1256,16 @@ def _delete_test_deployment(
 ) -> None:
     if "deployment" in created:
         ids = [created["deployment"]]
+        if "deployment_retried" in created:
+            # A 503 attempt may have created one too, under the same name (names are not
+            # unique): delete every deployment with this run's name.
+            ids += [
+                str(d.get("id"))
+                for d in client.list_deployments()
+                if d.get("name") == name
+                and UUID_RE.match(str(d.get("id") or ""))
+                and str(d.get("id")) not in ids
+            ]
     elif "deployment_sent" not in created or "deployment_refused" in created:
         return  # never sent, or Monte Carlo did not run it
     else:  # the create's answer never arrived or was unusable: look for it by its name
@@ -1275,6 +1288,14 @@ def _delete_test_tokens(
 ) -> None:
     if "token" in created:
         ids = [created["token"]]
+        if "token_retried" in created:  # as for the deployment: every token of this one
+            ids += [
+                str(t.get("id"))
+                for t in client.list_tokens(deployment_id)
+                if t.get("id")
+                and str(t.get("deployment_id") or "") == deployment_id
+                and str(t.get("id")) not in ids
+            ]
     elif "token_sent" not in created or "token_refused" in created:
         return
     else:
@@ -1758,9 +1779,10 @@ def run(
         left = context.get("left_behind") or []
         validated = any(o.outcome in (PASS, WARN, EXPECTED) for o in outcomes)
         # A check that never ran (BACKEND) is not a pass: its integration is unvalidated.
-        # test-agent: every entry was listed on purpose, so one Monte Carlo skipped was not
-        # validated either. (validate-connections: SKIP is a connection with no checks.)
-        skipped = counts[SKIP] if args.command == "test-agent" else 0
+        # A validations file's entries were listed on purpose, so one Monte Carlo skipped was
+        # not validated either. (validate-connections: SKIP is a connection with no checks.)
+        listed = args.command in ("test-agent", "validate-credentials")
+        skipped = counts[SKIP] if listed else 0
         failed = (
             counts[FAIL] > 0
             or counts[BACKEND] > 0

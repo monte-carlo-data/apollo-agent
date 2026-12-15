@@ -82,6 +82,9 @@ class FakeApi:
         self.ignore_token_filter = False
         self.validate_seen = threading.Event()
         self.rejection_creates = False  # a proxy's 503 after the backend created it
+        self.rejection_id = DEPLOYMENT  # the id of what that rejected attempt created
+        self.token_rejections = []
+        self.token_rejection_creates = False
         # Always listed: an agent of another deployment that teardown must never delete.
         self.other_agents = [
             {
@@ -131,7 +134,7 @@ class FakeApi:
             if self.create_rejections:
                 if self.rejection_creates and not self.created:
                     self.created.append(
-                        {"id": DEPLOYMENT, "name": body["name"], "type": "X"}
+                        {"id": self.rejection_id, "name": body["name"], "type": "X"}
                     )
                 return self.create_rejections.pop(0)
             status, payload = self.create_deployment
@@ -144,12 +147,28 @@ class FakeApi:
                 }
                 (self.pending if self.late_create else self.created).append(deployment)
             return status, payload
-        if (method, path) == ("DELETE", f"deployments/{DEPLOYMENT}"):
+        if method == "DELETE" and path.startswith("deployments/"):
+            gone = path.partition("/")[2]
+            if gone not in {d["id"] for d in self.created} | {DEPLOYMENT}:
+                return 404, {"code": "not_found"}
             if self.delete_deployment_409:
                 self.delete_deployment_409 -= 1
                 return 409, {"code": "deployment_in_use"}
-            self.created = [d for d in self.created if d["id"] != DEPLOYMENT]
+            self.created = [d for d in self.created if d["id"] != gone]
             return 204, None
+        if (method, path) == (
+            "POST",
+            "collection-agents/generic/credentials/token",
+        ) and self.token_rejections:
+            if self.token_rejection_creates and not self.tokens:
+                self.tokens.append(
+                    {
+                        "id": "cred-0",
+                        "type": "TOKEN",
+                        "deployment_id": body["deployment_id"],
+                    }
+                )
+            return self.token_rejections.pop(0)
         if (method, path) == ("POST", "collection-agents/generic/credentials/token"):
             status, payload = self.token_answer or (
                 201,
@@ -172,11 +191,11 @@ class FakeApi:
             if self.ignore_token_filter:
                 return 200, self.tokens
             return 200, [t for t in self.tokens if t["deployment_id"] == wanted]
-        if (method, path) == (
-            "DELETE",
-            f"collection-agents/generic/credentials/token/{CREDENTIAL}",
+        if method == "DELETE" and path.startswith(
+            "collection-agents/generic/credentials/token/"
         ):
-            self.tokens = [t for t in self.tokens if t["id"] != CREDENTIAL]
+            gone = path.rpartition("/")[2]
+            self.tokens = [t for t in self.tokens if t["id"] != gone]
             return 204, None
         if (method, path) == ("POST", "collection-agents/generic"):
             if self.register_503:
@@ -1928,3 +1947,107 @@ def test_the_report_survives_a_signal_before_it_in_validate_connections(
     )
     assert code == 0, err
     assert _report(tmp_path)["result"] == "pass"
+
+
+# -- independent review, extra round -------------------------------------------------------------
+
+FIRST_DEPLOYMENT = "aaaaaaaa-0000-4000-8000-0000000000f1"
+
+
+def test_a_retried_create_that_succeeds_deletes_the_first_one_too(
+    api, docker, tmp_path
+):
+    # Attempt 1: a proxy's 503 after the backend created FIRST_DEPLOYMENT; attempt 2: 201.
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.deployments = list(UNRELATED)
+    api.rejection_creates = True
+    api.rejection_id = FIRST_DEPLOYMENT
+    api.create_rejections = [(503, {"code": "service_unavailable"})]
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    deleted = paths(api, "DELETE")
+    assert f"deployments/{FIRST_DEPLOYMENT}" in deleted
+    assert f"deployments/{DEPLOYMENT}" in deleted
+    assert f"deployments/{OTHER_TEST_DEPLOYMENT}" not in deleted
+    assert api.created == []
+
+
+def test_a_retried_token_that_succeeds_deletes_the_first_one_too(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    api.token_rejection_creates = True
+    api.token_rejections = [(503, {"code": "service_unavailable"})]
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    assert api.tokens == []
+
+
+def test_a_retried_token_then_refused_is_still_looked_for(api, docker, tmp_path):
+    api.token_rejection_creates = True
+    api.token_rejections = [
+        (503, {"code": "service_unavailable"}),
+        (403, {"code": "forbidden"}),
+    ]
+    code, _, _ = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert api.tokens == []
+
+
+def test_a_rate_limited_create_then_refused_is_not_looked_for(api, docker, tmp_path):
+    # A 429 certainly did not run: nothing to look for, no false LEFT BEHIND.
+    api.create_rejections = [(429, {"code": "rate_limited"})]
+    api.create_deployment = (409, {"code": "deployment_limit_reached"})
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    assert "LEFT BEHIND" not in err
+    assert paths(api, "GET").count("deployments") == 1  # the pre-check only
+
+
+def test_the_interrupt_report_survives_a_signal_after_the_teardown(
+    api, docker, tmp_path, monkeypatch
+):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mc, "run_validation", interrupt)
+    original = harness._report
+
+    def signal_then_report(*args, **kwargs):
+        harness._terminate(15, None)  # after the teardown, while the report is built
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(harness, "_report", signal_then_report)
+    code, _, _ = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 130
+    assert _report(tmp_path)["result"] == "interrupted"
+
+
+def test_a_listed_entry_skipped_fails_validate_credentials(api, docker, tmp_path):
+    path = write_validations(
+        tmp_path,
+        [
+            {"name": "pg", "credentials_type": "postgres", "body": {"host": "h"}},
+            {"name": "my", "credentials_type": "mysql", "body": {"host": "h"}},
+        ],
+    )
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    skipped = {**validation("connect"), "status": "skipped"}
+    api.runs["credentials/mysql/validate"] = run_payload("r2", [skipped])
+    code, out, err = run_harness(
+        api,
+        [
+            "validate-credentials",
+            "--deployment-id",
+            DEPLOYMENT,
+            "--validations",
+            str(path),
+        ],
+    )
+    assert "PASS=1" in out and "SKIP=1" in out
+    assert code == 1
+    assert "not validated" in err
