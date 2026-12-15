@@ -416,6 +416,8 @@ class CloudFeatureTests(_MarkerTestCase):
                     step, PipelineState(raw={}, context={})
                 )
         self.assertEqual("azure.identity", context.exception.missing_module)
+        # Not a custom image: the remedy is the cloud's extra, not a rebuild.
+        self.assertIn("install mcd-agent[cloud-azure]", str(context.exception))
         self.assertTrue(
             str(context.exception).startswith(
                 "This agent image was built without Azure support (cloud-azure)"
