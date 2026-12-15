@@ -28,16 +28,16 @@ test-agent creates a deployment, an agent token and an agent (and starts the ima
 that agent), and ALWAYS deletes them again, also after a failure or Ctrl-C. It needs --yes;
 --dry-run prints the plan and runs only read-only checks.
 
-Exit status: 0 something was validated and nothing failed (warnings allowed); 1 a validation
-failed, nothing was validated, a setup step was refused, or something could not be cleaned up;
-2 a usage, configuration or read-only pre-check error; 130 interrupted.
+Exit status: 0 something was validated, nothing failed and every check ran (warnings allowed);
+1 a validation failed, a check did not run (BACKEND), nothing was validated, a setup step was
+refused, or something could not be cleaned up; 2 a usage, configuration or read-only pre-check
+error; 130 interrupted.
 Stdlib only, Python 3.11+.
 """
 
 from __future__ import annotations
 
 import argparse
-import contextlib
 import http.client
 import io
 import json
@@ -53,7 +53,7 @@ import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, TextIO
+from typing import Any, Callable, Iterable, TextIO
 
 HERE = Path(__file__).resolve().parent
 LAYER3_DIR = HERE.parent / "layer3"
@@ -88,6 +88,12 @@ CREDENTIALS_TYPE_RE = re.compile(
 )
 INTEGRATION_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+# A create Monte Carlo rejected without running it (429, 503) is sent again, up to this many
+# times in all; a create with no usable answer is looked for this many times, this far apart.
+CREATE_ATTEMPTS = 3
+CREATE_RETRY_SECONDS = 10
+LOOKUP_ATTEMPTS = 4
+LOOKUP_WAIT_SECONDS = 5
 # The API key's variables: never handed to the docker CLI, nor through --docker-env.
 API_KEY_ENV = frozenset(
     {"MCD_API_ID", "MCD_API_TOKEN", "MCD_DEFAULT_API_ID", "MCD_DEFAULT_API_TOKEN"}
@@ -126,21 +132,27 @@ class SetupError(Exception):
     """Monte Carlo or Docker refused a step of the test agent's setup (exit 1)."""
 
 
-# What redaction leaves alone: ids, outcomes and the test's name are the harness's own facts,
-# and a short secret must not turn them into something the user cannot act on.
+# What redaction leaves alone: outcomes, the test's name and the ids the harness itself knows
+# (the ones it created or was given) are its own facts, and a short secret must not turn them
+# into something the user cannot act on. Any other id-shaped text is redacted as usual.
 _KEEP_RE = re.compile(
-    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
-    r"|\b(?:PASS|FAIL|WARN|EXPECTED|SKIP|BACKEND)\b|mc-harness-test-[0-9a-f]{8})"
+    r"\b(?:PASS|FAIL|WARN|EXPECTED|SKIP|BACKEND)\b|mc-harness-test-[0-9a-f]{8}"
 )
 
 
-def redact_text(redact: Any, text: str) -> str:
-    """Redact like stage 1, except a match that lies wholly inside an id, an outcome or the
-    test's name. A secret that merely contains one of them is still redacted whole."""
+def redact_text(redact: Any, text: str, known: Iterable[str] = ()) -> str:
+    """Redact like stage 1, except a match that lies wholly inside an outcome, the test's name
+    or a ``known`` id. A secret that merely contains one of them is still redacted whole.
+    """
     pattern = getattr(redact, "_pattern", None)
     if not isinstance(pattern, re.Pattern):
         return redact(text)
     kept = [m.span() for m in _KEEP_RE.finditer(text)]
+    for value in known:
+        start = text.find(value)
+        while value and start >= 0:
+            kept.append((start, start + len(value)))
+            start = text.find(value, start + 1)
 
     def replace(match: re.Match[str]) -> str:
         start, end = match.span()
@@ -166,17 +178,17 @@ _FACT_KEYS = frozenset(
 )
 
 
-def redact_value(redact: Any, value: Any) -> Any:
+def redact_value(redact: Any, value: Any, known: Iterable[str] = ()) -> Any:
     """Redact the strings of a JSON value, never its keys, its structure or its facts."""
     if isinstance(value, str):
-        return redact_text(redact, value)
+        return redact_text(redact, value, known)
     if isinstance(value, dict):
         return {
-            k: v if k in _FACT_KEYS else redact_value(redact, v)
+            k: v if k in _FACT_KEYS else redact_value(redact, v, known)
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [redact_value(redact, v) for v in value]
+        return [redact_value(redact, v, known) for v in value]
     return value
 
 
@@ -184,11 +196,22 @@ class Output(stage1.Output):
     """Stage 1's output, redacting everything it writes: a message can carry an exception's
     text or a field Monte Carlo echoed back, not only the agent's own words."""
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.known: set[str] = set()  # ids the harness created or was given
+
     def print(self, text: str = "") -> None:
-        super().print(redact_text(self.redact, text))
+        super().print(redact_text(self.redact, text, self.known))
 
     def error(self, text: str) -> None:
-        super().error(redact_text(self.redact, text))
+        super().error(redact_text(self.redact, text, self.known))
+
+
+def know(out: Any, *ids: Any) -> None:
+    """Ids the harness created or was given: printed as they are, never redacted."""
+    known = getattr(out, "known", None)
+    if known is not None:
+        known.update(str(i) for i in ids if i)
 
 
 # -- signals -----------------------------------------------------------------------------------
@@ -196,6 +219,10 @@ class Output(stage1.Output):
 # SIGINT, SIGTERM and SIGHUP raise KeyboardInterrupt, which unwinds through the teardown. While
 # the teardown is between steps (or writing the report) they are held, so that a second signal
 # can cut a step short but never skip the steps after it.
+#
+# The hold is switched with plain assignments, never through a call: CPython runs a signal
+# handler only at a call or a backward jump, so no handler can run between an assignment and
+# the try or finally that pairs with it.
 _HOLD = [False]
 
 
@@ -203,16 +230,6 @@ def _terminate(signum: int, frame: Any) -> None:
     if _HOLD[0]:
         return
     raise KeyboardInterrupt
-
-
-@contextlib.contextmanager
-def held_signals(held: bool = True) -> Any:
-    before = _HOLD[0]
-    _HOLD[0] = held
-    try:
-        yield
-    finally:
-        _HOLD[0] = before
 
 
 # -- API ---------------------------------------------------------------------------------------
@@ -266,12 +283,25 @@ class ApiError(Exception):
     """An API call answered an error. Carries the status and the problem code only."""
 
     def __init__(
-        self, what: str, status: int | None, code: str | None = None, reason: str = ""
+        self,
+        what: str,
+        status: int | None,
+        code: str | None = None,
+        reason: str = "",
+        retry_after: float | None = None,
     ):
         detail = f"HTTP {status}" if status else f"no usable answer{reason}"
         super().__init__(f"{what}: {detail}{f' ({code})' if code else ''}")
         self.status = status
         self.code = code
+        self.retry_after = retry_after
+
+    def never_ran(self) -> bool:
+        """Monte Carlo answered that it did not run the request: a 4xx, or a 503 (the API
+        marks its creates safe to retry on 429 and 503). Anything else may have run."""
+        return self.status is not None and (
+            400 <= self.status < 500 or self.status == 503
+        )
 
 
 class Client:
@@ -300,7 +330,9 @@ class Client:
             else:
                 response = mc.http(method, url, headers, body)
         except mc.HttpError as error:
-            raise ApiError(what, error.status, error.code) from None
+            raise ApiError(
+                what, error.status, error.code, retry_after=error.retry_after
+            ) from None
         except mc.BackendError as error:
             raise ApiError(what, None, reason=f" ({error})") from None
         except (urllib.error.URLError, OSError) as error:
@@ -602,7 +634,8 @@ def classify(
         ],
     )
     texts = _texts(run)
-    result.messages = [stage1.one_line(t, mc.MESSAGE_LIMIT) for t in texts]
+    # Cut only when printed, after redaction: a cut first could split a secret.
+    result.messages = [stage1.one_line(t) for t in texts]
     # Only an error is a refusal: a warning quoting the words does not fail a passing run.
     result.refused_integration = refused_integration(_texts(run, ("errors",)))
     if result.refused_integration:
@@ -819,7 +852,9 @@ def run_docker(
     return (
         proc.returncode,
         proc.stdout.decode("utf-8", "replace"),
-        stage1.one_line(lines[-1] if lines else "", 200),
+        # Not cut: the caller's message is redacted when printed, and a cut could split a
+        # secret so that redaction no longer recognises it.
+        stage1.one_line(lines[-1] if lines else ""),
     )
 
 
@@ -861,13 +896,18 @@ class Teardown:
     def run(self) -> list[str]:
         """Run every step. Signals are held between steps, so a second Ctrl-C cuts the
         current step short and never skips the rest. Returns ``self.left``."""
-        with held_signals():
+        before = _HOLD[0]
+        _HOLD[0] = True
+        try:
             while self.steps:
                 what, undo, left_behind = self.steps.pop()
                 problem = None
                 try:
-                    with held_signals(False):
+                    try:
+                        _HOLD[0] = False
                         undo()
+                    finally:
+                        _HOLD[0] = True
                 except KeyboardInterrupt:
                     problem = "interrupted; continuing with the rest"
                 except Exception as error:  # noqa: BLE001 - every step must run
@@ -882,6 +922,8 @@ class Teardown:
                 self._say(self.out.error, f"teardown: {what}: {problem}")
             for item in self.left:
                 self._say(self.out.error, f"LEFT BEHIND: {item}")
+        finally:
+            _HOLD[0] = before
         return self.left
 
     @staticmethod
@@ -1036,9 +1078,12 @@ def test_agent(
             " `montecarlo` or DELETE /api/v2/deployments/<id> (GET /api/v2/deployments"
             " lists it by name), or its slot stays taken",
         )
+        created["deployment_sent"] = name
         try:
-            deployment = client.create_deployment(name)
+            deployment = create_once(lambda: client.create_deployment(name))
         except ApiError as error:
+            if error.never_ran():
+                created["deployment_refused"] = name
             raise SetupError(
                 explain_setup_error(error, creating_deployment=True)
             ) from None
@@ -1047,6 +1092,7 @@ def test_agent(
             raise SetupError("create deployment: the answer has no deployment id")
         created["deployment"] = deployment_id
         context["deployment_id"] = deployment_id
+        know(out, deployment_id)
         out.print(f"created deployment {deployment_id}")
 
         # Registered before the call, as above; found by its deployment if need be.
@@ -1056,9 +1102,12 @@ def test_agent(
             lambda: f"agent token {created.get('token', '(id unknown)')} of deployment"
             f" {deployment_id}",
         )
+        created["token_sent"] = deployment_id
         try:
-            token = client.create_token(deployment_id) or {}
+            token = create_once(lambda: client.create_token(deployment_id)) or {}
         except ApiError as error:
+            if error.never_ran():
+                created["token_refused"] = deployment_id
             raise SetupError(explain_setup_error(error)) from None
         credential_id = str(token.get("id") or "")
         if credential_id:
@@ -1149,7 +1198,38 @@ def test_agent(
         out.error(f"error: {error}")
         context["error"] = str(error)
     finally:
+        _HOLD[0] = True  # set before the call: see Teardown.run
         teardown.run()
+
+
+def create_once(create: Callable[[], Any]) -> Any:
+    """Send a create, again only when Monte Carlo rejected it without running it (429, 503):
+    a retry after any other failure could create a second one."""
+    for attempt in range(CREATE_ATTEMPTS):
+        try:
+            return create()
+        except ApiError as error:
+            if error.status not in (429, 503) or attempt == CREATE_ATTEMPTS - 1:
+                raise
+            wait = error.retry_after
+            mc.sleep(wait if wait is not None else CREATE_RETRY_SECONDS)
+    raise AssertionError("unreachable")
+
+
+def find_late(what: str, lookup: Callable[[], list[str]]) -> list[str]:
+    """Look for what a create without a usable answer made: it can show up a moment after
+    the answer was lost. Nothing found after a few looks is reported, never taken as done.
+    """
+    for attempt in range(LOOKUP_ATTEMPTS):
+        found = lookup()
+        if found:
+            return found
+        if attempt < LOOKUP_ATTEMPTS - 1:
+            mc.sleep(LOOKUP_WAIT_SECONDS)
+    raise SetupError(
+        f"could not confirm that no {what} was created: its create got no usable answer,"
+        f" and none showed up within {LOOKUP_WAIT_SECONDS * (LOOKUP_ATTEMPTS - 1)}s"
+    )
 
 
 def _delete_test_deployment(
@@ -1157,14 +1237,20 @@ def _delete_test_deployment(
 ) -> None:
     if "deployment" in created:
         ids = [created["deployment"]]
-    else:  # the create's answer never arrived or was unusable: look for it by name
-        ids = [
-            str(d.get("id"))
-            for d in client.list_deployments()
-            if d.get("name") == name and UUID_RE.match(str(d.get("id") or ""))
-        ]
+    elif "deployment_sent" not in created or "deployment_refused" in created:
+        return  # never sent, or Monte Carlo did not run it
+    else:  # the create's answer never arrived or was unusable: look for it by its name
+        ids = find_late(
+            f"deployment named {name}",
+            lambda: [
+                str(d.get("id"))
+                for d in client.list_deployments()
+                if d.get("name") == name and UUID_RE.match(str(d.get("id") or ""))
+            ],
+        )
     for deployment_id in ids:
         delete_with_retry(lambda: client.delete_deployment(deployment_id))
+        know(out, deployment_id)
         say(out.print, f"teardown: deleted deployment {deployment_id}")
 
 
@@ -1173,10 +1259,18 @@ def _delete_test_tokens(
 ) -> None:
     if "token" in created:
         ids = [created["token"]]
+    elif "token_sent" not in created or "token_refused" in created:
+        return
     else:
-        ids = [
-            str(t.get("id")) for t in client.list_tokens(deployment_id) if t.get("id")
-        ]
+        ids = find_late(
+            f"agent token for deployment {deployment_id}",
+            lambda: [
+                str(t.get("id"))
+                for t in client.list_tokens(deployment_id)
+                # Checked here too: never another deployment's token.
+                if t.get("id") and str(t.get("deployment_id") or "") == deployment_id
+            ],
+        )
     for credential_id in ids:
         ignore_404(lambda: client.delete_token(credential_id))
 
@@ -1220,6 +1314,7 @@ def register(
         agent_id = str(agent.get("id") or "")
         if not UUID_RE.match(agent_id):
             raise SetupError("register agent: the answer has no agent id")
+        know(out, agent_id)
         out.print(f"registered agent {agent_id}")
         return agent_id
 
@@ -1231,6 +1326,7 @@ def _delete_test_agent(client: Client, out: Any, deployment_id: str) -> None:
             agent_id = str(agent.get("id") or "")
             if UUID_RE.match(agent_id):
                 ignore_404(lambda: client.delete_agent(agent_id))
+                know(out, agent_id)
                 say(out.print, f"teardown: deleted agent {agent_id}")
 
 
@@ -1242,6 +1338,7 @@ def _delete_connections(client: Client, out: Any, deployment_id: str) -> None:
             connection_id = str(connection.get("id") or "")
             if UUID_RE.match(connection_id):
                 ignore_404(lambda: client.delete_connection(connection_id))
+                know(out, connection_id)
                 say(out.print, f"teardown: deleted connection {connection_id}")
 
 
@@ -1256,6 +1353,7 @@ def validate_credentials(
     context.update(
         {"mode": "validate-credentials", "deployment_id": args.deployment_id}
     )
+    know(out, args.deployment_id, args.agent_id)
     if args.dry_run:
         print_plan(
             out,
@@ -1295,6 +1393,7 @@ def validate_connections(
 ) -> None:
     """Switch, then validate: the existing connections of an agent already on the new image."""
     context.update({"mode": "validate-connections", "agent_id": args.agent_id})
+    know(out, args.agent_id, *args.connection_id)
     if client is None:
         print_plan(
             out,
@@ -1317,6 +1416,7 @@ def validate_connections(
         live = False
     context["agent"] = check_agent(client, out, args.agent_id, args.expect, live)
     deployment_id = (context["agent"].get("record") or {}).get("deployment_id")
+    know(out, deployment_id)
     try:
         connections = client.list_connections()
     except ApiError as error:
@@ -1354,6 +1454,7 @@ def validate_connections(
             raise UsageError(
                 f"no connection runs on the agent's deployment {deployment_id}"
             )
+    know(out, *(c.get("id") for c in selected))
     if args.dry_run:
         print_plan(
             out,
@@ -1396,7 +1497,8 @@ def summarize(outcomes: list[Outcome], out: Any) -> dict[str, int]:
         for failed in result.failed_validations:
             out.print(f"  - {failed['name']}: {failed['outcome']}")
         for message in result.messages:
-            out.agent_text(result.name, message)
+            text = redact_text(out.redact, message, getattr(out, "known", ()))
+            out.agent_text(result.name, stage1.one_line(text, mc.MESSAGE_LIMIT))
     counts = {o: sum(r.outcome == o for r in outcomes) for o in OUTCOMES}
     out.print("summary: " + " ".join(f"{k}={v}" for k, v in counts.items()))
     return counts
@@ -1411,7 +1513,9 @@ ROLLBACK = (
 
 def write_json(path: str, data: dict[str, Any], out: Any) -> bool:
     # Redacted too, as a second line of defence: it holds no message, but an error text could.
-    text = json.dumps(redact_value(out.redact, data), indent=2)
+    text = json.dumps(
+        redact_value(out.redact, data, getattr(out, "known", ())), indent=2
+    )
     try:
         Path(path).write_text(text + "\n", encoding="utf-8")
     except OSError as exc:
@@ -1610,17 +1714,17 @@ def run(
                 context["error"] = str(error)
             else:
                 context["error"] = f"the harness failed: {type(error).__name__}"
-            with held_signals():
-                write_json(
-                    args.json_path,
-                    _report(
-                        context,
-                        outcomes,
-                        "interrupted" if interrupted else "fail",
-                        dry_run=args.dry_run,
-                    ),
-                    out,
-                )
+            report = _report(
+                context,
+                outcomes,
+                "interrupted" if interrupted else "fail",
+                dry_run=args.dry_run,
+            )
+            _HOLD[0] = True
+            try:
+                write_json(args.json_path, report, out)
+            finally:
+                _HOLD[0] = False
         raise
     if args.dry_run:
         report = {
