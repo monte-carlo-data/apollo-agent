@@ -242,3 +242,59 @@ class Db2ClientTests(TestCase):
             "",
             "",
         )
+
+    @patch("ibm_db_dbi.Connection")
+    @patch("ibm_db.connect")
+    def test_non_integer_timeout_is_refused(
+        self, mock_ibm_db_connect, mock_dbi_connection
+    ):
+        # A timeout that is not a whole number of seconds must not reach the
+        # connection string, where "1;Security=SSL" would add a keyword.
+        for bad in ("", "14m", "1;Security=SSL", "-1", -1, 1.5, True):
+            for key in ("querytimeout", "query_timeout_in_seconds"):
+                with self.subTest(key=key, value=bad):
+                    mock_ibm_db_connect.reset_mock()
+                    with self.assertRaises(ValueError):
+                        ProxyClientFactory.get_proxy_client(
+                            "db2",
+                            {
+                                "connect_args": {
+                                    "database": "testdb",
+                                    "uid": "testuser",
+                                    "pwd": "fake-password",
+                                    "hostname": "localhost",
+                                    "port": 50000,
+                                    key: bad,
+                                },
+                            },
+                            True,
+                            "AWS",
+                        )
+                    mock_ibm_db_connect.assert_not_called()
+
+    @patch("ibm_db_dbi.Connection")
+    @patch("ibm_db.connect")
+    def test_numeric_string_and_float_timeouts_are_accepted(
+        self, mock_ibm_db_connect, mock_dbi_connection
+    ):
+        mock_ibm_db_connect.return_value = Mock()
+        mock_dbi_connection.return_value = self._mock_connection
+        ProxyClientFactory.get_proxy_client(
+            "db2",
+            {
+                "connect_args": {
+                    "database": "testdb",
+                    "uid": "testuser",
+                    "pwd": "fake-password",
+                    "hostname": "localhost",
+                    "port": 50000,
+                    "querytimeout": "840",
+                    "connect_timeout": 15.0,
+                },
+            },
+            True,
+            "AWS",
+        )
+        connection_string = mock_ibm_db_connect.call_args[0][0]
+        self.assertIn("querytimeout=840", connection_string)
+        self.assertIn("connecttimeout=15;", connection_string + ";")
