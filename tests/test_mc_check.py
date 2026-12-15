@@ -1146,3 +1146,58 @@ def test_problem_code_without_a_body():
     error = urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
     error.fp = None
     assert mc.problem_code(error) is None
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_http_refuses_redirects_so_the_key_stays_home(method):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def _handle(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_GET = do_POST = _handle
+
+        def log_message(self, *args):
+            pass
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Redirect(BaseHTTPRequestHandler):
+        def _handle(self):
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{other.server_address[1]}/elsewhere"
+            )
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _handle
+
+        def log_message(self, *args):
+            pass
+
+    first = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    for server in (first, other):
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
+    try:
+        with pytest.raises(mc.HttpError) as raised:
+            mc.http(
+                method,
+                f"http://127.0.0.1:{first.server_address[1]}/api/v2/x",
+                {"Authorization": "Bearer fake-id:fake-secret"},
+                b"{}" if method == "POST" else None,
+            )
+    finally:
+        first.shutdown()
+        other.shutdown()
+    assert raised.value.status == 302
+    assert seen == []
