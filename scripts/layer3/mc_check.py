@@ -77,10 +77,15 @@ class UsageError(Exception):
 
 
 class HttpError(Exception):
-    def __init__(self, status: int, retry_after: float | None = None):
+    def __init__(
+        self, status: int, retry_after: float | None = None, code: str | None = None
+    ):
         super().__init__(f"HTTP {status}")
         self.status = status
         self.retry_after = retry_after
+        # The API v2 problem code (``deployment_limit_reached``, ``not_entitled``), when the
+        # error body has one; never the body's text.
+        self.code = code
 
 
 class BackendError(Exception):
@@ -109,6 +114,17 @@ def sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The API never redirects. Following one would send the key to wherever it points (even
+    over plain http) and turn a POST into a GET: a 3xx is an HttpError instead."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def http(
     method: str,
     url: str,
@@ -120,12 +136,29 @@ def http(
     OSError for network failures."""
     request = urllib.request.Request(url, data=body, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return Response(
                 response.status, dict(response.headers.items()), response.read()
             )
     except urllib.error.HTTPError as error:
-        raise HttpError(error.code, retry_after(dict(error.headers.items()))) from None
+        raise HttpError(
+            error.code,
+            retry_after(dict(error.headers.items())),
+            problem_code(error),
+        ) from None
+
+
+_PROBLEM_CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
+
+
+def problem_code(error: urllib.error.HTTPError) -> str | None:
+    """The ``code`` of an API v2 problem body (ProblemOut), if it is a plain identifier."""
+    try:
+        body = json.loads(error.read(65536) or b"null")
+    except Exception:  # noqa: BLE001 - no body, a closed one, or not JSON: no code
+        return None
+    code = body.get("code") if isinstance(body, dict) else None
+    return code if isinstance(code, str) and _PROBLEM_CODE.fullmatch(code) else None
 
 
 def retry_after(headers: dict[str, str]) -> float | None:
@@ -476,13 +509,29 @@ def mark_expected(result: Result, expected: Iterable[str]) -> None:
     ]
 
 
-def run_validation(api: Api, connection_id: str, deadline: float) -> dict[str, Any]:
+def run_validation(
+    api: Api,
+    connection_id: str,
+    deadline: float,
+    path: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Start a validation run and poll it until completed; raises BackendError when the
-    API keeps failing or the run is still going at the deadline."""
+    API keeps failing or the run is still going at the deadline.
+
+    By default the run validates the connection. ``path`` (under ``/api/v2/``) and a JSON
+    ``payload`` start another kind of run that answers the same way, such as
+    ``credentials/<type>/validate`` (the customer harness, scripts/harness/)."""
+    headers = api.rest_headers()
+    body = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(payload).encode()
     response = request_with_retry(
         "POST",
-        f"{api.base}/api/v2/connections/{connection_id}/validate",
-        api.rest_headers(),
+        f"{api.base}/api/v2/{path or f'connections/{connection_id}/validate'}",
+        headers,
+        body,
     )
     run = response.json()
     run_id = run.get("id") if isinstance(run, dict) else None

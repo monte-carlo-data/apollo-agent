@@ -19,6 +19,9 @@ It runs two kinds of checks:
 It prints a summary, can write the result as JSON, and exits non-zero when a check fails, so you
 can gate your own pipeline on it.
 
+This is stage 1. [Stage 2](#stage-2-monte-carlos-own-validations) runs Monte Carlo's full
+connection validations against the image, through your Monte Carlo account.
+
 ## Worked example
 
 Build a slim image for Postgres and MySQL from a checkout of the agent version you want, then
@@ -356,9 +359,241 @@ python3 scripts/harness/check_agent_image.py --image my-agent:lambda --target la
 
 ## Limits
 
-The harness raises confidence that the image works; it can't guarantee it. It doesn't run Monte
-Carlo's collection or its full connection validations, which need the agent deployed and
-registered with Monte Carlo. Images must be built for `linux/amd64` (`docker build --platform
+The harness raises confidence that the image works; it can't guarantee it. Stage 1 doesn't run
+Monte Carlo's collection or its full connection validations, which need the agent deployed and
+registered with Monte Carlo: stage 2 (below) does the validations. Images must be built for `linux/amd64` (`docker build --platform
 linux/amd64`); the harness refuses any other platform, since Docker would otherwise fetch the
 `linux/amd64` image of the same name from a registry. On other machines Docker runs them
 emulated, which is slower but works.
+
+## Stage 2: Monte Carlo's own validations
+
+Stage 1 checks the image on its own. Stage 2 runs the connection validations Monte Carlo runs
+when you add a connection, against the image, for every integration you use, in one go:
+`scripts/harness/validate_with_monte_carlo.py`. Monte Carlo sends those validations to a
+registered agent, so stage 2 needs an agent registered in your account, a Monte Carlo API key,
+and an agent that can reach both Monte Carlo and your data sources. It exercises the same path
+as production: Monte Carlo, then the agent, then your data source.
+
+Two ways to run it:
+
+| | Test before the switch | Switch, then validate |
+| --- | --- | --- |
+| How | A temporary test agent runs the image; your credentials are validated on it; the test agent is removed | Your existing agent is moved to the new image; its existing connections are validated |
+| Command | `test-agent` (Generic agent), or `validate-credentials` (a test agent you deployed) | `validate-connections` |
+| Credentials | Supplied again, in a validations file (or as references to your secret store) | None: the connections keep theirs |
+| Risk to production | None: production keeps its image until the test passes | A failure is found after the switch, and means rolling the image back |
+| Needs | A free deployment slot (see limits) | Existing connections |
+
+Test before the switch is the stronger check, and the default for the Generic agent, where the
+test agent is one container on the machine running the harness. For a Lambda, Cloud Run or
+Azure agent, Monte Carlo calls into the agent, so a test agent is a second real deployment in
+your cloud: deploy and register it with your own tooling and use `validate-credentials`, or
+switch your agent to the new image and use `validate-connections`.
+
+### API key
+
+Create an API key in Monte Carlo (Settings, API) for a user who can manage deployments and
+collection agents. The harness reads it from the environment, `MCD_API_ID` and `MCD_API_TOKEN`
+(or the Monte Carlo CLI's `MCD_DEFAULT_API_ID` and `MCD_DEFAULT_API_TOKEN`), or from standard
+input with `--api-key-stdin` (the key id on the first line, its secret on the second). It is
+never taken from an argument, and never printed or written. Calls go to
+`https://api.getmontecarlo.com` (`--api-url` or `MCD_API_BASE` to change it; `https://` only).
+A redirect is refused, not followed, so the key never goes anywhere else. The key is not passed
+to the `docker` command, and `--docker-env` refuses the key's variable names.
+
+### Test before the switch (Generic agent): `test-agent`
+
+```shell
+export MCD_API_ID=... MCD_API_TOKEN=...      # or --api-key-stdin
+export WAREHOUSE_PASSWORD=...
+python3 scripts/harness/validate_with_monte_carlo.py test-agent --image my-agent:generic \
+  --validations validations.json --expect-integrations postgres,mysql --dry-run
+# read the plan, then run it:
+python3 scripts/harness/validate_with_monte_carlo.py test-agent --image my-agent:generic \
+  --validations validations.json --expect-integrations postgres,mysql --yes --json result.json
+```
+
+`--image` is a Generic agent image you built, for `linux/amd64` (the harness refuses another
+platform: Docker would fetch the `linux/amd64` image of the same name instead). The run:
+
+1. creates a deployment for the test agent (it counts against your deployment limit while it
+   exists);
+2. creates an agent token for it, kept in memory only;
+3. starts the image as a local container (`docker create`, then the token file is copied in
+   from the harness's memory with `docker cp` reading standard input, then `docker start`);
+4. registers the agent. Monte Carlo answers "not connected yet" until the agent has connected,
+   so the harness asks again every 20 seconds, up to `--register-timeout` (600 seconds);
+5. reads the agent's record and compares it with `--expect-*` (see below);
+6. validates each set of credentials in the validations file on the test deployment.
+
+Then, **always**, also after a failure, Ctrl-C, `SIGTERM` or a closed terminal (`SIGHUP`), it
+deletes any connection on the test deployment, deletes the deployment's agent, removes the
+container, deletes the token, and deletes the deployment, which frees its slot. Each step is
+set up before the call it undoes, so whatever Monte Carlo created when its answer was lost,
+broken or interrupted is still found: the deployment by its unique `mc-harness-test-...` name,
+the token and the agent by the deployment. The harness looks a few times over about 15 seconds,
+since such a create can show up late; if it still finds nothing, it reports `LEFT BEHIND`
+("could not confirm"), never "done". The deployment and the token are sent again only when
+Monte Carlo answered 429 or 503. A 503 can come from a proxy after the create ran, and names
+are not unique, so after a 503 the teardown deletes every deployment with the run's name and
+every token of its deployment. Any signal that arrives while a teardown step runs (a second Ctrl-C, or the first
+one, such as a CI job's timeout during the teardown of a run that went well) abandons that step
+only: it is reported as `LEFT BEHIND:` and the steps after it still run. A signal between steps,
+or after the teardown until the report is written, is ignored. A step that fails or is
+abandoned is reported as `LEFT BEHIND:` with how to remove it by hand, and the run fails (exit
+1, or 130 if the run had been interrupted before its teardown).
+
+`test-agent` changes your Monte Carlo account, so it needs `--yes`. `--dry-run` prints the
+plan and runs only read-only checks: that the image exists, and how many deployments you have.
+A dry run of `validate-connections` reads the agent's record and the connections, and skips the
+live check, which would reach the running agent.
+
+Options for the container: `--backend-service-url` (the Monte Carlo endpoint the agent connects
+to, if not the default), `--network`, and `--docker-env NAME` (repeatable) to pass an
+environment variable of yours, such as a proxy setting, to the agent by name. The container
+runs with `--log-driver none`; to see an agent that won't connect, run the image by hand.
+The harness sets `PORT=8080` in the container, as the agent's Helm chart does (the image
+binds to `$PORT` and exits without it); `--docker-env PORT` passes yours instead when it
+is set and not empty.
+
+### Test before the switch, on an agent you deployed: `validate-credentials`
+
+```shell
+python3 scripts/harness/validate_with_monte_carlo.py validate-credentials \
+  --deployment-id <test deployment id> --agent-id <test agent id> --validations validations.json
+```
+
+Validates the credentials on that deployment's agent. Nothing is created or deleted; removing
+the test agent and its deployment afterwards is up to you (delete the agent, then the
+deployment, or the deployment's slot stays taken).
+
+### The validations file
+
+One entry per set of credentials, sent to `POST /api/v2/credentials/<credentials_type>/validate`
+with the test deployment's id added (`scripts/harness/validations.example.json`):
+
+```json
+{
+  "validations": [
+    {
+      "name": "warehouse-from-secrets-manager",
+      "credentials_type": "self-hosted/aws",
+      "body": {"connection_type": "postgres", "aws_secret": "monte-carlo/warehouse",
+               "aws_region": "us-east-1"}
+    },
+    {
+      "name": "left-out-on-purpose",
+      "credentials_type": "self-hosted/aws",
+      "expect_refused": true,
+      "body": {"connection_type": "snowflake", "aws_secret": "monte-carlo/snowflake",
+               "aws_region": "us-east-1"}
+    }
+  ]
+}
+```
+
+- `credentials_type`: the credentials path of Monte Carlo's API, such as `snowflake`,
+  `bigquery`, `postgres`, or `self-hosted/aws` for a secret your agent reads from AWS Secrets
+  Manager. `body`: the fields that API takes for those credentials, without `deployment_id`.
+- `test-agent` runs a Generic agent, and Monte Carlo accepts only self-hosted credentials
+  (`self-hosted/aws`, `self-hosted/gcp`, `self-hosted/azure`, `self-hosted/env-var`,
+  `self-hosted/file`) for a Generic agent's deployment, so the example holds only those. A
+  direct type such as `postgres` fails there with "Only self-hosted credentials are supported",
+  and the result says so; direct types work with `validate-credentials` on an agent that
+  takes them.
+- Values follow the rules of the connections file above: `{"$env": NAME}` and
+  `{"$file": PATH}` read a secret, and any value under a key that is not a listed connection
+  setting is treated as a secret. Body values are sent only to Monte Carlo's API, never printed
+  or written.
+- With self-hosted credentials (AWS Secrets Manager, GCP Secret Manager, Azure Key Vault, an
+  environment variable or a file on the agent), the body holds only a reference and the test
+  agent reads the secret itself, so it needs the same access to your secret store as your
+  production agent.
+  For `self-hosted/env-var`, Monte Carlo requires the variable's name to start with `MCD_`
+  (the example's `MCD_MYSQL_CREDENTIALS`); under `test-agent`, pass it to the container with
+  `--docker-env MCD_MYSQL_CREDENTIALS`.
+- `"expect_refused": true` marks an integration you left out on purpose: the image refusing it
+  is then reported as `EXPECTED`, and the image accepting it as `FAIL`.
+  With self-hosted credentials the agent reads the secret before it creates the client that the
+  image refuses, so the secret must be readable for the refusal to show. This path is covered by
+  unit tests only; it has not been run against a live agent.
+
+### Switch, then validate: `validate-connections`
+
+```shell
+python3 scripts/harness/validate_with_monte_carlo.py validate-connections --agent-id <agent id> \
+  --expect-version 1.2.3 --expect-build 456 --expect-integrations postgres,mysql
+```
+
+After you deploy the new image on your agent, this validates every connection on the agent's
+deployment (or only `--connection-id`, repeatable) with the credentials they already have.
+Nothing is created or deleted. A connection Monte Carlo has no checks for (such as S3) is
+reported as `SKIP`. If a connection fails, the harness says so and prints how to
+roll back: redeploy the image the agent ran before with your own tooling, then rebuild with the
+integrations the failed connections use.
+
+### The agent's record, and why it can be stale
+
+Each run reads the agent's record from Monte Carlo (its version, build, and whether it is a
+custom build and with which integrations) and asks the running agent for its version and build
+(`--no-live-check` skips this). Pass `--expect-version`, `--expect-build` and
+`--expect-integrations` (what you built with, or `all`) and the harness warns when either
+differs. Monte Carlo refreshes the stored record some time after an image changes, so a
+mismatch right after a switch can mean the record is stale, and a match is not proof of which
+image is running: these are warnings, never a pass or a fail. Build custom images with a real
+version and build number (see [custom-images.md](custom-images.md)); otherwise Monte Carlo
+refuses the agent's validations as "needs to be upgraded", and the harness says so.
+
+### Output
+
+One line per validated connection or set of credentials, `PASS`, `WARN` (validated, with a
+warning), `FAIL`, `EXPECTED` (an `expect_refused` integration was refused), `SKIP` or `BACKEND`
+(Monte Carlo did not finish the run), with the names of the validations that failed, then a
+summary:
+
+```text
+warehouse (postgres): PASS
+orders (snowflake): FAIL
+  - refused: this image was built without snowflake. Expected if you left snowflake out of MCD_INTEGRATIONS on purpose; otherwise rebuild with it
+  - validate_connection: FAIL
+summary: FAIL=1 PASS=1 EXPECTED=0 WARN=0 SKIP=0 BACKEND=0
+```
+
+An integration left out of the image is refused by the agent with "This agent image was built
+without ..."; the harness reports that as a FAIL that names the integration, or as `EXPECTED`
+with `expect_refused`. The validations' own messages can name hosts, users or databases, so
+they are printed only with `--show-messages`, to stderr, with known secrets redacted
+(best-effort). `--json PATH` writes the outcomes, the agent's record and warnings, and the
+teardown steps; never a key, a token, a credential or a message. The report is written also
+when the run is interrupted (`"result": "interrupted"`) or fails unexpectedly, with the
+teardown steps and anything left behind. Exit status: 0 something was validated, nothing
+failed and every check ran (warnings allowed); 1 a validation failed, a check did not run
+(`BACKEND`: its integration is unvalidated, so run it again), an entry of the
+validations file was skipped by Monte Carlo (`SKIP`), nothing was validated (every run
+`SKIP` or `BACKEND`), Monte Carlo or Docker refused a step of the test agent's setup (such as
+the deployment limit or the plan), or something was left behind; 2 a usage error or a
+read-only pre-check stopped the run before anything was created; 130 interrupted.
+
+### Limits and prerequisites
+
+- **Deployment limit.** An account holds 4 deployments by default. `test-agent` needs one free
+  slot for the length of the run; it counts your deployments first and warns at the limit. If
+  creating the test deployment is refused as over the limit, delete a deployment you don't use
+  or ask Monte Carlo Support to raise the limit.
+- **Plan.** A deployment of your own needs Advanced Networking or Advanced Security, and a
+  Generic agent needs Enterprise. Without them the API refuses with a "not included in plan"
+  error, and the harness says so.
+- **Network.** The test agent must reach Monte Carlo and your data sources, from where it runs.
+  A validation that fails for network reasons says nothing about the image.
+- **One agent per deployment**, which is why `test-agent` always creates its own deployment
+  and never touches yours.
+
+What a PASS proves: Monte Carlo's connection validations for those credentials succeeded
+through an agent running the image, the same path production uses. What it does not prove:
+that collection jobs, monitors or features beyond connection validation work, that the
+running agent is the image you think (see the agent's record above), or anything about
+integrations you did not validate.
+
+From a checkout, `make harness-stage2 HARNESS2_ARGS="test-agent --image ... --dry-run"` runs the
+same command.
