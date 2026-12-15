@@ -1411,3 +1411,77 @@ def test_run_docker_without_docker(tmp_path, monkeypatch):
     code, _, message = harness.run_docker(["version"])
     assert code == 127
     assert "not installed" in message
+
+
+# -- self-review: output errors, structured redaction, dry-run report ---------------------------
+
+
+def test_a_closed_output_does_not_stop_the_teardown(api, docker, tmp_path, monkeypatch):
+    def interrupt(*args, **kwargs):
+        raise KeyboardInterrupt  # SIGHUP: the terminal is gone
+
+    monkeypatch.setattr(mc, "run_validation", interrupt)
+    original = harness.Output.print
+    state = {"closed": False}
+
+    def print_to_a_closed_terminal(self, text=""):
+        if state["closed"] or text.startswith("teardown:"):
+            state["closed"] = True
+            raise BrokenPipeError(32, "Broken pipe")
+        original(self, text)
+
+    monkeypatch.setattr(harness.Output, "print", print_to_a_closed_terminal)
+    run_harness(api, agent_args(tmp_path, "--yes"))
+    assert paths(api, "DELETE") == TEARDOWN_DELETES
+    assert docker.subcommands()[-1] == "rm"
+    report = _report(tmp_path)
+    assert report["left_behind"] == []
+    assert all(step["ok"] for step in report["teardown"])
+
+
+def test_short_secrets_do_not_mangle_ids_outcomes_or_the_json(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [validation("connect")]
+    )
+    argv = agent_args(tmp_path, "--yes")
+    write_validations(
+        tmp_path,
+        [
+            {
+                "name": "warehouse",
+                "credentials_type": "postgres",
+                "body": {
+                    "host": "h",
+                    "password": {"$env": "HEX_PASSWORD"},  # in the deployment's id
+                    "api_secret": {"$env": "WORD_SECRET"},  # an outcome's word
+                },
+            }
+        ],
+    )
+    code, out, err = run_harness(
+        api, argv, extra_env={"HEX_PASSWORD": "8000", "WORD_SECRET": "pass"}
+    )
+    assert code == 0, err
+    assert f"created deployment {DEPLOYMENT}" in out
+    assert "warehouse (postgres): PASS" in out
+    report = _report(tmp_path)  # still valid JSON
+    assert report["deployment_id"] == DEPLOYMENT
+    assert report["result"] == "pass"
+    assert report["results"][0]["outcome"] == "PASS"
+
+
+def test_an_interrupted_dry_run_is_reported_as_a_dry_run(
+    api, docker, tmp_path, monkeypatch
+):
+    def interrupt(self):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(harness.Client, "list_connections", interrupt)
+    code, _, _ = run_harness(
+        api,
+        connections_args("--dry-run", "--json", str(tmp_path / "result.json")),
+    )
+    assert code == 130
+    report = _report(tmp_path)
+    assert report["dry_run"] is True
+    assert report["result"] == "interrupted"
