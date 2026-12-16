@@ -575,6 +575,9 @@ class Outcome:
     notes: list[str] = field(default_factory=list)
     # The validations' own messages: printed only with --show-messages, never written.
     messages: list[str] = field(default_factory=list)
+    # Every validation Monte Carlo ran, in its order: name, description, outcome and how many
+    # errors and warnings it reported. Never their messages.
+    validations: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -586,8 +589,35 @@ class Outcome:
                 {"name": v["name"], "outcome": v["outcome"]}
                 for v in self.failed_validations
             ],
+            "validations": [dict(v) for v in self.validations],
             "notes": self.notes,
         }
+
+
+def _count(value: Any) -> int:
+    return len(value) if isinstance(value, list) else 0
+
+
+def _word(value: Any, default: str) -> str:
+    return stage1.one_line(value, 120) if isinstance(value, str) and value else default
+
+
+def list_validations(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every validation of a run, classified as Layer 3 classifies one (PASS, FAIL, WARN, or
+    SKIP: not run, such as after a failed prerequisite). Names and descriptions are Monte
+    Carlo's own fixed words; the errors and warnings are counted, never copied.
+    """
+    return [
+        {
+            "name": _word(v.get("name"), "?"),
+            "description": _word(v.get("description"), ""),
+            "outcome": mc.classify_validation(v),
+            "errors": _count(v.get("errors")),
+            "warnings": _count(v.get("warnings")),
+        }
+        for v in run.get("validations") or []
+        if isinstance(v, dict)
+    ]
 
 
 def _texts(
@@ -642,6 +672,7 @@ def classify(
             for v in layer3.failed_validations
         ],
     )
+    result.validations = list_validations(run)
     texts = _texts(run)
     # Cut only when printed, after redaction: a cut first could split a secret.
     result.messages = [stage1.one_line(t) for t in texts]
@@ -1551,9 +1582,22 @@ def validate_connections(
 # -- report ------------------------------------------------------------------------------------
 
 
+def print_validations(validations: list[dict[str, Any]], out: Any) -> None:
+    """One line per validation: outcome, name, description, and the number of errors and
+    warnings (their messages only with --show-messages)."""
+    width = max((len(v["name"]) for v in validations), default=0)
+    for v in validations:
+        counts = "".join(
+            f"  {key}={v[key]}" for key in ("errors", "warnings") if v[key]
+        )
+        line = f"    {v['outcome']:<4}  {v['name']:<{width}}  {v['description']}"
+        out.print(line.rstrip() + counts)
+
+
 def summarize(outcomes: list[Outcome], out: Any) -> dict[str, int]:
     for result in outcomes:
         out.print(f"{result.name} ({result.kind}): {result.outcome}")
+        print_validations(result.validations, out)
         for note in result.notes:
             out.print(f"  - {note}")
         for failed in result.failed_validations:
