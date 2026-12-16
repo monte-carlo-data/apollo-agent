@@ -949,10 +949,15 @@ def test_every_validation_is_listed_without_its_messages(api, docker, tmp_path):
         {
             **validation(
                 "validate_list_projects",
-                errors=[{"cause": secret_text}, {"friendly_message": secret_text}],
+                errors=[
+                    {"cause": secret_text},
+                    {"friendly_message": secret_text},
+                    {"resolution": "grant fake-role-sentinel to fake-user-sentinel"},
+                ],
             ),
             "description": "Projects",
             "is_prerequisite": True,
+            "additional_data": {"database": "fake-db-sentinel"},
         },
         {
             "name": "validate_table_metadata",
@@ -972,15 +977,16 @@ def test_every_validation_is_listed_without_its_messages(api, docker, tmp_path):
     assert lines[first + 1 : first + 5] == [
         "    PASS  validate_connection      Connect to database",
         "    WARN  validate_storage_access  Storage bucket  warnings=1",
-        "    FAIL  validate_list_projects   Projects  errors=2",
+        "    FAIL  validate_list_projects   Projects  errors=3",
         "    SKIP  validate_table_metadata  Tables",
     ]
     assert "  - validate_list_projects: FAIL" in lines  # the failure list is unchanged
     assert "summary: " in out
     # The validations' messages stay behind --show-messages, in the output and the report.
-    assert "fake-host" not in out + err
     text = report_path.read_text()
-    assert "fake-host" not in text
+    for sentinel in ("fake-host", "fake-user", "fake-role", "fake-db"):
+        assert sentinel not in out + err
+        assert sentinel not in text
     report = json.loads(text)
     assert report["schema_version"] == 1
     assert report["results"][0]["validations"] == [
@@ -1002,7 +1008,7 @@ def test_every_validation_is_listed_without_its_messages(api, docker, tmp_path):
             "name": "validate_list_projects",
             "description": "Projects",
             "outcome": "FAIL",
-            "errors": 2,
+            "errors": 3,
             "warnings": 0,
         },
         {
@@ -1057,23 +1063,70 @@ def test_a_validation_name_cannot_forge_an_output_line(api, docker, tmp_path):
     code, out, _ = run_harness(api, connections_args())
     assert code == 0
     assert sum(line.startswith("summary:") for line in out.splitlines()) == 1
-    assert "    PASS  connect?summary: FAIL=0  x?y" in out
+    assert "    PASS  connect?summary??FAIL?0  x?y" in out
 
 
-def test_a_validation_with_non_text_fields_prints_placeholders(api, docker, tmp_path):
-    api.connections = [
-        {
-            "id": CONN_PG,
-            "name": "pg",
-            "deployment_id": DEPLOYMENT,
-            "connection_type": "postgres",
-        }
-    ]
-    step = {**validation("x"), "name": {"en": "x"}, "description": ["Tables"]}
+PG_CONNECTION = {
+    "id": CONN_PG,
+    "name": "pg",
+    "deployment_id": DEPLOYMENT,
+    "connection_type": "postgres",
+}
+
+
+def test_a_non_text_name_is_shown_the_same_in_the_listing_and_the_failures(
+    api, docker, tmp_path
+):
+    api.connections = [PG_CONNECTION]
+    step = {
+        **validation("x", errors=[{"cause": "fake"}]),
+        "name": {"en": "x"},
+        "description": ["Tables"],
+    }
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 1
+    lines = out.splitlines()
+    assert "    FAIL  ??en????x??  errors=1" in lines
+    assert "  - ??en????x??: FAIL" in lines
+
+
+def test_a_name_or_description_cannot_fake_the_count_column(api, docker, tmp_path):
+    api.connections = [PG_CONNECTION]
+    step = {**validation("g  errors=9"), "description": "Tables  warnings=9"}
     api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
     code, out, _ = run_harness(api, connections_args())
     assert code == 0
-    assert "    PASS  ?" in out.splitlines()
+    assert "    PASS  g??errors?9  Tables warnings=9" in out.splitlines()
+
+
+def test_a_secret_in_a_description_is_redacted(api, docker, tmp_path):
+    api.connections = [PG_CONNECTION]
+    step = {**validation("connect"), "description": f"uses {API_SECRET}"}
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    report_path = tmp_path / "result.json"
+    code, out, err = run_harness(api, connections_args("--json", str(report_path)))
+    assert code == 0
+    assert API_SECRET not in out + err + report_path.read_text()
+    assert "    PASS  connect  uses " in out
+
+
+@pytest.mark.parametrize("missing", [{}, {"validations": None}])
+def test_a_run_without_validations_lists_none(api, docker, tmp_path, missing):
+    api.connections = [PG_CONNECTION]
+    api.runs[f"connections/{CONN_PG}/validate"] = {
+        "id": "r1",
+        "status": "completed",
+        **missing,
+    }
+    report_path = tmp_path / "result.json"
+    code, out, _ = run_harness(api, connections_args("--json", str(report_path)))
+    assert code == 1
+    lines = out.splitlines()
+    first = lines.index("pg (postgres): FAIL")
+    assert lines[first + 1] == "  - (run): FAIL"
+    report = json.loads(report_path.read_text())
+    assert report["results"][0]["validations"] == []
 
 
 def test_validate_connections_fail_prints_rollback(api, docker, tmp_path):

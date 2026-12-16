@@ -598,19 +598,32 @@ def _count(value: Any) -> int:
     return len(value) if isinstance(value, list) else 0
 
 
-def _word(value: Any, default: str) -> str:
-    return stage1.one_line(value, 120) if isinstance(value, str) and value else default
+_NOT_A_NAME_RE = re.compile(r"[^\w.-]")
+
+
+def validation_name(value: Any) -> str:
+    """A validation's name as the harness prints it, in the listing and in the failures alike:
+    one word (any other character becomes ``?``), so a name cannot fake a column."""
+    return _NOT_A_NAME_RE.sub("?", stage1.one_line(str(value or "?"), 120))
+
+
+def _description(value: Any) -> str:
+    # One line with single spaces: the listing separates its columns with two.
+    if not isinstance(value, str):
+        return ""
+    return " ".join(stage1.one_line(value, 120).split())
 
 
 def list_validations(run: dict[str, Any]) -> list[dict[str, Any]]:
     """Every validation of a run, classified as Layer 3 classifies one (PASS, FAIL, WARN, or
     SKIP: not run, such as after a failed prerequisite). Names and descriptions are Monte
-    Carlo's own fixed words; the errors and warnings are counted, never copied.
+    Carlo's own words (redacted like everything else when printed or written); the errors and
+    warnings are counted, never copied.
     """
     return [
         {
-            "name": _word(v.get("name"), "?"),
-            "description": _word(v.get("description"), ""),
+            "name": validation_name(v.get("name")),
+            "description": _description(v.get("description")),
             "outcome": mc.classify_validation(v),
             "errors": _count(v.get("errors")),
             "warnings": _count(v.get("warnings")),
@@ -668,7 +681,13 @@ def classify(
         kind,
         layer3.outcome,
         [
-            {"name": stage1.one_line(v["name"], 120), "outcome": v["outcome"]}
+            {
+                # "(run)" is Layer 3's own marker for a run with no validations.
+                "name": (
+                    v["name"] if v["name"] == "(run)" else validation_name(v["name"])
+                ),
+                "outcome": v["outcome"],
+            }
             for v in layer3.failed_validations
         ],
     )
