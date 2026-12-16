@@ -22,7 +22,7 @@ gunicorn==27.0.1  # Successive request-smuggling / message-framing fixes: AIKIDO
 jinja2>=3.1.6
 pyjwt>=2.15.0  # CVE-2026-32597, CVE-2026-48526, CVE-2026-102265..102273 (fixed 2.14.0), CVE-2026-101918 (fixed 2.15.0)
 retry2==0.9.5
-urllib3~=2.8  # CVE-2026-44431, CVE-2026-44432, CVE-2026-97687, CVE-2026-97688, CVE-2026-97689
+urllib3~=2.8,>=2.8.1  # CVE-2026-44431, CVE-2026-44432, CVE-2026-97687, CVE-2026-97688, CVE-2026-97689, CVE-2026-141412, CVE-2026-141413, CVE-2026-141414
 typing-extensions==4.16.0  # K2-1344: floor is pydantic>=2.12 (cp314 pydantic-core wheels for the azure image), which needs >=4.14.1
 werkzeug==3.1.9  # CVE-2026-27199, CVE-2026-21860, CVE-2025-66221 (was 3.1.0); CVE-2026-102598 (fix 3.1.9)
 markupsafe>=3.0.0  # lowest release with a cp313 wheel (else pure-python fallback); transitive via flask/jinja2
