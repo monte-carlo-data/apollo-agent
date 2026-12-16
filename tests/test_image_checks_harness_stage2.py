@@ -1111,6 +1111,72 @@ def test_a_secret_in_a_description_is_redacted(api, docker, tmp_path):
     assert "    PASS  connect  uses " in out
 
 
+@pytest.mark.parametrize(
+    "secret, step, hidden, shown",
+    [
+        # Past the 120-character cut: redacted before the cut, so no prefix escapes.
+        (
+            "fake-long-secret-not-real",
+            {
+                "name": "connect",
+                "description": "d" * 105 + " fake-long-secret-not-real",
+            },
+            "fake-long",
+            "    PASS  connect  " + "d" * 105 + " " + harness.stage1.REDACTED,
+        ),
+        # Two spaces in a row: redacted before the description's spaces are collapsed.
+        (
+            "fake  spaced  secret",
+            {"name": "connect", "description": "uses fake  spaced  secret"},
+            "spaced",
+            "    PASS  connect  uses " + harness.stage1.REDACTED,
+        ),
+        # A "/" in a name: redacted whole before the name is made one word.
+        (
+            "fake/slash/secret",
+            {"name": "check-fake/slash/secret", "description": "Tables"},
+            "slash",
+            "    PASS  check-" + harness.stage1.REDACTED + "  Tables",
+        ),
+    ],
+)
+def test_a_secret_is_redacted_before_the_listing_reshapes_it(
+    api, docker, tmp_path, secret, step, hidden, shown
+):
+    # The secret is a credential of the validations file, which may hold any character.
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [{**validation("x"), **step}]
+    )
+    report_path = tmp_path / "result.json"
+    argv = [
+        "validate-credentials",
+        "--deployment-id",
+        DEPLOYMENT,
+        "--validations",
+        str(write_validations(tmp_path)),
+        "--json",
+        str(report_path),
+    ]
+    code, out, err = run_harness(api, argv, extra_env={"WAREHOUSE_PASSWORD": secret})
+    assert code == 0, err
+    assert shown in out.splitlines()
+    assert hidden not in out + err
+    assert hidden not in report_path.read_text()
+
+
+def test_a_validation_named_like_the_run_marker_is_shown_as_in_the_listing(
+    api, docker, tmp_path
+):
+    api.connections = [PG_CONNECTION]
+    step = validation("(run)", errors=[{"cause": "fake"}])
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 1
+    lines = out.splitlines()
+    assert "    FAIL  ?run?  errors=1" in lines
+    assert "  - ?run?: FAIL" in lines
+
+
 @pytest.mark.parametrize("missing", [{}, {"validations": None}])
 def test_a_run_without_validations_lists_none(api, docker, tmp_path, missing):
     api.connections = [PG_CONNECTION]
