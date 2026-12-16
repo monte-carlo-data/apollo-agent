@@ -929,6 +929,136 @@ def test_validate_connections_on_the_agents_deployment(api, docker, tmp_path):
     assert docker.calls == []
 
 
+def test_every_validation_is_listed_without_its_messages(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        }
+    ]
+    secret_text = "could not reach fake-host.example.invalid as fake-user"
+    steps = [
+        {**validation("validate_connection"), "description": "Connect to database"},
+        {
+            **validation("validate_storage_access", warnings=[{"cause": secret_text}]),
+            "description": "Storage bucket",
+        },
+        {
+            **validation(
+                "validate_list_projects",
+                errors=[{"cause": secret_text}, {"friendly_message": secret_text}],
+            ),
+            "description": "Projects",
+            "is_prerequisite": True,
+        },
+        {
+            "name": "validate_table_metadata",
+            "description": "Tables",
+            "status": "skipped",
+            "passed": None,
+            "errors": [],
+            "warnings": [],
+        },
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", steps)
+    report_path = tmp_path / "result.json"
+    code, out, err = run_harness(api, connections_args("--json", str(report_path)))
+    assert code == 1
+    lines = out.splitlines()
+    first = lines.index("pg (postgres): FAIL")  # the outcome line is unchanged
+    assert lines[first + 1 : first + 5] == [
+        "    PASS  validate_connection      Connect to database",
+        "    WARN  validate_storage_access  Storage bucket  warnings=1",
+        "    FAIL  validate_list_projects   Projects  errors=2",
+        "    SKIP  validate_table_metadata  Tables",
+    ]
+    assert "  - validate_list_projects: FAIL" in lines  # the failure list is unchanged
+    assert "summary: " in out
+    # The validations' messages stay behind --show-messages, in the output and the report.
+    assert "fake-host" not in out + err
+    text = report_path.read_text()
+    assert "fake-host" not in text
+    report = json.loads(text)
+    assert report["schema_version"] == 1
+    assert report["results"][0]["validations"] == [
+        {
+            "name": "validate_connection",
+            "description": "Connect to database",
+            "outcome": "PASS",
+            "errors": 0,
+            "warnings": 0,
+        },
+        {
+            "name": "validate_storage_access",
+            "description": "Storage bucket",
+            "outcome": "WARN",
+            "errors": 0,
+            "warnings": 1,
+        },
+        {
+            "name": "validate_list_projects",
+            "description": "Projects",
+            "outcome": "FAIL",
+            "errors": 2,
+            "warnings": 0,
+        },
+        {
+            "name": "validate_table_metadata",
+            "description": "Tables",
+            "outcome": "SKIP",
+            "errors": 0,
+            "warnings": 0,
+        },
+    ]
+
+
+def test_validations_are_listed_for_credentials_too(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [{**validation("validate_connection"), "description": "Connect"}]
+    )
+    code, out, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    lines = out.splitlines()
+    first = lines.index("warehouse (postgres): PASS")
+    assert lines[first + 1] == "    PASS  validate_connection  Connect"
+    report = json.loads((tmp_path / "result.json").read_text())
+    assert report["results"][0]["validations"][0]["outcome"] == "PASS"
+
+
+def test_a_check_that_never_ran_lists_no_validations(api, docker, tmp_path):
+    api.connections = [
+        {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"}
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = 404
+    report_path = tmp_path / "result.json"
+    run_harness(
+        api, connections_args("--connection-id", CONN_PG, "--json", str(report_path))
+    )
+    report = json.loads(report_path.read_text())
+    assert report["results"][0]["validations"] == []
+
+
+def test_a_validation_name_cannot_forge_an_output_line(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        }
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1",
+        [{**validation("connect\nsummary: FAIL=0"), "description": "x\ny"}],
+    )
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 0
+    assert sum(line.startswith("summary:") for line in out.splitlines()) == 1
+    assert "    PASS  connect?summary: FAIL=0  x?y" in out
+
+
 def test_validate_connections_fail_prints_rollback(api, docker, tmp_path):
     api.connections = [
         {
@@ -971,6 +1101,7 @@ def test_validate_connections_dry_run_validates_nothing(api, docker, tmp_path):
     assert f"POST /api/v2/connections/{CONN_PG}/validate" in out
     assert mutating(api) == []  # no live check either: it reaches the running agent
     assert "dry run: no live check" in out
+    assert "    PASS" not in out  # nothing ran, so no validation is listed
 
 
 def test_upgrade_gate_is_explained(api, docker, tmp_path):
