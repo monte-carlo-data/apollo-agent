@@ -650,12 +650,11 @@ def list_validations(run: dict[str, Any]) -> list[dict[str, Any]]:
     """
     return [
         {
-            # Whole, as Layer 3 names a failed one: shown_name makes it printable.
-            "name": stage1.one_line(str(v.get("name") or "?")),
+            # Raw, as Layer 3 names a failed one: shown_name makes it printable, after
+            # redaction (made printable first, a secret would no longer match).
+            "name": str(v.get("name") or "?"),
             "description": (
-                stage1.one_line(v["description"])
-                if isinstance(v.get("description"), str)
-                else ""
+                v["description"] if isinstance(v.get("description"), str) else ""
             ),
             "outcome": mc.classify_validation(v),
             "errors": _count(v.get("errors")),
@@ -713,16 +712,16 @@ def classify(
         name,
         kind,
         layer3.outcome,
-        # Whole: shown_failures makes the names printable, after redaction.
+        # Raw: shown_failures makes the names printable, after redaction.
         [
-            {"name": stage1.one_line(v["name"]), "outcome": v["outcome"]}
+            {"name": v["name"], "outcome": v["outcome"]}
             for v in layer3.failed_validations
         ],
     )
     result.validations = list_validations(run)
     texts = _texts(run)
-    # Cut only when printed, after redaction: a cut first could split a secret.
-    result.messages = [stage1.one_line(t) for t in texts]
+    # Raw: made one line and cut only when printed, after redaction (summarize).
+    result.messages = texts
     # Only an error is a refusal: a warning quoting the words does not fail a passing run.
     result.refused_integration = refused_integration(_texts(run, ("errors",)))
     if result.refused_integration:

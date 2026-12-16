@@ -1063,7 +1063,7 @@ def test_a_validation_name_cannot_forge_an_output_line(api, docker, tmp_path):
     code, out, _ = run_harness(api, connections_args())
     assert code == 0
     assert sum(line.startswith("summary:") for line in out.splitlines()) == 1
-    assert "    PASS  connect?summary??FAIL?0  x?y" in out
+    assert "    PASS  connect?summary??FAIL?0  x y" in out
 
 
 PG_CONNECTION = {
@@ -1162,6 +1162,50 @@ def test_a_secret_is_redacted_before_the_listing_reshapes_it(
     assert shown in out.splitlines()
     assert hidden not in out + err
     assert hidden not in report_path.read_text()
+
+
+@pytest.mark.parametrize(
+    "secret, hidden",
+    [
+        ("fake\tTabbed\tvalue", "Tabbed"),
+        ("fake\x01Ctrlx\x01value", "Ctrlx"),
+        ("fake\u00a0Nbspx\u00a0value", "Nbspx"),
+        ("fakeline1\nzq\nfakeline3", "zq"),
+    ],
+)
+def test_a_secret_with_control_characters_is_redacted_whole(
+    api, docker, tmp_path, secret, hidden
+):
+    # Redacted before anything is made printable: a tab, a control character or a line
+    # break turned into "?" or a space first would no longer match the secret.
+    step = {
+        **validation("c-" + secret, errors=[{"cause": "uses " + secret}]),
+        "description": "uses " + secret,
+    }
+    api.runs["credentials/postgres/validate"] = run_payload("r1", [step])
+    report_path = tmp_path / "result.json"
+    argv = [
+        "validate-credentials",
+        "--deployment-id",
+        DEPLOYMENT,
+        "--validations",
+        str(write_validations(tmp_path)),
+        "--show-messages",
+        "--json",
+        str(report_path),
+    ]
+    code, out, err = run_harness(api, argv, extra_env={"WAREHOUSE_PASSWORD": secret})
+    assert code == 1, err
+    redacted = harness.stage1.REDACTED
+    lines = out.splitlines()
+    assert f"    FAIL  c-{redacted}  uses {redacted}  errors=1" in lines
+    assert f"  - c-{redacted}: FAIL" in lines
+    report = report_path.read_text()
+    assert hidden not in out + err + report
+    listed = json.loads(report)["results"][0]
+    assert listed["validations"][0]["name"] == f"c-{redacted}"
+    assert listed["validations"][0]["description"] == f"uses {redacted}"
+    assert listed["failed_validations"][0]["name"] == f"c-{redacted}"
 
 
 def test_a_validation_named_like_the_run_marker_is_shown_as_in_the_listing(
