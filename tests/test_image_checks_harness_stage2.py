@@ -7,6 +7,7 @@ docker CLI. Every key, token and password here is obviously fake and built at ru
 import importlib.util
 import io
 import json
+import re
 import sys
 import tarfile
 import threading
@@ -1059,6 +1060,22 @@ def test_a_validation_name_cannot_forge_an_output_line(api, docker, tmp_path):
     assert "    PASS  connect?summary: FAIL=0  x?y" in out
 
 
+def test_a_validation_with_non_text_fields_prints_placeholders(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        }
+    ]
+    step = {**validation("x"), "name": {"en": "x"}, "description": ["Tables"]}
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 0
+    assert "    PASS  ?" in out.splitlines()
+
+
 def test_validate_connections_fail_prints_rollback(api, docker, tmp_path):
     api.connections = [
         {
@@ -1101,7 +1118,8 @@ def test_validate_connections_dry_run_validates_nothing(api, docker, tmp_path):
     assert f"POST /api/v2/connections/{CONN_PG}/validate" in out
     assert mutating(api) == []  # no live check either: it reaches the running agent
     assert "dry run: no live check" in out
-    assert "    PASS" not in out  # nothing ran, so no validation is listed
+    # Nothing ran, so no validation is listed.
+    assert not re.search(r"^    (PASS|WARN|FAIL|SKIP)  ", out, re.MULTILINE)
 
 
 def test_upgrade_gate_is_explained(api, docker, tmp_path):

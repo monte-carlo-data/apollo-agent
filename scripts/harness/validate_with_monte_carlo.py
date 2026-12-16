@@ -598,6 +598,10 @@ def _count(value: Any) -> int:
     return len(value) if isinstance(value, list) else 0
 
 
+def _word(value: Any, default: str) -> str:
+    return stage1.one_line(value, 120) if isinstance(value, str) and value else default
+
+
 def list_validations(run: dict[str, Any]) -> list[dict[str, Any]]:
     """Every validation of a run, classified as Layer 3 classifies one (PASS, FAIL, WARN, or
     SKIP: not run, such as after a failed prerequisite). Names and descriptions are Monte
@@ -605,8 +609,8 @@ def list_validations(run: dict[str, Any]) -> list[dict[str, Any]]:
     """
     return [
         {
-            "name": stage1.one_line(v.get("name") or "?", 120),
-            "description": stage1.one_line(v.get("description") or "", 120),
+            "name": _word(v.get("name"), "?"),
+            "description": _word(v.get("description"), ""),
             "outcome": mc.classify_validation(v),
             "errors": _count(v.get("errors")),
             "warnings": _count(v.get("warnings")),
