@@ -1,8 +1,8 @@
 # Custom ETL Connectors
 
 Runtime-loaded ETL connectors baked into the Docker image at `/opt/custom-etl-connectors`.
-Each connector provides a `manifest.json` and a `connector.py` (implementing a `Connector`
-class that inherits from `BaseEtlConnector`).
+Each connector provides a `manifest.json` and a `connector.py` (implementing a standalone
+`Connector` class; no base class is required).
 
 ## Key modules
 
@@ -39,7 +39,7 @@ checks this before falling through to any custom connector path.
 ```
 /opt/custom-etl-connectors/<name>/
 ├── manifest.json        # connection_type, name, terminology, icon_url, credentials_schema (optional)
-└── connector.py         # Connector(BaseEtlConnector) class
+└── connector.py         # standalone Connector class
 ```
 
 ## Manifest format
@@ -84,14 +84,15 @@ The `connector.py` module must define a `Connector` class with:
 - `setup_connection()` — establish connection using credentials
 - `close_connection()` — clean up resources
 - `fetch_metadata(limit, offset)` → `List[EtlAsset]`
-- `fetch_run_details(run_ids, window_start, window_end, limit, offset)` → `List[EtlRunEvent]` — `window_start`/`window_end` are the pinned collection window (tz-aware `datetime`s; the proxy parses them from the ISO-8601 UTC wire strings) the connector filters against, `window_start <= t < window_end` (YET-1690)
+- `fetch_run_details(run_ids, window_start, window_end, limit, offset)` → list of `EtlRunEvent`-shaped
+  dicts (the proxy reads and writes runs as dicts when filtering by job or mapping statuses) — `window_start`/`window_end` are the pinned collection window (tz-aware `datetime`s; the proxy parses them from the ISO-8601 UTC wire strings) the connector filters against, `window_start <= t < window_end` (YET-1690)
 
 ## How it differs from custom (warehouse) connectors
 
 | Aspect | Custom connectors | Custom ETL connectors |
 |--------|------------------|-----------------------|
 | Base path | `/opt/custom-connectors` | `/opt/custom-etl-connectors` |
-| Connector class | `BaseConnector` | `Connector(BaseEtlConnector)` |
+| Connector class | `BaseConnector` | `Connector` (standalone) |
 | Templates | Jinja2 `.j2` SQL templates | None (code-only) |
 | Methods | SQL-oriented (fetch_tables, etc.) | ETL-oriented (fetch_metadata, runs) |
 | Type prefix | `custom-connector-<hash>` | `custom-etl-connector-<hash>` |

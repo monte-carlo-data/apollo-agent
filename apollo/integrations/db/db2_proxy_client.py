@@ -7,8 +7,21 @@ import ibm_db_dbi
 from apollo.integrations.db.base_db_proxy_client import BaseDbProxyClient, SslOptions
 
 _ATTR_CONNECT_ARGS = "connect_args"
+_TIMEOUT_KEYS = ("querytimeout", "connecttimeout")
 
 logger = logging.getLogger(__name__)
+
+
+def _whole_seconds(key: str, value: Any) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    if isinstance(value, float) and value.is_integer() and value >= 0:
+        return int(value)
+    if isinstance(value, str) and value.isascii() and value.isdigit():
+        return int(value)
+    raise ValueError(
+        f"DB2 {key} must be a whole number of seconds, got {type(value).__name__}"
+    )
 
 
 class Db2ProxyClient(BaseDbProxyClient):
@@ -43,6 +56,12 @@ class Db2ProxyClient(BaseDbProxyClient):
             connect_args["SSLServerCertificate"] = cert_file
 
             logger.info("DB2 SSL configured")
+
+        # Timeouts go into the connection string as is, so only whole seconds
+        # are allowed: "1;Security=SSL" would otherwise add a keyword.
+        for key in _TIMEOUT_KEYS:
+            if key in connect_args:
+                connect_args[key] = _whole_seconds(key, connect_args[key])
 
         # Build connection string from dictionary parameters
         connection_string = ";".join(
