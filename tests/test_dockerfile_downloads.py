@@ -7,6 +7,8 @@ Three properties, read from the Dockerfile text:
    file's first use, and the check's failure is not swallowed with `|| true`.
 2. Each `*_SHA256` build argument has exactly one default, of 64 hex characters.
 3. `curl`/`wget` only reach the hosts in ALLOWED_HOSTS, and nothing is added with `ADD <url>`.
+4. Every `curl` that writes a file retries (`--retry N --retry-all-errors`): a connection
+   reset on a download host fails the whole image build otherwise.
 
 It catches the realistic regression, a download added or changed without its checksum, and
 tolerates formatting (line wrapping, `-c` or `--check`, flag order, whitespace). It is a text
@@ -225,3 +227,48 @@ def test_rules_accept(text: str):
 )
 def test_rules_reject(text: str):
     assert dockerfile_problems(text), text
+
+
+def retry_problems(text: str) -> list[str]:
+    """Why a curl that writes a file breaks property 4 (empty when none does)."""
+    problems = []
+    for instruction in instructions(text):
+        if not instruction.startswith("RUN "):
+            continue
+        for download in DOWNLOAD.finditer(instruction):
+            tool, args = download.group(1), download.group(2)
+            if tool != "curl" or not OUTPUT["curl"].search(args):
+                continue
+            flags = args.split()
+            retries = re.search(r"(?:^|\s)--retry\s+([1-9]\d*)(?:\s|$)", args)
+            if not retries or "--retry-all-errors" not in flags:
+                problems.append(f"curl {args.strip()}: no --retry N --retry-all-errors")
+    return problems
+
+
+def test_dockerfile_downloads_retry():
+    assert retry_problems(DOCKERFILE.read_text()) == []
+
+
+@pytest.mark.parametrize(
+    "run, ok",
+    [
+        (
+            "RUN curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /x ${U}/x",
+            True,
+        ),
+        ("RUN curl --retry-all-errors -fsSL --retry 3 -o /x ${U}/x", True),
+        ("RUN curl -fsSLo /x ${U}/x", False),
+        ("RUN curl -fsSL --retry 5 -o /x ${U}/x", False),
+        ("RUN curl -fsSL --retry-all-errors -o /x ${U}/x", False),
+        ("RUN curl -fsSL --retry 0 --retry-all-errors -o /x ${U}/x", False),
+        ("RUN true && curl -fsSLo /x ${U}/x && false", False),
+        # No output file: repository config piped to apt/dnf, not covered.
+        (
+            "RUN curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg",
+            True,
+        ),
+    ],
+)
+def test_retry_rule(run: str, ok: bool):
+    assert (retry_problems(run + "\n") == []) is ok

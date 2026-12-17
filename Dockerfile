@@ -54,9 +54,9 @@ RUN dnf install -y binutils \
          --strip-debug --no-header-files --no-man-pages --output /opt/oracle-pki/jre \
     && mkdir -p /opt/oracle-pki/lib \
     && M=https://repo1.maven.org/maven2/com/oracle/database/security \
-    && curl -fsSLo /opt/oracle-pki/lib/oraclepki.jar $M/oraclepki/${ORACLE_PKI_VERSION}/oraclepki-${ORACLE_PKI_VERSION}.jar \
-    && curl -fsSLo /opt/oracle-pki/lib/osdt_core.jar $M/osdt_core/${ORACLE_OSDT_VERSION}/osdt_core-${ORACLE_OSDT_VERSION}.jar \
-    && curl -fsSLo /opt/oracle-pki/lib/osdt_cert.jar $M/osdt_cert/${ORACLE_OSDT_VERSION}/osdt_cert-${ORACLE_OSDT_VERSION}.jar \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /opt/oracle-pki/lib/oraclepki.jar $M/oraclepki/${ORACLE_PKI_VERSION}/oraclepki-${ORACLE_PKI_VERSION}.jar \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /opt/oracle-pki/lib/osdt_core.jar $M/osdt_core/${ORACLE_OSDT_VERSION}/osdt_core-${ORACLE_OSDT_VERSION}.jar \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /opt/oracle-pki/lib/osdt_cert.jar $M/osdt_cert/${ORACLE_OSDT_VERSION}/osdt_cert-${ORACLE_OSDT_VERSION}.jar \
     && (cd /opt/oracle-pki/lib && printf '%s  %s\n' \
           "${ORACLE_PKI_SHA256}" oraclepki.jar \
           "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar \
@@ -176,7 +176,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
     && if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
-    && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
@@ -474,7 +474,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
     if grep -qx oracle-instant-client /tmp/build/system-packages; then \
     dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
-    && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
@@ -632,7 +632,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
     && if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
-    && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
