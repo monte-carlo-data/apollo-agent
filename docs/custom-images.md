@@ -338,8 +338,8 @@ and require registering it again, and while it is on they ignore later changes t
 
 ### AWS Lambda
 
-These steps create a new agent. To switch an existing agent to a custom image, skip steps 3
-and 5: keep its deployment and its current `external_id` (Terraform) or `ExternalId`
+These steps create a new agent. To switch an existing agent to a custom image, skip steps 3, 5
+and 6: keep its deployment and its current `external_id` (Terraform) or `ExternalId`
 (CloudFormation) value, blank if it has none, and change the image and the remote-upgrade
 setting. With Terraform, if `remote_upgradable` was `true`, the module notes that changing it
 can replace the agent, and you then register it again (step 5).
@@ -375,7 +375,7 @@ can replace the agent, and you then register it again (step 5).
      --image-ids imageTag=<version>-custom --query 'imageDetails[0].imageDigest' --output text
    ```
 
-3. Provision the agent in Monte Carlo to get its External ID, as in step 1 of the
+3. **New agent only.** Provision the agent in Monte Carlo to get its External ID, as in step 1 of the
    [AWS deployment page](https://docs.getmontecarlo.com/docs/create-and-register-an-aws-agent).
 
 4. Deploy with your image, pinned by digest, the External ID, and remote upgrades off. Both
@@ -402,13 +402,21 @@ can replace the agent, and you then register it again (step 5).
      `*`), `ExternalId` = the External ID, and `EnableRemoteUpdates` = `False`. Create the stack
      in the region of the ECR repository from step 2.
 
-5. Complete the registration as on the AWS deployment page, with the Lambda function ARN and
+5. **New agent only** (or an existing agent that Terraform replaced, see above). Complete the
+   registration as on the AWS deployment page, with the Lambda function ARN and
    the invoker role ARN (Terraform outputs `mcd_agent_function_arn` and
    `mcd_agent_invoker_role_arn`; CloudFormation outputs `FunctionArn` and
    `InvocationRoleArn`). The first registration attempt can time out while the new function
    starts; try again.
 
-6. Confirm. Monte Carlo shows the agent as a custom build, with its integrations. To check the
+6. **New agent only.** Add the integrations (connections) the agent should serve. Once the
+   agent is registered, integrations you add on its deployment use it, and you add them as you
+   normally would (see the end of
+   [Complete Registration](https://docs.getmontecarlo.com/docs/create-and-register-an-aws-agent#3-complete-registration)
+   on the AWS deployment page). Add only integrations the image was built with: the agent
+   answers any other with `IntegrationNotAvailableError`.
+
+7. Confirm. Monte Carlo shows the agent as a custom build, with its integrations. To check the
    agent's record and its live version against what you built, run the
    [stage 2 harness](image-harness.md#switch-then-validate-validate-connections) with the
    **Agent UUID** from the agent's deployment page in Monte Carlo. It needs a Monte Carlo API
@@ -423,7 +431,7 @@ can replace the agent, and you then register it again (step 5).
    It prints the agent record stored by Monte Carlo (version, build, custom build,
    integrations; it can lag behind a new image) and the live check (version and build from the
    running agent), with a `warning:` line for each mismatch with what you expect. That is the
-   confirmation. On a new agent with no connections, it then ends with an `error:` line,
+   confirmation. On an agent with no connections yet, it then ends with an `error:` line,
    `no connection runs on the agent's deployment <id>`, and exit status 2, so don't use it as a
    CI gate until the agent has connections. Run it again after you add them to validate them.
 
