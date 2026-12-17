@@ -569,7 +569,9 @@ orders (snowflake): FAIL
 summary: FAIL=1 PASS=1 EXPECTED=0 WARN=0 SKIP=0 BACKEND=0
 ```
 
-The validation names and descriptions are Monte Carlo's own, the same for every account; the
+The validation names and descriptions come from Monte Carlo, not from your data source, and
+are redacted like the rest of the output. A name is then shown as one word (any character
+other than a letter, digit, `_`, `.` or `-` becomes `?`) and a description as one line; the
 errors and warnings are only counted here.
 
 An integration left out of the image is refused by the agent with "This agent image was built
