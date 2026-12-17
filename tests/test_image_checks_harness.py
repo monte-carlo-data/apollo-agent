@@ -1308,3 +1308,227 @@ def test_ok_true_passes(tmp_path):
     proc, data = _health_run(tmp_path, result={"ok": True})
     [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
     assert conn["status"] == "pass", proc.stdout
+
+
+# -- the egress (Generic) agent image ----------------------------------------------------------
+
+IN_CONTAINER = ROOT / "scripts" / "harness" / "in_container.py"
+
+
+def _egress_run(tmp_path: Path, *args: str, mode: str = "egress"):
+    proc, calls = run_harness(
+        tmp_path,
+        "--image",
+        "my-agent:egress",
+        "--target",
+        "egress",
+        "--json",
+        "r.json",
+        *args,
+        mode=mode,
+    )
+    data = json.loads((tmp_path / "r.json").read_text())
+    return proc, calls, {c["id"]: c for c in data["checks"]}
+
+
+def test_egress_image_runs_every_check_with_its_own_layout(tmp_path):
+    connections = write_connections(
+        tmp_path.parent / f"{tmp_path.name}-c.json", [pg_entry({"$env": "PG_PASSWORD"})]
+    )
+    proc, calls, checks = _egress_run(
+        tmp_path, "--integrations", "postgres", "--connections", str(connections)
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr  # the fake agent rejects it
+    for check_id in ("image.selection", "image.imports", "image.ldd", "image.health"):
+        assert checks[check_id]["status"] == "pass", proc.stdout
+    assert checks["agent.health"]["status"] == "pass"
+    # read from health's "parameters": the egress service has no MCD_INTEGRATIONS in "env"
+    assert checks["agent.selection"]["status"] == "pass", proc.stdout
+    assert checks["agent.selection"]["integrations"] == ["postgres"]
+    assert checks["agent.refusal"]["status"] == "pass"
+    assert checks["connection.orders"]["status"] == "fail"
+    assert SECRET not in proc.stdout + proc.stderr
+
+    package_root = "/app/.venv/lib/python3.13/site-packages"
+    layout = next(c for c in calls if c[-1] == "layout")
+    assert layout[layout.index("--network") + 1] == "none"
+    assert layout[layout.index("--entrypoint") + 1] == harness.EGRESS_PYTHON
+    # check_image.py's probes read the marker from the installed package, with the selection
+    # the egress entry point takes from it at start-up
+    probes = [c for c in calls if c[0] == "run" and "-d" not in c and c[-1] != "layout"]
+    assert probes
+    for probe in probes:
+        assert probe[probe.index("-w") + 1] == package_root
+        assert "PYTHONPATH=/app" in probe
+        assert "MCD_INTEGRATIONS=postgres" in probe
+    # the image's own command answers health: nothing follows the image name
+    health = next(c for c in calls if c[0] == "run" and "-d" in c and c[-1] != "serve")
+    assert health[-1] == "my-agent:egress"
+    serve = next(c for c in calls if c[-1] == "serve")
+    assert f"{harness.AGENT_ENV}=egress" in serve
+    assert serve[serve.index("-w") + 1] == "/app"
+    assert serve[serve.index("--entrypoint") + 1] == harness.EGRESS_PYTHON
+
+
+def test_egress_selection_mismatch_fails(tmp_path):
+    proc, _, checks = _egress_run(tmp_path, "--integrations", "mysql")
+    assert proc.returncode == 1
+    assert checks["agent.selection"]["status"] == "fail"
+    assert "expected MCD_INTEGRATIONS=mysql, the image serves postgres" in proc.stdout
+
+
+def test_egress_image_without_the_agent_package_fails_image_checks_only(tmp_path):
+    proc, calls, checks = _egress_run(tmp_path, mode="egress-no-package")
+    assert proc.returncode == 1
+    assert checks["image"]["status"] == "fail"
+    assert "could not find the agent package" in checks["image"]["summary"]
+    assert "is it an egress agent image?" in checks["image"]["summary"]
+    assert not any(k.startswith("image.") for k in checks)
+    assert checks["agent.health"]["status"] == "pass"  # the agent checks still run
+
+
+def test_skip_image_checks_skips_the_egress_layout_probe(tmp_path):
+    proc, calls, checks = _egress_run(tmp_path, "--skip-image-checks")
+    assert proc.returncode == 0, proc.stdout
+    assert checks["image"]["status"] == "skip"
+    assert not any(c[-1] == "layout" for c in calls)
+
+
+def test_egress_image_checked_as_another_target_says_to_use_egress(tmp_path):
+    proc, _ = run_harness(
+        tmp_path,
+        "--image",
+        "x",
+        "--target",
+        "generic",
+        "--skip-image-checks",
+        mode="no-entry-point",
+    )
+    assert proc.returncode == 1
+    assert "check it with --target egress" in proc.stdout
+    assert (
+        "agent log" not in proc.stdout + proc.stderr
+    )  # the log is shown on request only
+
+
+def test_other_targets_do_not_select_the_egress_service(tmp_path):
+    proc, calls = run_harness(tmp_path, "--image", "x", "--target", "generic")
+    assert proc.returncode == 0, proc.stdout
+    serve = next(c for c in calls if c[-1] == "serve")
+    assert not any(a.startswith(harness.AGENT_ENV) for a in serve)
+    assert not any(c[-1] == "layout" for c in calls)
+
+
+def _in_container(monkeypatch, tmp_path):
+    """in_container.py loaded on the host, with stand-ins for the egress image's modules."""
+    import types
+
+    calls: dict = {}
+
+    class FakeService:
+        def __init__(self, config_manager, logging_utils):
+            calls["built"] = True
+
+        def health_information(self, trace_id=None):
+            return {"version": "0.0.0-test", "parameters": {}}
+
+        def _internal_execute_agent_operation(self, event):
+            calls["event"] = event
+            if event["path"].endswith("/boom/x"):
+                raise RuntimeError("boom")
+            return {"__mcd_result__": {"ok": True}}
+
+        def _result_for_exception(self, exc):
+            return {"__mcd_error__": str(exc)}
+
+    modules = {
+        "apollo.agent.logging_utils": {"LoggingUtils": lambda: None},
+        "apollo.common": {},
+        "apollo.common.agent": {},
+        "apollo.common.agent.serde": {
+            "decode_dictionary": lambda d: {**d, "decoded": 1}
+        },
+        "apollo.egress": {},
+        "apollo.egress.agent": {},
+        "apollo.egress.agent.config": {},
+        "apollo.egress.agent.config.config_manager": {
+            "ConfigurationManager": lambda persistence: None
+        },
+        "apollo.egress.agent.config.local_config": {"LocalConfig": lambda prefix: None},
+        "hermes": {},
+        "hermes.agent": {},
+        "hermes.agent.custom_build": {
+            "apply_custom_build_selection": lambda: calls.setdefault("selection", True)
+        },
+        "hermes.agent.service": {},
+        "hermes.agent.service.on_prem_service": {"OnPremService": FakeService},
+    }
+    for name, attrs in modules.items():
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.delenv("MCD_IN_PROCESS_LOGS_ENABLED", raising=False)
+    spec = importlib.util.spec_from_file_location("harness_in_container", IN_CONTAINER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, calls
+
+
+def _call(app, method: str, path: str, body: dict | None = None):
+    data = json.dumps(body).encode() if body is not None else b""
+    started = {}
+
+    def start_response(status, headers):
+        started["status"] = status
+
+    environ = {
+        "REQUEST_METHOD": method,
+        "PATH_INFO": path,
+        "CONTENT_LENGTH": str(len(data)),
+        "wsgi.input": io.BytesIO(data),
+    }
+    body = json.loads(b"".join(app(environ, start_response)))
+    return body, started["status"]
+
+
+def test_egress_app_answers_as_the_egress_service(monkeypatch, tmp_path):
+    module, calls = _in_container(monkeypatch, tmp_path)
+    app = module.egress_app()
+    assert calls["selection"] and calls["built"]
+    # log shipping to Monte Carlo is off: the service is built, never started
+    assert os.environ["MCD_IN_PROCESS_LOGS_ENABLED"] == "false"
+
+    body, status = _call(app, "GET", "/api/v1/test/health")
+    assert status.startswith("200") and body["version"] == "0.0.0-test"
+
+    request = {
+        "credentials": {"connect_args": {"password": "fake"}},
+        "operation": {"x": 1},
+    }
+    body, status = _call(app, "POST", "/api/v1/agent/execute/postgres/x", request)
+    assert status.startswith("200") and body == {"__mcd_result__": {"ok": True}}
+    assert calls["event"] == {
+        "path": "/api/v1/agent/execute/postgres/x",
+        "credentials": request["credentials"],
+        "operation": request["operation"],
+        "decoded": 1,
+    }
+
+    body, status = _call(app, "POST", "/api/v1/agent/execute/boom/x", {})
+    assert status.startswith("200") and body == {"__mcd_error__": "boom"}
+
+    body, status = _call(app, "GET", "/api/v1/agent/execute/postgres/x")
+    assert status.startswith("404")
+
+
+def test_layout_and_manifest_are_found_in_the_installed_package(monkeypatch, tmp_path):
+    module, _ = _in_container(monkeypatch, tmp_path)
+    monkeypatch.chdir(tmp_path)  # a workdir without the agent, as in the egress image
+    found = module.layout()
+    assert found["package_root"] == str(ROOT)
+    assert found["marker"] is None
+    assert module._installed(module.MANIFEST_PATH) == str(
+        ROOT / "apollo" / "integrations" / "integrations.toml"
+    )
+    assert module.info()["integrations"]

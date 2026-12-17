@@ -25,11 +25,15 @@ connection validations against the image, through your Monte Carlo account.
 ## Worked example
 
 Build a slim image for Postgres and MySQL from a checkout of the agent version you want, then
-check it:
+check it. A selection needs the cloud the agent runs on (`MCD_CLOUD`, for the `generic` target)
+and the release's version and build number ([custom-images.md](custom-images.md) says where to
+find them):
 
 ```shell
 docker build --platform linux/amd64 --target generic \
-  --build-arg MCD_INTEGRATIONS=postgres,mysql -t my-agent:generic .
+  --build-arg MCD_INTEGRATIONS=postgres,mysql --build-arg MCD_CLOUD=aws \
+  --build-arg code_version=<version> --build-arg build_number=<build_number> \
+  -t my-agent:generic .
 
 python3 scripts/harness/check_agent_image.py --image my-agent:generic --target generic \
   --integrations postgres,mysql
@@ -111,7 +115,7 @@ recognise (see "How your credentials are handled"). To see it, run again with
 | Option | Meaning |
 |---|---|
 | `--image` | The image to check, as a local tag or id (build or pull it first). Required. |
-| `--target` | The Dockerfile target it was built from: `generic`, `aws_proxied`, `cloudrun`, `lambda` or `azure`. Required. |
+| `--target` | The Dockerfile target it was built from: `generic`, `aws_proxied`, `cloudrun`, `lambda` or `azure`; `egress` for an egress (Generic) agent image built from the hermes-agent repository (see [The egress agent image](#the-egress-generic-agent-image)). Required. |
 | `--integrations` | The integrations you built it with, as you passed them to `MCD_INTEGRATIONS` (`all` for a full image). The check fails when the image serves anything else. Without it, the harness reports what the image serves. |
 | `--connections` | A connections file (below). Without it, only static checks run and the container has no network at all. |
 | `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. `host` is refused: it would expose the agent's unauthenticated endpoint on your machine. |
@@ -290,10 +294,61 @@ and packages: the same drivers, credential handling and connection code every ta
 | `cloudrun` | Everything above; the Cloud Run entry point answers health with placeholder Google credentials and no network. | Google Cloud logging and IAM, which need Google Cloud. |
 | `lambda` | Everything above; the Lambda handler answers a health event in-process. Connection checks run through the agent's HTTP entry point inside the Lambda image. | The Lambda runtime itself (event delivery, IAM role, VPC), which needs AWS. |
 | `azure` | Everything above except the entry point: connection checks run through the agent's HTTP entry point inside the Azure image. With `--azure-functions-host`, the Functions host starts with a local storage emulator and answers health. | By default the Functions host, because it needs the Azurite storage emulator image (`mcr.microsoft.com`) and outbound network access to start. Azure identity, Key Vault and storage, which need Azure. |
+| `egress` | Everything above, with the egress image's own service in place of the HTTP entry point (see [The egress agent image](#the-egress-generic-agent-image)); the image's own command answers health. | The service's link to Monte Carlo (fetching operations, sending results and logs), which needs a registered agent: stage 2's `test-agent` runs it. |
 
 Credentials kept in a secret manager (AWS Secrets Manager, GCP Secret Manager, Azure Key Vault)
 are resolved by the deployed agent with its cloud identity, which the local container doesn't
 have: put the credentials themselves in the connections file to test the connection.
+
+## The egress (Generic) agent image
+
+The egress agent, also called the Generic agent, is built from the
+[hermes-agent](https://github.com/monte-carlo-data/hermes-agent) repository, with its
+`scripts/build_slim_generic.sh` for a slim image (its `docs/slim-generic-agent.md`). It installs
+this agent as a Python package and runs its own service, which fetches its operations from
+Monte Carlo instead of answering HTTP calls. Check it with `--target egress`, from a checkout of
+this repository:
+
+```shell
+# in a hermes-agent checkout at the release you run
+scripts/build_slim_generic.sh --integrations postgres,mysql --cloud none \
+  --build-number <build_number> --tag my-agent:egress
+
+# in an apollo-agent checkout
+python3 scripts/harness/check_agent_image.py --image my-agent:egress --target egress \
+  --integrations postgres,mysql --connections connections.json
+```
+
+```
+==> checking my-agent:egress (egress target)
+PASS  image.selection: MCD_INTEGRATIONS=mysql,postgres: custom build marker lists mysql,postgres; MCD_INTEGRATIONS=mysql,postgres: cloud marker names none
+PASS  image.imports: MCD_INTEGRATIONS=mysql,postgres: 6/6 imports and probes (12 not shipped), 30/30 driver and SDK modules of the other integrations and clouds absent (cloud none)
+PASS  image.ldd: ldd: 86 shared objects resolve (/usr/bin/ldd)
+PASS  image.health: egress entrypoint health: HTTP 200, version 0.6.7,883
+PASS  agent.health: agent 0.6.7 (build 883) answered health in 1s
+PASS  agent.selection: the image serves mysql, postgres
+PASS  agent.refusal: every left-out integration is refused with IntegrationNotAvailableError: aws-services, ... , trino
+PASS  connection.warehouse: postgres: connected and authenticated in 0.3s
+==> PASS: 8 passed, 0 warnings, 0 failed, 0 skipped
+```
+
+Every check runs, with that image's layout:
+
+- **Image checks.** The custom build marker, the cloud marker and the integration manifest are
+  read from the installed package. The image sets no `MCD_INTEGRATIONS`: its service takes the
+  selection from the marker when it starts, and so do the image checks, so `image.selection`
+  checks that the markers are present and valid, and `image.imports` that the image ships
+  exactly what the service will serve. The entry point checked for health is the image's own
+  command, with no network and no Monte Carlo credentials.
+- **Agent and connection checks.** The image has none of this repository's HTTP entry points.
+  The harness builds the image's service the way its entry point does, never starts it (so it
+  never contacts Monte Carlo) and turns its log shipping off. Each check is handed to the
+  service the way it handles an operation from Monte Carlo: the credentials are resolved, then
+  the agent runs it. Health reports the selection under `parameters`; `agent.selection` reads
+  it there.
+
+Checked with another target, an egress image fails `agent.health`, and the harness says to use
+`--target egress`.
 
 ## The JSON result
 
@@ -351,7 +406,8 @@ the selection from `MCD_INTEGRATIONS` only. Newer versions report `custom_build`
 ## In your CI
 
 ```shell
-docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake -t my-agent:lambda .
+docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake \
+  --build-arg code_version=<version> --build-arg build_number=<build_number> -t my-agent:lambda .
 python3 scripts/harness/check_agent_image.py --image my-agent:lambda --target lambda \
   --integrations snowflake --connections ci-connections.json --json harness-result.json
 # exit status 1 fails the job; harness-result.json can be kept as an artifact

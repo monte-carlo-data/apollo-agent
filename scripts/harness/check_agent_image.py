@@ -9,6 +9,10 @@ Usage:
 Runs on your machine or CI with Docker and Python 3.11+ (stdlib only). Needs no Monte Carlo
 account and sends nothing to Monte Carlo. See docs/image-harness.md.
 
+``--target egress`` checks an egress (Generic) agent image, built from the hermes-agent
+repository: it installs this agent as a package and runs its own service instead of this
+repository's HTTP entry point, so each check runs with that image's layout.
+
 Static checks (no credentials): the image contract checks of scripts/image_checks/check_image.py
 (the selected integrations' drivers import and their native libraries load, the others are
 absent, the custom build marker matches, the image's own entry point answers health); then the
@@ -56,11 +60,25 @@ IMAGE_CHECKS_DIR = HERE.parent / "image_checks"
 IN_CONTAINER_SOURCE = (HERE / "in_container.py").read_text()
 RESULT_MARKER = "@@HARNESS-RESULT@@"
 SCHEMA_VERSION = 1
-TARGETS = ("generic", "aws_proxied", "cloudrun", "lambda", "azure")
+EGRESS = "egress"
+TARGETS = ("generic", "aws_proxied", "cloudrun", "lambda", "azure", EGRESS)
 IMAGE_CHECKS = ("selection", "imports", "ldd", "health")
 SELECTION_ENV = "MCD_INTEGRATIONS"
 PLATFORM = "linux/amd64"
 ALL_INTEGRATIONS = "all"
+# The egress (Generic) agent image (hermes-agent's Dockerfile): its virtualenv and workdir, the
+# modules its entry point needs, and the agent selector in_container.py reads.
+EGRESS_PYTHON = "/app/.venv/bin/python"
+EGRESS_WORKDIR = "/app"
+EGRESS_ENTRY_MODULES = (
+    "hermes.agent.custom_build",
+    "hermes.agent.service.on_prem_service",
+    "apollo.egress.agent.service.base_egress_service",
+)
+AGENT_ENV = "MCD_HARNESS_AGENT"
+# What the agent's HTTP entry point fails with in an image without it, such as an egress image
+# checked as another target.
+NO_ENTRY_POINT = "No module named 'apollo.interfaces'"
 # The agent container's /tmp, where the agent writes its own temporary credential files (CA
 # certificates, keys) and the harness keeps the agent's log: memory only.
 TMPFS = "/tmp"
@@ -931,6 +949,64 @@ def run_image_checks(
         results.add(check, out)
 
 
+def register_egress_target(docker: Docker, image: str) -> str | None:
+    """Describe the egress image to check_image.py as one of its targets; why not, if it can't.
+
+    That image installs this agent as a package, so the custom build marker and the manifest
+    check_image.py reads from its workdir are in the installed package: that directory is the
+    workdir here, with the image's own workdir on the path for its entry point's modules. The
+    image sets no MCD_INTEGRATIONS; its entry point takes the selection from the marker at
+    start-up, and so does this description, so the selection check reads the marker and the
+    import check expects what the agent will serve.
+    """
+    proc = docker.run(
+        "run",
+        "--rm",
+        "--platform",
+        PLATFORM,
+        "--network",
+        "none",
+        "-w",
+        EGRESS_WORKDIR,
+        "--entrypoint",
+        EGRESS_PYTHON,
+        image,
+        "-c",
+        IN_CONTAINER_SOURCE,
+        "layout",
+        timeout=120,
+        check=False,
+    )
+    try:
+        found = parse_result(proc.stdout)
+    except (ValueError, RecursionError):
+        found = None
+    if (
+        not isinstance(found, dict)
+        or not isinstance(found.get("package_root"), str)
+        or not isinstance(found.get("marker"), (str, type(None)))
+    ):
+        reason = found.get("error") if isinstance(found, dict) else None
+        return (
+            f"could not find the agent package in the image with {EGRESS_PYTHON}"
+            + (f": {one_line(reason, 200)}" if isinstance(reason, str) else "")
+            + " (is it an egress agent image?)"
+        )
+    check_image = load_check_image()
+    env = {"PYTHONPATH": EGRESS_WORKDIR}
+    if found["marker"] is not None and found["marker"].strip():
+        env[SELECTION_ENV] = found["marker"].strip()
+    check_image.TARGETS[EGRESS] = check_image.Target(
+        python=EGRESS_PYTHON,
+        workdir=found["package_root"],
+        entry_modules=EGRESS_ENTRY_MODULES,
+        env=env,
+        # The image's own command, run with no Monte Carlo credentials and no network.
+        servers=(check_image.Server(EGRESS),),
+    )
+    return None
+
+
 # -- the agent running in the image ------------------------------------------------------------
 
 
@@ -940,12 +1016,14 @@ class AgentContainer:
     def __init__(
         self, docker: Docker, image: str, target: str, network: str, max_seconds: int
     ) -> None:
-        check_image = load_check_image()
-        spec = check_image.TARGETS[target]
+        self.egress = target == EGRESS
+        if self.egress:
+            self.python, self.workdir = EGRESS_PYTHON, EGRESS_WORKDIR
+        else:
+            spec = load_check_image().TARGETS[target]
+            self.python, self.workdir = spec.python, spec.workdir
         self.docker = docker
         self.image = image
-        self.python: str = spec.python
-        self.workdir: str = spec.workdir
         self.network = network
         self.max_seconds = max_seconds
         self.name = f"mcd-harness-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -971,6 +1049,7 @@ class AgentContainer:
             # The agent stops by itself after this, should the harness be killed outright.
             "-e",
             f"MCD_HARNESS_MAX_SECONDS={self.max_seconds}",
+            *(["-e", f"{AGENT_ENV}={EGRESS}"] if self.egress else []),
             "-w",
             self.workdir,
             "--entrypoint",
@@ -1099,13 +1178,16 @@ def _strings(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
-def health_shape_problem(health: dict[str, Any]) -> str | None:
+def health_shape_problem(health: dict[str, Any], section: str = "env") -> str | None:
     """What in the health answer the selection check can't read, if anything."""
     platform_info = health.get("platform_info")
     if platform_info is not None and not isinstance(platform_info, dict):
         return "platform_info is not an object"
-    if not isinstance(health["env"].get(SELECTION_ENV), (str, type(None))):
-        return f"env.{SELECTION_ENV} is not a string"
+    values = health.get(section)
+    if not isinstance(values, (dict, type(None))):
+        return f"{section} is not an object"
+    if not isinstance((values or {}).get(SELECTION_ENV), (str, type(None))):
+        return f"{section}.{SELECTION_ENV} is not a string"
     reported = (platform_info or {}).get("custom_build_integrations")
     if reported is not None and not _strings(reported):
         return "custom_build_integrations is not a list of names"
@@ -1146,8 +1228,12 @@ class AgentChecks:
         expected: list[str] | None,
         expected_given: bool,
         timeout: float,
+        selection_section: str = "env",
     ) -> None:
         self.agent = agent
+        # Where health reports MCD_INTEGRATIONS: the egress agent's service has it under
+        # "parameters" (the variables it reads), apollo-agent's entry points under "env".
+        self.selection_section = selection_section
         self.results = results
         self.out = out
         self.expected = expected
@@ -1181,22 +1267,32 @@ class AgentChecks:
             return False
         if not isinstance(health, dict):
             reason = response.get("error") or f"HTTP {response.get('status')}"
+            log = self.agent.logs()
+            hint = "run again with --show-agent-errors to see the agent's log"
+            if not self.agent.egress and NO_ENTRY_POINT in log:
+                # Only this fixed text is looked for; the log itself is shown on request only.
+                hint = (
+                    "the image has no apollo.interfaces: an egress (Generic) agent image runs"
+                    f" its own service, check it with --target {EGRESS}\n{hint}"
+                )
             self.results.add(
                 Check(
                     "agent.health",
                     "static",
                     FAIL,
                     f"the agent's HTTP entry point did not answer health: {reason}",
-                    "run again with --show-agent-errors to see the agent's log",
+                    hint,
                 ),
                 self.out,
             )
-            self.out.agent_text("agent log", self.agent.logs())
+            self.out.agent_text("agent log", log)
             return False
         platform_info = health.get("platform_info")
         if not isinstance(platform_info, dict):
             platform_info = {}
-        env = health["env"]
+        env = health.get(self.selection_section)
+        if not isinstance(env, dict):
+            env = {}
         self.results.agent.update(
             fact(
                 {
@@ -1229,7 +1325,7 @@ class AgentChecks:
                     Check("agent.selection", "static", FAIL, error), self.out
                 )
             return True
-        problem = health_shape_problem(health)
+        problem = health_shape_problem(health, self.selection_section)
         if problem:
             self._unexpected("agent.selection", f"the health answer's {problem}")
             return True
@@ -1503,7 +1599,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--target",
         required=True,
         choices=TARGETS,
-        help="the Dockerfile target it was built from",
+        help="the Dockerfile target it was built from; egress for an egress (Generic) agent"
+        " image built from the hermes-agent repository",
     )
     parser.add_argument(
         "--integrations",
@@ -1595,8 +1692,13 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
 
     results = Results(args.image, args.target)
     out.print(f"==> checking {args.image} ({args.target} target)")
+    egress_problem = None
+    if args.target == EGRESS and not args.skip_image_checks:
+        egress_problem = register_egress_target(docker, args.image)
     if args.skip_image_checks:
         results.add(Check("image", "static", SKIP, "--skip-image-checks"), out)
+    elif egress_problem:
+        results.add(Check("image", "static", FAIL, egress_problem), out)
     else:
         run_image_checks(
             args.image,
@@ -1636,6 +1738,7 @@ def run(args: argparse.Namespace, out: Output, environ: dict[str, str]) -> Resul
         expected,
         args.integrations is not None,
         args.timeout,
+        "parameters" if args.target == EGRESS else "env",
     )
     try:
         try:
