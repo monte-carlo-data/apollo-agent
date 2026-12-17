@@ -959,24 +959,27 @@ def register_egress_target(docker: Docker, image: str) -> str | None:
     start-up, and so does this description, so the selection check reads the marker and the
     import check expects what the agent will serve.
     """
-    proc = docker.run(
-        "run",
-        "--rm",
-        "--platform",
-        PLATFORM,
-        "--network",
-        "none",
-        "-w",
-        EGRESS_WORKDIR,
-        "--entrypoint",
-        EGRESS_PYTHON,
-        image,
-        "-c",
-        IN_CONTAINER_SOURCE,
-        "layout",
-        timeout=120,
-        check=False,
-    )
+    try:
+        proc = docker.run(
+            "run",
+            "--rm",
+            "--platform",
+            PLATFORM,
+            "--network",
+            "none",
+            "-w",
+            EGRESS_WORKDIR,
+            "--entrypoint",
+            EGRESS_PYTHON,
+            image,
+            "-c",
+            IN_CONTAINER_SOURCE,
+            "layout",
+            timeout=120,
+            check=False,
+        )
+    except DockerError as exc:  # docker's own message: no credential is on its side
+        return f"could not look for the agent package in the image: {one_line(str(exc), 200)}"
     try:
         found = parse_result(proc.stdout)
     except (ValueError, RecursionError):

@@ -1527,8 +1527,19 @@ def test_layout_and_manifest_are_found_in_the_installed_package(monkeypatch, tmp
     monkeypatch.chdir(tmp_path)  # a workdir without the agent, as in the egress image
     found = module.layout()
     assert found["package_root"] == str(ROOT)
-    assert found["marker"] is None
+    marker = ROOT / "apollo" / "agent" / "custom_build"  # none, unless built here
+    assert found["marker"] == (marker.read_text() if marker.exists() else None)
     assert module._installed(module.MANIFEST_PATH) == str(
         ROOT / "apollo" / "integrations" / "integrations.toml"
     )
     assert module.info()["integrations"]
+
+
+def test_egress_layout_probe_that_fails_to_run_is_a_reason_not_a_crash(monkeypatch):
+    def run(self, *args, **kwargs):
+        raise harness.DockerError("docker run timed out after 120s")
+
+    monkeypatch.setattr(harness.Docker, "run", run)
+    out = harness.Output(harness.Redactor(), io.StringIO(), io.StringIO(), False)
+    reason = harness.register_egress_target(harness.Docker(out), "my-agent:egress")
+    assert reason and "timed out" in reason
