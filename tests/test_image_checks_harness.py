@@ -1420,61 +1420,31 @@ def test_other_targets_do_not_select_the_egress_service(tmp_path):
     assert not any(c[-1] == "layout" for c in calls)
 
 
-def _in_container(monkeypatch, tmp_path, drop: tuple = ()):
-    """in_container.py loaded on the host, with stand-ins for the egress image's modules
-    (``drop``: hooks the stand-in service lacks, as after a rename in the egress agent).
+def _in_container(monkeypatch, harness_module: bool = True):
+    """in_container.py loaded on the host, with a stand-in for the egress agent's package
+    (``harness_module``: whether it has the harness entry point, ``hermes.agent.harness``).
     """
     import types
 
     calls: dict = {}
 
-    class FakeService:
-        def __init__(self, config_manager, logging_utils):
-            calls["built"] = True
+    def build_app():
+        calls["built"] = True
+        return "the egress agent's app"
 
-        def health_information(self, trace_id=None):
-            return {"version": "0.0.0-test", "parameters": {}}
-
-        def _internal_execute_agent_operation(self, event):
-            calls["event"] = event
-            if event["path"].endswith("/boom/x"):
-                raise RuntimeError("boom")
-            return {"__mcd_result__": {"ok": True}}
-
-        def _result_for_exception(self, exc):
-            return {"__mcd_error__": str(exc)}
-
-    for hook in drop:
-        delattr(FakeService, hook)
-
-    modules = {
-        "apollo.agent.logging_utils": {"LoggingUtils": lambda: None},
-        "apollo.common": {},
-        "apollo.common.agent": {},
-        "apollo.common.agent.serde": {
-            "decode_dictionary": lambda d: {**d, "decoded": 1}
-        },
-        "apollo.egress": {},
-        "apollo.egress.agent": {},
-        "apollo.egress.agent.config": {},
-        "apollo.egress.agent.config.config_manager": {
-            "ConfigurationManager": lambda persistence: None
-        },
-        "apollo.egress.agent.config.local_config": {"LocalConfig": lambda prefix: None},
-        "hermes": {},
-        "hermes.agent": {},
-        "hermes.agent.custom_build": {
-            "apply_custom_build_selection": lambda: calls.setdefault("selection", True)
-        },
-        "hermes.agent.service": {},
-        "hermes.agent.service.on_prem_service": {"OnPremService": FakeService},
-    }
+    modules = {"hermes": {}, "hermes.agent": {}}
+    if harness_module:
+        modules["hermes.agent.harness"] = {"build_app": build_app}
+    for name in [m for m in sys.modules if m == "hermes" or m.startswith("hermes.")]:
+        monkeypatch.delitem(sys.modules, name)
     for name, attrs in modules.items():
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
-        module.__spec__ = importlib.machinery.ModuleSpec(name, None)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=True)
+        module.__path__ = (
+            []
+        )  # a package: its missing submodules raise ModuleNotFoundError
         monkeypatch.setitem(sys.modules, name, module)
-    monkeypatch.delenv("MCD_IN_PROCESS_LOGS_ENABLED", raising=False)
     spec = importlib.util.spec_from_file_location("harness_in_container", IN_CONTAINER)
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
@@ -1482,55 +1452,46 @@ def _in_container(monkeypatch, tmp_path, drop: tuple = ()):
     return module, calls
 
 
-def _call(app, method: str, path: str, body: dict | None = None):
-    data = json.dumps(body).encode() if body is not None else b""
-    started = {}
-
-    def start_response(status, headers):
-        started["status"] = status
-
-    environ = {
-        "REQUEST_METHOD": method,
-        "PATH_INFO": path,
-        "CONTENT_LENGTH": str(len(data)),
-        "wsgi.input": io.BytesIO(data),
-    }
-    body = json.loads(b"".join(app(environ, start_response)))
-    return body, started["status"]
+def test_egress_app_is_the_egress_agents_own_entry_point(monkeypatch):
+    module, calls = _in_container(monkeypatch)
+    assert module.egress_app() == "the egress agent's app"
+    assert calls["built"]
 
 
-def test_egress_app_answers_as_the_egress_service(monkeypatch, tmp_path):
-    module, calls = _in_container(monkeypatch, tmp_path)
-    app = module.egress_app()
-    assert calls["selection"] and calls["built"]
-    # log shipping to Monte Carlo is off: the service is built, never started
-    assert os.environ["MCD_IN_PROCESS_LOGS_ENABLED"] == "false"
+def test_egress_agent_without_the_entry_point_is_not_supported(monkeypatch, tmp_path):
+    """An egress image older than the harness entry point fails agent.health in the harness's
+    words, naming the version it needs."""
+    module, _ = _in_container(monkeypatch, harness_module=False)
+    with pytest.raises(module.HarnessStartError) as exc:
+        module.egress_app()
+    assert "hermes.agent.harness" in str(exc.value)
+    assert module.EGRESS_MIN_VERSION in str(exc.value)
 
-    body, status = _call(app, "GET", "/api/v1/test/health")
-    assert status.startswith("200") and body["version"] == "0.0.0-test"
+    # what the harness reads once serve() has recorded that failure
+    failed = tmp_path / "failed"
+    failed.write_text(str(exc.value))
+    monkeypatch.setattr(module, "FAILED_FILE", str(failed))
+    monkeypatch.setattr(module, "PORT", 9)  # nothing listens there
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"path": "/x"})))
+    error = module.request()["error"]
+    assert error == f"the agent failed to start: {exc.value}"
 
-    request = {
-        "credentials": {"connect_args": {"password": "fake"}},
-        "operation": {"x": 1},
-    }
-    body, status = _call(app, "POST", "/api/v1/agent/execute/postgres/x", request)
-    assert status.startswith("200") and body == {"__mcd_result__": {"ok": True}}
-    assert calls["event"] == {
-        "path": "/api/v1/agent/execute/postgres/x",
-        "credentials": request["credentials"],
-        "operation": request["operation"],
-        "decoded": 1,
-    }
 
-    body, status = _call(app, "POST", "/api/v1/agent/execute/boom/x", {})
-    assert status.startswith("200") and body == {"__mcd_error__": "boom"}
+def test_a_missing_module_inside_the_entry_point_is_not_taken_for_an_old_agent(
+    monkeypatch,
+):
+    module, _ = _in_container(monkeypatch)
 
-    body, status = _call(app, "GET", "/api/v1/agent/execute/postgres/x")
-    assert status.startswith("404")
+    def broken():
+        raise ModuleNotFoundError("No module named 'psycopg2'", name="psycopg2")
+
+    monkeypatch.setattr(sys.modules["hermes.agent.harness"], "build_app", broken)
+    with pytest.raises(ModuleNotFoundError, match="psycopg2"):
+        module.egress_app()
 
 
 def test_layout_and_manifest_are_found_in_the_installed_package(monkeypatch, tmp_path):
-    module, _ = _in_container(monkeypatch, tmp_path)
+    module, _ = _in_container(monkeypatch)
     monkeypatch.chdir(tmp_path)  # a workdir without the agent, as in the egress image
     found = module.layout()
     assert found["package_root"] == str(ROOT)
@@ -1551,29 +1512,6 @@ def test_egress_layout_probe_that_fails_to_run_is_a_reason_not_a_crash(monkeypat
     out = harness.Output(harness.Redactor(), io.StringIO(), io.StringIO(), False)
     reason = harness.register_egress_target(harness.Docker(out), "my-agent:egress")
     assert reason and "timed out" in reason
-
-
-@pytest.mark.parametrize(
-    "hook", ["_internal_execute_agent_operation", "_result_for_exception"]
-)
-def test_egress_service_without_a_hook_fails_to_start_naming_it(
-    monkeypatch, tmp_path, hook
-):
-    """A renamed hook in the egress agent fails agent.health in the harness's words, instead of
-    every connection failing with "other error"."""
-    module, _ = _in_container(monkeypatch, tmp_path, drop=(hook,))
-    with pytest.raises(module.HarnessStartError, match=hook):
-        module.egress_app()
-
-    # what the harness reads once serve() has recorded that failure
-    failed = tmp_path / "failed"
-    failed.write_text(f"the egress agent's service has no {hook}")
-    monkeypatch.setattr(module, "FAILED_FILE", str(failed))
-    monkeypatch.setattr(module, "PORT", 9)  # nothing listens there
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"path": "/x"})))
-    error = module.request()["error"]
-    assert error.startswith("the agent failed to start: ")
-    assert hook in error
 
 
 def test_egress_target_on_another_image_says_so_before_any_image_check(tmp_path):

@@ -70,11 +70,9 @@ ALL_INTEGRATIONS = "all"
 # modules its entry point needs, and the agent selector in_container.py reads.
 EGRESS_PYTHON = "/app/.venv/bin/python"
 EGRESS_WORKDIR = "/app"
-EGRESS_ENTRY_MODULES = (
-    "hermes.agent.custom_build",
-    "hermes.agent.service.on_prem_service",
-    "apollo.egress.agent.service.base_egress_service",
-)
+# The egress agent's entry point for this harness: importing it imports what its service needs
+# (its own command can't be imported: that starts the service).
+EGRESS_ENTRY_MODULES = ("hermes.agent.harness",)
 AGENT_ENV = "MCD_HARNESS_AGENT"
 # What the agent's HTTP entry point fails with in an image without it, such as an egress image
 # checked as another target.

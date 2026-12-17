@@ -307,8 +307,8 @@ The egress agent, also called the Generic agent, is built from the
 `scripts/build_slim_generic.sh` for a slim image (its `docs/slim-generic-agent.md`). It installs
 this agent as a Python package and runs its own service, which fetches its operations from
 Monte Carlo instead of answering HTTP calls. Check it with `--target egress`. It needs an egress
-agent release of 0.6.6 or later (the first that supports slim images); with an older one the
-agent checks fail. Run the harness from a checkout of this repository at the version the image
+agent release of 0.6.9 or later, the first with the entry point the harness uses
+(`hermes.agent.harness`); with an older one the agent checks fail and say so. Run the harness from a checkout of this repository at the version the image
 installs, since the import check compares what the image ships with this checkout's locked
 requirements:
 
@@ -350,17 +350,17 @@ Every check runs, with that image's layout:
   its service does start there, with no network and no Monte Carlo credentials: it cannot
   reach Monte Carlo.
 - **Agent and connection checks.** The image has none of this repository's HTTP entry points.
-  For these checks the harness builds the image's service the way its entry point does, does
-  not start it (so it never contacts Monte Carlo, even with the network the connection checks
-  need) and turns its log shipping off. Each check is handed to the
-  service the way it handles an operation from Monte Carlo: the credentials are resolved, then
-  the agent runs it. Health reports the selection under `parameters`; `agent.selection` reads
-  it there.
+  For these checks the harness serves the egress agent's own entry point for it,
+  `hermes.agent.harness`, inside the container. It builds the image's service without starting
+  it (so it never contacts Monte Carlo, even with the network the connection checks need) and
+  with its log shipping off, and hands each check to the service the way it handles an
+  operation from Monte Carlo: the credentials are resolved, then the agent runs it. Health
+  reports the selection under `parameters`; `agent.selection` reads it there.
 
 Checked with another target, an egress image fails `agent.health`, and the harness says to use
 `--target egress`. Another image checked with `--target egress` fails the image checks with
-"not an egress agent image". An egress image older than 0.6.6 fails `agent.health`; so does one
-whose service lacks a hook the harness calls, and the failure names that hook.
+"not an egress agent image". An egress image older than 0.6.9 fails `agent.health` with "this
+egress agent version is not supported by the harness".
 
 ## The JSON result
 

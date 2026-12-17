@@ -8,7 +8,7 @@ agent itself in ``serve`` mode. Modes:
   server. Nothing is published outside the container: the execute endpoint has no
   authentication. Agent output goes to a log file on a tmpfs (memory only). With
   ``MCD_HARNESS_AGENT=egress`` (the egress agent's image, which has no HTTP execute endpoint)
-  it serves the egress agent's own service instead, see ``egress_app``.
+  it serves the egress agent's own entry point for this harness instead, see ``egress_app``.
 - ``request``: one HTTP call to that server. The request (which may carry the customer's
   credentials) is read from stdin, never from the command line, and the response is printed.
 - ``info``: the image's integration manifest (connection types per integration) and selection.
@@ -41,11 +41,9 @@ MARKER_PATH = "apollo/agent/custom_build"
 SELECTION_ENV = "MCD_INTEGRATIONS"
 AGENT_ENV = "MCD_HARNESS_AGENT"
 EGRESS = "egress"
-HEALTH_PATH = "/api/v1/test/health"
-EXECUTE_PREFIX = "/api/v1/agent/execute/"
-# The egress service's hooks egress_app calls: the one it runs for each execute operation from
-# Monte Carlo, and the one that turns a failure into its answer.
-EGRESS_HOOKS = ("_internal_execute_agent_operation", "_result_for_exception")
+# The egress agent's entry point for this harness, and the first egress agent release with it.
+EGRESS_ENTRY_POINT = "hermes.agent.harness"
+EGRESS_MIN_VERSION = "0.6.9"
 
 
 class HarnessStartError(Exception):
@@ -103,67 +101,24 @@ def serve() -> None:
 
 
 def egress_app() -> Any:
-    """The egress agent's service, built as its entry point (hermes/agent/main.py) builds it,
-    behind the two HTTP calls the harness makes.
+    """The egress agent's own harness entry point (``hermes.agent.harness.build_app``).
 
-    Its entry point can't be served: importing it starts the service, which polls Monte Carlo
-    for operations. Here the service is never started and its log shipping is off, so nothing
-    reaches Monte Carlo. Execute calls go through the hook the service runs for each execute
-    operation Monte Carlo sends (credentials resolved, then the agent), and a failure is
-    answered as the service answers Monte Carlo.
+    The egress image's command can't be served: it starts the service, which polls Monte Carlo
+    for operations. The egress agent ships an entry point for this harness instead, which
+    builds the service without starting it and answers the harness's health and execute calls
+    the way the service handles Monte Carlo's operations, so nothing reaches Monte Carlo.
     """
-    os.environ["MCD_IN_PROCESS_LOGS_ENABLED"] = "false"
-    # In the egress image only: hermes and the egress service are not in this repository.
-    from apollo.agent.logging_utils import LoggingUtils
-    from apollo.common.agent.serde import decode_dictionary  # type: ignore
-    from apollo.egress.agent.config.config_manager import ConfigurationManager  # type: ignore
-    from apollo.egress.agent.config.local_config import LocalConfig  # type: ignore
-    from hermes.agent.custom_build import apply_custom_build_selection  # type: ignore
-    from hermes.agent.service.on_prem_service import OnPremService  # type: ignore
-
-    apply_custom_build_selection()
-    service = OnPremService(
-        config_manager=ConfigurationManager(persistence=LocalConfig(prefix="MCD")),
-        logging_utils=LoggingUtils(),
-    )
-    missing = [
-        hook for hook in EGRESS_HOOKS if not callable(getattr(service, hook, None))
-    ]
-    if missing:
+    try:
+        # In the egress image only: hermes is not in this repository.
+        from hermes.agent.harness import build_app  # type: ignore
+    except ModuleNotFoundError as exc:
+        if exc.name not in ("hermes.agent.harness", "hermes.agent", "hermes"):
+            raise
         raise HarnessStartError(
-            f"the egress agent's service has no {', '.join(missing)}: this harness does not"
-            " support this version of the egress agent"
-        )
-
-    def app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
-        method, path = environ["REQUEST_METHOD"], environ.get("PATH_INFO", "")
-        status = "200 OK"
-        if method == "GET" and path == HEALTH_PATH:
-            body = service.health_information(trace_id=None)
-        elif method == "POST" and path.startswith(EXECUTE_PREFIX):
-            length = int(environ.get("CONTENT_LENGTH") or 0)
-            spec = json.loads(environ["wsgi.input"].read(length) or b"{}")
-            event = {
-                "path": path,
-                "credentials": spec.get("credentials") or {},
-                "operation": spec.get("operation"),
-            }
-            try:
-                body = service._internal_execute_agent_operation(
-                    decode_dictionary(event)
-                )
-            except Exception as exc:
-                body = service._result_for_exception(exc)
-        else:
-            status, body = "404 Not Found", {"error": f"no route {method} {path}"}
-        data = json.dumps(body, default=str).encode()
-        start_response(
-            status,
-            [("Content-Type", "application/json"), ("Content-Length", str(len(data)))],
-        )
-        return [data]
-
-    return app
+            f"this egress agent version is not supported by the harness: it has no"
+            f" {EGRESS_ENTRY_POINT} (egress agent {EGRESS_MIN_VERSION} or later)"
+        ) from None
+    return build_app()
 
 
 def request() -> dict[str, Any]:
