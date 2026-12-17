@@ -41,7 +41,8 @@ argument.
   This pulls the published `cloudrun` image (about 600 MB to download, 1.8 GB on disk); remove
   it afterwards with `docker rmi montecarlodata/agent:<version>-cloudrun`.
 - **Docker.** BuildKit (the default builder since Docker 23) builds only the stages a target
-  needs; the legacy builder works but builds every stage. Images are `linux/amd64`. On
+  needs; the legacy builder works but builds every stage, and does not take `--provenance`
+  (needed for Lambda, see [AWS Lambda](#aws-lambda)). Images are `linux/amd64`. On
   an ARM machine (Apple Silicon, Graviton) Docker emulates amd64, and a build takes several
   times longer than on an amd64 host: expect tens of minutes for a first, uncached build.
 - **Python 3.11 or newer** on the build host, only to list the integration names and to run
@@ -51,11 +52,13 @@ argument.
 Then build, from the checkout's root:
 
 ```shell
-docker build --platform linux/amd64 --target lambda \
+docker build --platform linux/amd64 --target lambda --provenance=false \
   --build-arg MCD_INTEGRATIONS=snowflake,postgres \
   --build-arg code_version=<version> --build-arg build_number=<build_number> \
   -t my-agent:lambda .
 ```
+
+(`--provenance=false` is for Lambda; see [Deploy and register](#aws-lambda).)
 
 `MCD_INTEGRATIONS` takes a comma-separated list of integration names: the
 `[integrations.<name>]` tables of `apollo/integrations/integrations.toml`, the same names the
@@ -94,7 +97,7 @@ the version and build number (see [Before you build](#before-you-build)), shown 
 
 | Platform | Target | Example |
 |---|---|---|
-| AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:lambda .` |
+| AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --provenance=false --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:lambda .` |
 | Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake --build-arg MCD_CLOUD=aws <version args> -t my-agent:generic .` |
 | AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:aws-proxied .` |
 | GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:cloudrun .` |
@@ -323,3 +326,146 @@ exported in your shell is ignored.
 The checks run each image with no network, except for `azure`: its health check pulls the
 Azurite storage emulator (`mcr.microsoft.com/azure-storage/azurite`) and starts the Functions
 host, so it needs access to that registry.
+
+## Deploy and register
+
+Deploy a custom image the way you deploy the agent today, with your image instead of Monte
+Carlo's and remote upgrades turned off. The rest follows the agent's deployment page.
+
+Turn remote upgrades off when you first deploy (`remote_upgradable = false` in the AWS, GCP
+and Azure Terraform modules). The modules note that changing it later can replace the agent
+and require registering it again, and while it is on they ignore later changes to the image.
+
+### AWS Lambda
+
+These steps create a new agent. To switch an existing agent to a custom image, skip steps 3, 5
+and 6: keep its deployment and its current `external_id` (Terraform) or `ExternalId`
+(CloudFormation) value, blank if it has none, and change the image and the remote-upgrade
+setting. With Terraform, if `remote_upgradable` was `true`, the module notes that changing it
+can replace the agent, and you then register it again (step 5).
+
+1. Build the `lambda` target with `--provenance=false` (a BuildKit option, the default builder
+   since Docker 23):
+
+   ```shell
+   docker build --platform linux/amd64 --target lambda --provenance=false \
+     --build-arg MCD_INTEGRATIONS=snowflake,postgres \
+     --build-arg code_version=<version> --build-arg build_number=<build_number> \
+     -t my-agent:lambda .
+   ```
+
+   Without `--provenance=false`, Docker can push the image as an OCI image index with a
+   provenance attestation, and Lambda rejects it ("image manifest ... not supported"). Lambda
+   needs a plain single-platform image.
+
+2. Push it to an Amazon ECR repository in the agent's AWS account, in the region you deploy the
+   agent to, and note its digest (it starts with `sha256:`). Create the repository first. Lambda
+   must be able to pull from it: in the same account, either the repository policy already
+   allows the Lambda service to pull, or the principal that deploys the function has
+   `ecr:GetRepositoryPolicy` and `ecr:SetRepositoryPolicy` so Lambda can add it (see AWS's
+   [Amazon ECR permissions](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#gettingstarted-images-permissions)
+   for Lambda):
+
+   ```shell
+   aws ecr get-login-password --region <region> | \
+     docker login --username AWS --password-stdin <account>.dkr.ecr.<region>.amazonaws.com
+   docker tag my-agent:lambda <account>.dkr.ecr.<region>.amazonaws.com/<repo>:<version>-custom
+   docker push <account>.dkr.ecr.<region>.amazonaws.com/<repo>:<version>-custom
+   aws ecr describe-images --region <region> --repository-name <repo> \
+     --image-ids imageTag=<version>-custom --query 'imageDetails[0].imageDigest' --output text
+   ```
+
+3. **New agent only.** Provision the agent in Monte Carlo to get its External ID, as in step 1 of the
+   [AWS deployment page](https://docs.getmontecarlo.com/docs/create-and-register-an-aws-agent).
+
+4. Deploy with your image, pinned by digest, the External ID, and remote upgrades off. Both
+   templates take the image URI with `*` in place of the region and fill in the region they
+   deploy to:
+
+   - Terraform, module
+     [`monte-carlo-data/mcd-agent/aws`](https://registry.terraform.io/modules/monte-carlo-data/mcd-agent/aws/latest):
+
+     ```hcl
+     image             = "<account>.dkr.ecr.*.amazonaws.com/<repo>@<digest>"
+     region            = "<region>"
+     external_id       = "<external id>"
+     remote_upgradable = false
+     ```
+
+     The module creates the agent in `region` (its AWS provider uses it) and fills it in for the
+     `*`, so `region` must be the region of the ECR repository from step 2; it defaults to
+     `us-east-1`.
+
+   - CloudFormation, template
+     [`aws_apollo_agent.yaml`](https://github.com/monte-carlo-data/mcd-public-resources/blob/main/templates/cloudformation/aws_apollo_agent.yaml):
+     `ImageUri` = `<account>.dkr.ecr.*.amazonaws.com/<repo>@<digest>` (it must contain the
+     `*`), `ExternalId` = the External ID, and `EnableRemoteUpdates` = `False`. Create the stack
+     in the region of the ECR repository from step 2.
+
+5. **New agent only** (or an existing agent that Terraform replaced, see above). Complete the
+   registration as on the AWS deployment page, with the Lambda function ARN and
+   the invoker role ARN (Terraform outputs `mcd_agent_function_arn` and
+   `mcd_agent_invoker_role_arn`; CloudFormation outputs `FunctionArn` and
+   `InvocationRoleArn`). The first registration attempt can time out while the new function
+   starts; try again.
+
+6. **New agent only.** Add the integrations (connections) the agent should serve. Once the
+   agent is registered, integrations you add on its deployment use it, and you add them as you
+   normally would (see the end of
+   [Complete Registration](https://docs.getmontecarlo.com/docs/create-and-register-an-aws-agent#3-complete-registration)
+   on the AWS deployment page). Add only integrations the image was built with: the agent
+   answers any other with `IntegrationNotAvailableError`.
+
+7. Confirm. Monte Carlo shows the agent as a custom build, with its integrations. To check the
+   agent's record and its live version against what you built, run the
+   [stage 2 harness](image-harness.md#switch-then-validate-validate-connections) with the
+   **Agent UUID** from the agent's deployment page in Monte Carlo. It needs a Monte Carlo API
+   key in `MCD_API_ID` and `MCD_API_TOKEN` (see [API key](image-harness.md#api-key)):
+
+   ```shell
+   python3 scripts/harness/validate_with_monte_carlo.py validate-connections \
+     --agent-id <agent id> --expect-version <version> --expect-build <build_number> \
+     --expect-integrations snowflake,postgres
+   ```
+
+   It prints the agent record stored by Monte Carlo (version, build, custom build,
+   integrations; it can lag behind a new image) and the live check (version and build from the
+   running agent), with a `warning:` line for each mismatch with what you expect. That is the
+   confirmation. On an agent with no connections yet, it then ends with an `error:` line,
+   `no connection runs on the agent's deployment <id>`, and exit status 2, so don't use it as a
+   CI gate until the agent has connections. Run it again after you add them to validate them.
+
+### Other platforms
+
+Follow the platform's deployment page with your image.
+
+- **GCP Cloud Run** (`cloudrun` target): push the image to a registry Cloud Run can pull from,
+  such as Artifact Registry, and follow the
+  [GCP deployment page](https://docs.getmontecarlo.com/docs/create-and-register-a-gcp-agent).
+  The Terraform module
+  [`monte-carlo-data/mcd-agent/google`](https://registry.terraform.io/modules/monte-carlo-data/mcd-agent/google/latest)
+  takes the image in `image`, and `remote_upgradable = false` turns remote upgrades off.
+- **Azure Functions** (`azure` target): follow the
+  [Azure deployment page](https://docs.getmontecarlo.com/docs/create-and-register-an-azure-agent)
+  with `remote_upgradable = false`. The Terraform module
+  [`monte-carlo-data/mcd-agent/azurerm`](https://registry.terraform.io/modules/monte-carlo-data/mcd-agent/azurerm/latest)
+  up to version 1.0.6 pulls `image` from Docker Hub only, without credentials, so the image
+  must be in a public Docker Hub repository, and `image` must be `<name>:<tag>` (the module
+  splits it on `:`), not a digest reference. An image in another registry, or a private one,
+  needs a module version that supports it.
+- **AWS behind a proxy** (`aws_proxied` target): follow the
+  [proxied deployment page](https://docs.getmontecarlo.com/docs/proxied-agent-deployment) with
+  your image in place of the published `latest-aws-proxied` image, including in the
+  `MCD_AGENT_IMAGE_TAG` environment variable it lists. That deployment has no remote upgrades.
+
+To build a custom image of Monte Carlo's Generic agent (the egress agent), see
+[hermes-agent's slim-generic-agent.md](https://github.com/monte-carlo-data/hermes-agent/blob/main/docs/slim-generic-agent.md).
+
+### Upgrades
+
+Monte Carlo does not upgrade a custom build (see
+[What the image contains](#what-the-image-contains)). To upgrade, or to add an integration,
+check out the new release tag, build with the new version and build number, check the image,
+push it, and redeploy with the new digest (or tag, on Azure). To go back to a full image, deploy the published
+image the same way; remote upgrades stay off until you turn them on, and turning them on can
+replace the agent (see above).
