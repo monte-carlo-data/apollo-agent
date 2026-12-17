@@ -2,6 +2,7 @@
 the end-to-end tests run it against tests/fake_docker_harness.py in place of the docker CLI.
 """
 
+import importlib.machinery
 import importlib.util
 import base64
 import io
@@ -1419,8 +1420,10 @@ def test_other_targets_do_not_select_the_egress_service(tmp_path):
     assert not any(c[-1] == "layout" for c in calls)
 
 
-def _in_container(monkeypatch, tmp_path):
-    """in_container.py loaded on the host, with stand-ins for the egress image's modules."""
+def _in_container(monkeypatch, tmp_path, drop: tuple = ()):
+    """in_container.py loaded on the host, with stand-ins for the egress image's modules
+    (``drop``: hooks the stand-in service lacks, as after a rename in the egress agent).
+    """
     import types
 
     calls: dict = {}
@@ -1440,6 +1443,9 @@ def _in_container(monkeypatch, tmp_path):
 
         def _result_for_exception(self, exc):
             return {"__mcd_error__": str(exc)}
+
+    for hook in drop:
+        delattr(FakeService, hook)
 
     modules = {
         "apollo.agent.logging_utils": {"LoggingUtils": lambda: None},
@@ -1466,6 +1472,7 @@ def _in_container(monkeypatch, tmp_path):
     for name, attrs in modules.items():
         module = types.ModuleType(name)
         module.__dict__.update(attrs)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, None)
         monkeypatch.setitem(sys.modules, name, module)
     monkeypatch.delenv("MCD_IN_PROCESS_LOGS_ENABLED", raising=False)
     spec = importlib.util.spec_from_file_location("harness_in_container", IN_CONTAINER)
@@ -1529,6 +1536,7 @@ def test_layout_and_manifest_are_found_in_the_installed_package(monkeypatch, tmp
     assert found["package_root"] == str(ROOT)
     marker = ROOT / "apollo" / "agent" / "custom_build"  # none, unless built here
     assert found["marker"] == (marker.read_text() if marker.exists() else None)
+    assert found["egress"] is True  # the stand-in hermes package
     assert module._installed(module.MANIFEST_PATH) == str(
         ROOT / "apollo" / "integrations" / "integrations.toml"
     )
@@ -1543,3 +1551,41 @@ def test_egress_layout_probe_that_fails_to_run_is_a_reason_not_a_crash(monkeypat
     out = harness.Output(harness.Redactor(), io.StringIO(), io.StringIO(), False)
     reason = harness.register_egress_target(harness.Docker(out), "my-agent:egress")
     assert reason and "timed out" in reason
+
+
+@pytest.mark.parametrize(
+    "hook", ["_internal_execute_agent_operation", "_result_for_exception"]
+)
+def test_egress_service_without_a_hook_fails_to_start_naming_it(
+    monkeypatch, tmp_path, hook
+):
+    """A renamed hook in the egress agent fails agent.health in the harness's words, instead of
+    every connection failing with "other error"."""
+    module, _ = _in_container(monkeypatch, tmp_path, drop=(hook,))
+    with pytest.raises(module.HarnessStartError, match=hook):
+        module.egress_app()
+
+    # what the harness reads once serve() has recorded that failure
+    failed = tmp_path / "failed"
+    failed.write_text(f"the egress agent's service has no {hook}")
+    monkeypatch.setattr(module, "FAILED_FILE", str(failed))
+    monkeypatch.setattr(module, "PORT", 9)  # nothing listens there
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"path": "/x"})))
+    error = module.request()["error"]
+    assert error.startswith("the agent failed to start: ")
+    assert hook in error
+
+
+def test_egress_target_on_another_image_says_so_before_any_image_check(tmp_path):
+    proc, calls = run_harness(
+        tmp_path, "--image", "x", "--target", "egress", "--json", "r.json"
+    )
+    checks = {
+        c["id"]: c for c in json.loads((tmp_path / "r.json").read_text())["checks"]
+    }
+    assert proc.returncode == 1
+    assert checks["image"]["status"] == "fail"
+    assert "not an egress agent image" in checks["image"]["summary"]
+    assert not any(
+        k.startswith("image.") for k in checks
+    )  # no passing image.health line

@@ -995,6 +995,11 @@ def register_egress_target(docker: Docker, image: str) -> str | None:
             + (f": {one_line(reason, 200)}" if isinstance(reason, str) else "")
             + " (is it an egress agent image?)"
         )
+    if found.get("egress") is False:
+        return (
+            "not an egress agent image (it has no hermes package): check it with the"
+            " --target it was built from"
+        )
     check_image = load_check_image()
     env = {"PYTHONPATH": EGRESS_WORKDIR}
     if found["marker"] is not None and found["marker"].strip():

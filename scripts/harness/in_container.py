@@ -43,6 +43,13 @@ AGENT_ENV = "MCD_HARNESS_AGENT"
 EGRESS = "egress"
 HEALTH_PATH = "/api/v1/test/health"
 EXECUTE_PREFIX = "/api/v1/agent/execute/"
+# The egress service's hooks egress_app calls: the one it runs for each execute operation from
+# Monte Carlo, and the one that turns a failure into its answer.
+EGRESS_HOOKS = ("_internal_execute_agent_operation", "_result_for_exception")
+
+
+class HarnessStartError(Exception):
+    """The agent can't be served, in the harness's own words (they carry no agent data)."""
 
 
 def _stop_after(seconds: float) -> None:
@@ -83,10 +90,12 @@ def serve() -> None:
         server = make_server(
             HOST, PORT, app, server_class=ThreadingServer, handler_class=QuietHandler
         )
-    except BaseException:
+    except BaseException as exc:
         # Stay up, so the harness can still read the log; requests see the failure at once.
         traceback.print_exc()
-        open(FAILED_FILE, "w").close()
+        with open(FAILED_FILE, "w", encoding="utf-8") as failed:
+            if isinstance(exc, HarnessStartError):
+                failed.write(str(exc))
         while True:
             time.sleep(3600)
     print(f"harness: serving the agent on {HOST}:{PORT}", flush=True)
@@ -117,6 +126,14 @@ def egress_app() -> Any:
         config_manager=ConfigurationManager(persistence=LocalConfig(prefix="MCD")),
         logging_utils=LoggingUtils(),
     )
+    missing = [
+        hook for hook in EGRESS_HOOKS if not callable(getattr(service, hook, None))
+    ]
+    if missing:
+        raise HarnessStartError(
+            f"the egress agent's service has no {', '.join(missing)}: this harness does not"
+            " support this version of the egress agent"
+        )
 
     def app(environ: dict[str, Any], start_response: Any) -> list[bytes]:
         method, path = environ["REQUEST_METHOD"], environ.get("PATH_INFO", "")
@@ -172,7 +189,15 @@ def request() -> dict[str, Any]:
             return {"error": f"no answer within {spec.get('timeout', 60)}s (--timeout)"}
         except (urllib.error.URLError, ConnectionError) as exc:
             if os.path.exists(FAILED_FILE):
-                return {"error": "the agent failed to start (see its log)"}
+                with open(FAILED_FILE, encoding="utf-8", errors="replace") as failed:
+                    reason = failed.read().strip()
+                return {
+                    "error": (
+                        f"the agent failed to start: {reason}"
+                        if reason
+                        else "the agent failed to start (see its log)"
+                    )
+                }
             if time.monotonic() >= deadline:
                 return {"error": f"agent not reachable: {exc}"}
             time.sleep(1)
@@ -225,7 +250,14 @@ def layout() -> dict[str, Any]:
             content: str | None = f.read()
     except FileNotFoundError:
         content = None
-    return {"package_root": root, "marker": content}
+    import importlib.util
+
+    # The egress agent's own package, next to the workdir: absent from apollo-agent's images.
+    egress = (
+        importlib.util.find_spec("hermes") is not None
+        and importlib.util.find_spec("hermes.agent") is not None
+    )
+    return {"package_root": root, "marker": content, "egress": egress}
 
 
 def logs() -> dict[str, Any]:

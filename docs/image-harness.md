@@ -306,15 +306,23 @@ The egress agent, also called the Generic agent, is built from the
 [hermes-agent](https://github.com/monte-carlo-data/hermes-agent) repository, with its
 `scripts/build_slim_generic.sh` for a slim image (its `docs/slim-generic-agent.md`). It installs
 this agent as a Python package and runs its own service, which fetches its operations from
-Monte Carlo instead of answering HTTP calls. Check it with `--target egress`, from a checkout of
-this repository:
+Monte Carlo instead of answering HTTP calls. Check it with `--target egress`. It needs an egress
+agent release of 0.6.6 or later (the first that supports slim images); with an older one the
+agent checks fail. Run the harness from a checkout of this repository at the version the image
+installs, since the import check compares what the image ships with this checkout's locked
+requirements:
+
+```shell
+# the apollo-agent version an egress image installs
+docker run --rm --platform linux/amd64 --entrypoint /app/.venv/bin/pip my-agent:egress show mcd-agent
+```
 
 ```shell
 # in a hermes-agent checkout at the release you run
 scripts/build_slim_generic.sh --integrations postgres,mysql --cloud none \
   --build-number <build_number> --tag my-agent:egress
 
-# in an apollo-agent checkout
+# in an apollo-agent checkout at that version
 python3 scripts/harness/check_agent_image.py --image my-agent:egress --target egress \
   --integrations postgres,mysql --connections connections.json
 ```
@@ -338,17 +346,21 @@ Every check runs, with that image's layout:
   read from the installed package. The image sets no `MCD_INTEGRATIONS`: its service takes the
   selection from the marker when it starts, and so do the image checks, so `image.selection`
   checks that the markers are present and valid, and `image.imports` that the image ships
-  exactly what the service will serve. The entry point checked for health is the image's own
-  command, with no network and no Monte Carlo credentials.
+  exactly what the service will serve. For `image.health` the image runs its own command, so
+  its service does start there, with no network and no Monte Carlo credentials: it cannot
+  reach Monte Carlo.
 - **Agent and connection checks.** The image has none of this repository's HTTP entry points.
-  The harness builds the image's service the way its entry point does, never starts it (so it
-  never contacts Monte Carlo) and turns its log shipping off. Each check is handed to the
+  For these checks the harness builds the image's service the way its entry point does, does
+  not start it (so it never contacts Monte Carlo, even with the network the connection checks
+  need) and turns its log shipping off. Each check is handed to the
   service the way it handles an operation from Monte Carlo: the credentials are resolved, then
   the agent runs it. Health reports the selection under `parameters`; `agent.selection` reads
   it there.
 
 Checked with another target, an egress image fails `agent.health`, and the harness says to use
-`--target egress`.
+`--target egress`. Another image checked with `--target egress` fails the image checks with
+"not an egress agent image". An egress image older than 0.6.6 fails `agent.health`; so does one
+whose service lacks a hook the harness calls, and the failure names that hook.
 
 ## The JSON result
 

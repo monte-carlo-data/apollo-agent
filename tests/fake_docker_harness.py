@@ -162,7 +162,10 @@ def harness(mode: str, stdin: str) -> None:
             emit(HARNESS_RESULT, {"error": "RuntimeError: no apollo agent package"})
         else:
             marker = ",".join(SELECTION) + "\n"
-            emit(HARNESS_RESULT, {"package_root": PACKAGE_ROOT, "marker": marker})
+            emit(
+                HARNESS_RESULT,
+                {"package_root": PACKAGE_ROOT, "marker": marker, "egress": EGRESS},
+            )
         return
     if mode == "info":
         emit(
