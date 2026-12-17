@@ -1090,8 +1090,68 @@ def test_checked_in_expected_warnings_are_well_formed():
 def test_checked_in_expected_warnings_content():
     expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
     assert set(expected) == {"databricks-metastore-sql-warehouse", "bigquery"}
-    assert len(expected["databricks-metastore-sql-warehouse"]) == 8
+    assert (
+        set(expected["databricks-metastore-sql-warehouse"])
+        == DATABRICKS_SYSTEM_TABLE_CHECKS
+    )
     assert list(expected["bigquery"]) == ["validate_external_table_access"]
+
+
+# The Databricks validations that read system tables: the test identity has no access to
+# them on purpose, so each warns on every run.
+DATABRICKS_SYSTEM_TABLE_CHECKS = {
+    "validate_query_log_table_access",
+    "validate_query_log_table_statement_text",
+    "validate_uc_direct_lineage_table_access",
+    "validate_uc_direct_lineage_column_access",
+    "validate_lakeflow_job_table_access",
+    "validate_lakeflow_job_task_table_access",
+    "validate_lakeflow_job_run_table_access",
+    "validate_lakeflow_job_task_run_table_access",
+    "validate_billing_usage_table_access",
+    "validate_billing_list_prices_table_access",
+    "validate_compute_warehouses_table_access",
+    "validate_compute_warehouse_events_table_access",
+    "validate_compute_clusters_table_access",
+    "validate_compute_node_timeline_table_access",
+    "validate_storage_table_metrics_history_table_access",
+    "validate_storage_predictive_optimization_operations_history_table_access",
+    "validate_lakeflow_pipelines_table_access",
+    "validate_lakeflow_pipeline_update_timeline_table_access",
+    "validate_lakeflow_pipeline_events_preview_table_access",
+}
+
+
+def databricks_warn_result(names):
+    failed = [{"name": name, "outcome": mc.WARN} for name in names]
+    return mc.Result("databricks-metastore-sql-warehouse", "conn-db", mc.WARN, failed)
+
+
+def test_checked_in_list_makes_databricks_system_table_warnings_expected():
+    expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
+    result = databricks_warn_result(sorted(DATABRICKS_SYSTEM_TABLE_CHECKS))
+    mc.mark_expected(result, expected["databricks-metastore-sql-warehouse"])
+    assert result.outcome == mc.EXPECTED
+    assert all(f["outcome"] == mc.EXPECTED for f in result.failed_validations)
+
+
+@pytest.mark.parametrize(
+    "new_warning",
+    [
+        "validate_list_tables",
+        # Close to a listed name, but not listed: matching is by exact name.
+        "validate_billing_usage_table_access_v2",
+        "validate_compute_table_access",
+    ],
+)
+def test_checked_in_list_keeps_other_databricks_warnings_warn(new_warning):
+    expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
+    result = databricks_warn_result(
+        [*sorted(DATABRICKS_SYSTEM_TABLE_CHECKS), new_warning]
+    )
+    mc.mark_expected(result, expected["databricks-metastore-sql-warehouse"])
+    assert result.outcome == mc.WARN
+    assert result.failed_validations[0] == {"name": new_warning, "outcome": mc.WARN}
 
 
 def test_run_validation_default_posts_no_body(fake, clock):
