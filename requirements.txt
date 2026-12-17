@@ -370,12 +370,12 @@ pycryptodome==3.21.0
     # via
     #   -r requirements/teradata.in
     #   teradatasql
-pydantic==2.13.5
+pydantic==2.14.0
     # via
     #   -r requirements/mcp.in
     #   mcp
     #   pydantic-settings
-pydantic-core==2.46.5
+pydantic-core==2.50.0
     # via pydantic
 pydantic-settings==2.15.0
     # via mcp
