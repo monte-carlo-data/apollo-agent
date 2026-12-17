@@ -341,8 +341,8 @@ and require registering it again, and while it is on they ignore later changes t
 These steps create a new agent. To switch an existing agent to a custom image, skip steps 3
 and 5: keep its deployment and its current `external_id` (Terraform) or `ExternalId`
 (CloudFormation) value, blank if it has none, and change the image and the remote-upgrade
-setting. If remote upgrades were on, turning them off can replace the agent, and you then
-register it again (step 5).
+setting. With Terraform, if `remote_upgradable` was `true`, the module notes that changing it
+can replace the agent, and you then register it again (step 5).
 
 1. Build the `lambda` target with `--provenance=false` (a BuildKit option, the default builder
    since Docker 23):
@@ -360,9 +360,9 @@ register it again (step 5).
 
 2. Push it to an Amazon ECR repository in the agent's AWS account, in the region you deploy the
    agent to, and note its digest (it starts with `sha256:`). Create the repository first. Lambda
-   must be able to pull from it: in the same account, the principal that deploys the function
-   needs permission to set the repository policy, or the repository policy must already allow
-   the Lambda service to pull (see AWS's
+   must be able to pull from it: in the same account, either the repository policy already
+   allows the Lambda service to pull, or the principal that deploys the function has
+   `ecr:GetRepositoryPolicy` and `ecr:SetRepositoryPolicy` so Lambda can add it (see AWS's
    [Amazon ECR permissions](https://docs.aws.amazon.com/lambda/latest/dg/images-create.html#gettingstarted-images-permissions)
    for Lambda):
 
@@ -392,7 +392,8 @@ register it again (step 5).
      remote_upgradable = false
      ```
 
-     `region` must be the region of the ECR repository from step 2; the module defaults to
+     The module creates the agent in `region` (its AWS provider uses it) and fills it in for the
+     `*`, so `region` must be the region of the ECR repository from step 2; it defaults to
      `us-east-1`.
 
    - CloudFormation, template
@@ -419,10 +420,12 @@ register it again (step 5).
      --expect-integrations snowflake,postgres
    ```
 
-   On a new agent with no connections, it prints the agent's record and the live check
-   (version, build, custom build, integrations), which is the confirmation, then stops with
-   `no connection runs on the agent's deployment <id>`. Run it again after you add connections
-   to validate them.
+   It prints the agent record stored by Monte Carlo (version, build, custom build,
+   integrations; it can lag behind a new image) and the live check (version and build from the
+   running agent), with a `warning:` line for each mismatch with what you expect. That is the
+   confirmation. On a new agent with no connections, it then ends with an `error:` line,
+   `no connection runs on the agent's deployment <id>`, and exit status 2, so don't use it as a
+   CI gate until the agent has connections. Run it again after you add them to validate them.
 
 ### Other platforms
 
@@ -432,7 +435,7 @@ Follow the platform's deployment page with your image.
   such as Artifact Registry, and follow the
   [GCP deployment page](https://docs.getmontecarlo.com/docs/create-and-register-a-gcp-agent).
   The Terraform module
-  [`monte-carlo-data/mcd-agent/google`](https://registry.terraform.io/modules/monte-carlo-data/mcd-agent/google/latest),
+  [`monte-carlo-data/mcd-agent/google`](https://registry.terraform.io/modules/monte-carlo-data/mcd-agent/google/latest)
   takes the image in `image`, and `remote_upgradable = false` turns remote upgrades off.
 - **Azure Functions** (`azure` target): follow the
   [Azure deployment page](https://docs.getmontecarlo.com/docs/create-and-register-an-azure-agent)
