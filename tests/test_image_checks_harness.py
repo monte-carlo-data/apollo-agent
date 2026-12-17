@@ -1388,6 +1388,19 @@ def test_egress_image_without_the_agent_package_fails_image_checks_only(tmp_path
     assert checks["agent.health"]["status"] == "pass"  # the agent checks still run
 
 
+def test_egress_image_before_the_harness_entry_point_fails_only_the_agent_checks(
+    tmp_path,
+):
+    """An egress image older than hermes.agent.harness still passes the import check (its
+    drivers import); agent.health names the version the harness needs, once."""
+    proc, calls, checks = _egress_run(tmp_path, mode="egress-old")
+    assert proc.returncode == 1
+    for check_id in ("image.selection", "image.imports", "image.ldd", "image.health"):
+        assert checks[check_id]["status"] == "pass", proc.stdout
+    assert checks["agent.health"]["status"] == "fail"
+    assert "not supported by the harness" in checks["agent.health"]["summary"]
+
+
 def test_skip_image_checks_skips_the_egress_layout_probe(tmp_path):
     proc, calls, checks = _egress_run(tmp_path, "--skip-image-checks")
     assert proc.returncode == 0, proc.stdout
@@ -1462,6 +1475,7 @@ def test_egress_agent_without_the_entry_point_is_not_supported(monkeypatch, tmp_
     """An egress image older than the harness entry point fails agent.health in the harness's
     words, naming the version it needs."""
     module, _ = _in_container(monkeypatch, harness_module=False)
+    assert module.layout()["harness"] is False  # so the import check leaves it out
     with pytest.raises(module.HarnessStartError) as exc:
         module.egress_app()
     assert "hermes.agent.harness" in str(exc.value)
@@ -1480,12 +1494,19 @@ def test_egress_agent_without_the_entry_point_is_not_supported(monkeypatch, tmp_
 def test_a_missing_module_inside_the_entry_point_is_not_taken_for_an_old_agent(
     monkeypatch,
 ):
+    """Importing the entry point itself fails on another module (a driver it imports): that
+    error is the agent's, not a sign of an egress agent without the entry point."""
     module, _ = _in_container(monkeypatch)
 
-    def broken():
-        raise ModuleNotFoundError("No module named 'psycopg2'", name="psycopg2")
+    class BrokenEntryPoint:
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            if name == "hermes.agent.harness":
+                raise ModuleNotFoundError("No module named 'psycopg2'", name="psycopg2")
+            return None
 
-    monkeypatch.setattr(sys.modules["hermes.agent.harness"], "build_app", broken)
+    monkeypatch.delitem(sys.modules, "hermes.agent.harness")
+    monkeypatch.setattr(sys, "meta_path", [BrokenEntryPoint(), *sys.meta_path])
     with pytest.raises(ModuleNotFoundError, match="psycopg2"):
         module.egress_app()
 
@@ -1498,6 +1519,7 @@ def test_layout_and_manifest_are_found_in_the_installed_package(monkeypatch, tmp
     marker = ROOT / "apollo" / "agent" / "custom_build"  # none, unless built here
     assert found["marker"] == (marker.read_text() if marker.exists() else None)
     assert found["egress"] is True  # the stand-in hermes package
+    assert found["harness"] is True  # with the harness entry point
     assert module._installed(module.MANIFEST_PATH) == str(
         ROOT / "apollo" / "integrations" / "integrations.toml"
     )

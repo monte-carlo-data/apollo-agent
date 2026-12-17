@@ -212,7 +212,14 @@ def layout() -> dict[str, Any]:
         importlib.util.find_spec("hermes") is not None
         and importlib.util.find_spec("hermes.agent") is not None
     )
-    return {"package_root": root, "marker": content, "egress": egress}
+    # Its harness entry point: absent from egress agents older than EGRESS_MIN_VERSION.
+    harness = egress and importlib.util.find_spec(EGRESS_ENTRY_POINT) is not None
+    return {
+        "package_root": root,
+        "marker": content,
+        "egress": egress,
+        "harness": harness,
+    }
 
 
 def logs() -> dict[str, Any]:

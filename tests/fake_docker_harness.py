@@ -17,6 +17,7 @@ Environment:
   ``egress`` (an egress agent image: the agent package and its marker under site-packages, no
   MCD_INTEGRATIONS in the image, the selection under health's ``parameters``),
   ``egress-no-package`` (an egress image whose agent package can't be found),
+  ``egress-old`` (an egress image from before the harness entry point, hermes.agent.harness),
   ``no-entry-point`` (an image without apollo.interfaces, such as an egress image checked as
   another target).
 """
@@ -41,6 +42,8 @@ INTEGRATIONS = {  # integration: (connection types, driver modules)
 SERVED = {t for name in SELECTION for t in INTEGRATIONS[name][0]}
 EGRESS = MODE.startswith("egress")
 PACKAGE_ROOT = "/app/.venv/lib/python3.13/site-packages"
+HARNESS_ENTRY = "hermes.agent.harness"
+OLD_EGRESS = "this egress agent version is not supported by the harness"
 
 
 def option(args: list, flag: str) -> list:
@@ -81,7 +84,14 @@ def probe(request: dict, args: list) -> None:
         emit(
             RESULT,
             {
-                "imports": [{"name": m, "ok": True} for m in request["modules"]],
+                "imports": [
+                    (
+                        {"name": m, "ok": False, "error": f"No module named '{m}'"}
+                        if MODE == "egress-old" and m == HARNESS_ENTRY
+                        else {"name": m, "ok": True}
+                    )
+                    for m in request["modules"]
+                ],
                 "probes": [],
                 "absent": [{"name": m, "ok": True} for m in request.get("absent", [])],
             },
@@ -164,7 +174,12 @@ def harness(mode: str, stdin: str) -> None:
             marker = ",".join(SELECTION) + "\n"
             emit(
                 HARNESS_RESULT,
-                {"package_root": PACKAGE_ROOT, "marker": marker, "egress": EGRESS},
+                {
+                    "package_root": PACKAGE_ROOT,
+                    "marker": marker,
+                    "egress": EGRESS,
+                    "harness": EGRESS and MODE != "egress-old",
+                },
             )
         return
     if mode == "info":
@@ -190,6 +205,10 @@ def harness(mode: str, stdin: str) -> None:
     path = request["path"]
     if MODE == "no-entry-point":
         emit(HARNESS_RESULT, {"error": "the agent failed to start (see its log)"})
+        return
+    if MODE == "egress-old":
+        error = f"the agent failed to start: {OLD_EGRESS}: it has no {HARNESS_ENTRY}"
+        emit(HARNESS_RESULT, {"error": error})
         return
     if path == "/api/v1/test/health" and EGRESS:
         body = {

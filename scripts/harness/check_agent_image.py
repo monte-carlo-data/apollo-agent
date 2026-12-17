@@ -1005,7 +1005,9 @@ def register_egress_target(docker: Docker, image: str) -> str | None:
     check_image.TARGETS[EGRESS] = check_image.Target(
         python=EGRESS_PYTHON,
         workdir=found["package_root"],
-        entry_modules=EGRESS_ENTRY_MODULES,
+        # An egress agent older than the harness entry point has none to import: its import
+        # check covers the drivers only, and agent.health says which version the harness needs.
+        entry_modules=EGRESS_ENTRY_MODULES if found.get("harness") is not False else (),
         env=env,
         # The image's own command, run with no Monte Carlo credentials and no network.
         servers=(check_image.Server(EGRESS),),

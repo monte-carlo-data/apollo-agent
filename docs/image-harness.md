@@ -308,8 +308,9 @@ The egress agent, also called the Generic agent, is built from the
 this agent as a Python package and runs its own service, which fetches its operations from
 Monte Carlo instead of answering HTTP calls. Check it with `--target egress`. It needs an egress
 agent release of 0.6.9 or later, the first with the entry point the harness uses
-(`hermes.agent.harness`); with an older one the agent checks fail and say so. Run the harness from a checkout of this repository at the version the image
-installs, since the import check compares what the image ships with this checkout's locked
+(`hermes.agent.harness`). With an older one the image checks still run (the import check leaves
+that entry point out) and the agent checks fail and say so. Run the harness from a checkout of
+this repository at the version the image installs, since the import check compares what the image ships with this checkout's locked
 requirements:
 
 ```shell
@@ -330,10 +331,10 @@ python3 scripts/harness/check_agent_image.py --image my-agent:egress --target eg
 ```
 ==> checking my-agent:egress (egress target)
 PASS  image.selection: MCD_INTEGRATIONS=mysql,postgres: custom build marker lists mysql,postgres; MCD_INTEGRATIONS=mysql,postgres: cloud marker names none
-PASS  image.imports: MCD_INTEGRATIONS=mysql,postgres: 6/6 imports and probes (12 not shipped), 30/30 driver and SDK modules of the other integrations and clouds absent (cloud none)
+PASS  image.imports: MCD_INTEGRATIONS=mysql,postgres: 4/4 imports and probes (12 not shipped), 30/30 driver and SDK modules of the other integrations and clouds absent (cloud none)
 PASS  image.ldd: ldd: 86 shared objects resolve (/usr/bin/ldd)
-PASS  image.health: egress entrypoint health: HTTP 200, version 0.6.7,883
-PASS  agent.health: agent 0.6.7 (build 883) answered health in 1s
+PASS  image.health: egress entrypoint health: HTTP 200, version 0.6.9,901
+PASS  agent.health: agent 0.6.9 (build 901) answered health in 1s
 PASS  agent.selection: the image serves mysql, postgres
 PASS  agent.refusal: every left-out integration is refused with IntegrationNotAvailableError: aws-services, ... , trino
 PASS  connection.warehouse: postgres: connected and authenticated in 0.3s
@@ -359,8 +360,8 @@ Every check runs, with that image's layout:
 
 Checked with another target, an egress image fails `agent.health`, and the harness says to use
 `--target egress`. Another image checked with `--target egress` fails the image checks with
-"not an egress agent image". An egress image older than 0.6.9 fails `agent.health` with "this
-egress agent version is not supported by the harness".
+"not an egress agent image". An egress image older than 0.6.9 passes the image checks and fails
+`agent.health` with "this egress agent version is not supported by the harness".
 
 ## The JSON result
 
