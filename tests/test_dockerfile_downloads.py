@@ -1,6 +1,6 @@
 """Checks that files the Dockerfile downloads are verified against a pinned SHA-256.
 
-Three properties, read from the Dockerfile text:
+Four properties, read from the Dockerfile text:
 
 1. Every file a `curl`/`wget` command writes has a `sha256sum` check (`-c` or `--check`,
    with `--strict`) against a `*_SHA256` build argument, in the same `RUN`, before the
