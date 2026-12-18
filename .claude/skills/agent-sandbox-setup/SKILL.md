@@ -12,8 +12,8 @@ customers build `proxied` (old name `generic`) themselves
 (`docs/custom-images.md`). A change that breaks an image costs far more than a
 failing unit test, so say exactly what you ran and what you did not.
 
-This file is a guide to the repo's own tooling, not a copy of it. When it
-disagrees with one of these, follow that file and say so in your report:
+When this file disagrees with one of these, follow that file and say so in
+your report:
 
 | Topic | Source of truth |
 |---|---|
@@ -31,14 +31,18 @@ disagrees with one of these, follow that file and say so in your report:
 
 - Run everything non-interactively. Never wait on a prompt.
 - Never pipe a downloaded script into a shell (`curl … | sh`). Install tools
-  through a package manager (`uv` is on PyPI: `pip install uv`).
+  through a package manager. Use the sandbox's own `uv` when it has one, and
+  upgrade it only if a command here needs a newer one. If it has none, install
+  it from PyPI with `pipx`, or with `pip` inside a venv (a Debian or Ubuntu
+  system Python refuses a plain `pip install`).
 - Never claim a check passed if you did not run it. If a check can't run here,
   report it as blocked and say why. "CI will run it" is not a pass.
 - Don't rename the branch, change pipeline parameters or trigger pipelines to
   get a CI job the branch would not get by itself.
-- This repository is public, and so are its CI logs and pull requests. Put no
-  secrets, account ids, internal host names or internal test results in a
-  commit, a PR description or a comment.
+- This repository is public, and so are its CI logs and pull requests. Results
+  of what you ran in the sandbox belong in the PR. Secrets, account ids,
+  internal host names, and results or identifiers from company environments
+  (deployed agents, real connections) do not.
 
 ## 1. Environment
 
@@ -65,18 +69,23 @@ uv pip install --python .venv \
   -r requirements-lambda.txt -r requirements-azure.txt
 ```
 
-What goes wrong when this is cut short:
+`uv venv --python` downloads that interpreter from outside the package index
+when the sandbox doesn't have it. Such an interpreter may have no default CA
+file. Check right after creating a venv:
 
-- `setuptools` is in no requirements file, and a new venv does not include it.
-  The git client imports `distutils`, which on Python 3.12+ only exists through
-  the setuptools shim, and `tests/test_packages.py` needs it too.
-- With only `requirements.txt` and `requirements-dev.txt`, the tests that
-  import the Azure Functions and Google Cloud logging SDKs fail to collect.
-- An interpreter that `uv` downloaded may have no default CA file. If the tests
-  in `tests/test_aws_ca_bundle.py` fail, check
-  `ssl.get_default_verify_paths().cafile`. When it is `None`, install the OS
-  `ca-certificates` package and set
-  `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`.
+```bash
+.venv/bin/python -c "import ssl; print(ssl.get_default_verify_paths().cafile)"
+```
+
+If it prints `None`, install the OS `ca-certificates` package and set
+`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` for every pytest run below,
+in both lanes. Without it tests in `tests/test_aws_ca_bundle.py` fail.
+
+Don't cut the install short. `setuptools` is in no requirements file and a
+new venv has none: the git client imports `distutils`, which on Python 3.12+
+exists only through the setuptools shim, and `tests/test_packages.py` needs it.
+Without the cloudrun, lambda and azure files, the tests that import those
+platforms' SDKs fail to collect.
 
 ## 2. Lint and tests
 
@@ -99,14 +108,12 @@ job, inside the `tests` Docker stage, which has no `scripts/`, `.in` files or
 `setup.py`, so some tests skip there. A run from the full checkout is a
 combination CI does not run: report it as that.
 
-`pyright` needs Node.js. With none on `PATH` the pip package downloads one at
-first run. Where only the package index is reachable, install
-`pyright[nodejs]` at the version `requirements-dev.txt` pins: it brings Node
-as a wheel (one extra, unpinned package, in the sandbox only).
+`pyright` needs Node.js. With none on `PATH`, install `pyright[nodejs]` at
+the version `requirements-dev.txt` pins before running it: it brings Node as
+a wheel (one extra, unpinned package, in the sandbox only).
 
-If test modules fail to collect, fix the sandbox (step 1) before you report.
-If you can't, report the suite as blocked for those modules and name them.
-Don't report a pass with modules left out.
+If test modules fail to collect, fix the sandbox (step 1). If you can't,
+report the suite as blocked for those modules, by name, not as a pass.
 
 ### The azure lane
 
@@ -114,13 +121,15 @@ Don't report a pass with modules left out.
 the azure image's newer one as well, so a new pin must install on both. CI
 runs the suite on the newer one in `run-test-docker-azure` (the `tests-azure`
 target) on every branch. Run it here too when the change touches
-`requirements.txt`, `requirements-azure*` or the `azure` stage and that
-interpreter is available; otherwise report it as blocked.
+`requirements.txt`, `requirements-azure*` or the `azure` stage. An interpreter
+`uv` can download counts as available; if there is none, report the lane as
+blocked.
 
 Create a second venv outside the repo, so git, black and pyright never see it.
-Install `setuptools`, `requirements.txt`, `requirements-azure.txt`,
-`requirements-dev.txt` and `requirements-cloudrun.txt`, as the `azure` and
-`tests-azure` stages do, and run `pytest tests` again.
+Install the step 1 `setuptools` pin, `requirements.txt`,
+`requirements-azure.txt`, `requirements-dev.txt` and
+`requirements-cloudrun.txt`, and run `pytest tests` again. This is close to
+the `tests-azure` stage, not identical: the stage runs inside the image.
 
 ## 3. Changing dependency pins
 
@@ -132,11 +141,14 @@ wrong:
   lists the package; `requirements.in` only includes them, and a package in
   several of those files has the same specifier in each. Per-image additions:
   `requirements-{dev,azure,cloudrun,lambda}.in`.
-- **A transitive package** is in no `.in` file. The repo does it two ways:
-  `--upgrade-package <pkg>` on the lock alone, or a version floor in the `.in`
-  file of what pulls it in, plus a `scope = "transitive"` entry in
-  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`). Any dependency
-  added to or removed from a `.in` file needs its manifest entry.
+- **A transitive package** is in no `.in` file. For a vulnerability fix, add
+  a version floor to the `.in` file of what pulls it in, with the advisory id
+  in a comment, plus a `scope = "transitive"` entry in
+  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`): the floor keeps
+  a later recompile from going below the fixed version. The existing floors
+  under `requirements/` do it this way; the README states no rule. For any
+  other bump, `--upgrade-package <pkg>` on the lock alone is enough. Any
+  dependency added to or removed from a `.in` file needs its manifest entry.
 - **Tool.** `pip-compile`, at the `pip-tools` version the README names. Not
   `uv pip compile`: the tests and `scripts/select_requirements.py` parse
   pip-compile's `# via` lines.
@@ -145,13 +157,22 @@ wrong:
   and `git`, on a linux/x86_64 sandbox, should give the same result: check the
   diff. On any other platform this step is blocked: environment markers
   resolve differently and packages drop out of the lock.
-- **Order and scope.** Compile `requirements.txt` first; it constrains the
-  other four. Bump with `--upgrade-package <pkg>`, never a full `--upgrade`.
+- **Order and scope.** Compile all five files as the README does,
+  `requirements.txt` first. Add `--upgrade-package <pkg>` to the command of
+  each file that pins the package in its own `.in`; for a package of
+  `requirements.txt` that is that command alone, and the constraint carries
+  the version to the other four. Never a full `--upgrade`.
 - **The diff.** Explain every pin that moved: a bump can move its own
-  dependencies and `# via` lines. Leave out header-only changes (the README
-  names the one pip-tools adds).
+  dependencies and `# via` lines. Keep each file's header as it is on the base
+  branch (pip-tools may add or drop `--no-index` in the command line): revert
+  a file whose only change is the header, and in a file with a real change
+  restore the header line.
 
-Then run `tests/test_requirements.py` and `tests/test_impact_map_manifest.py`.
+**Then test the new lock, not the old venv.** Re-run the step 1 install, check
+the installed version is the new one (`uv pip show --python .venv <pkg>`), and
+run all of step 2 again, and the azure lane if it applies.
+`tests/test_requirements.py` and `tests/test_impact_map_manifest.py` read the
+files, not the venv: they pass with the old version still installed.
 
 **Vulnerability fixes.** A lock bump may not clear a scanner finding on an
 image. The `Dockerfile` carries other copies: packages vendored inside
@@ -180,8 +201,7 @@ they select for your change.
 
 `build-ok`, the required check, needs every job the branch got. So a broken
 image fails the PR, for the selected targets only: a packaging change can
-select none (a dev-only bump), and then no image is built. You don't need to
-write your own import smoke tests for images.
+select none (a dev-only bump). Don't write your own image smoke tests.
 
 What does **not** run on an automated agent's branch:
 
@@ -193,10 +213,9 @@ What does **not** run on an automated agent's branch:
 - Anything else against a live data source: connection validation, metadata
   collection, query logs, monitors. No branch job covers these.
 
-The merge queue builds `azure`, `cloudrun`, `aws_proxied` and `lambda` again,
-runs the image checks on them and upgrades the golden agents (README, "Where
-CI pushes images"). That is after the PR is opened, so it does not replace
-the report below.
+The merge queue checks `azure`, `cloudrun`, `aws_proxied` and `lambda` again
+and upgrades the golden agents (README, "Where CI pushes images"), after the
+PR is opened: it does not replace the report below.
 
 ## 5. Checks you can run before pushing
 
@@ -209,10 +228,8 @@ python3 scripts/impact_map.py --base origin/main --head HEAD
 python3 scripts/impact_map.py --base origin/main --head HEAD --format markdown
 ```
 
-The JSON lists `image_targets`, `platforms`, `connection_types`,
-`manual_checks` and `unmapped_packages` (non-empty means it selected
-everything). The markdown form is the manual checklist; it prints nothing when
-there are no manual checks.
+`docs/impact-map.md` describes the JSON fields. The markdown form is the
+manual checklist; it prints nothing when there are no manual checks.
 
 **Image checks.** Only with a working Docker daemon and several GB of free
 disk per image:
@@ -224,13 +241,20 @@ make image-check TARGET=<target from image_targets>
 Without Docker, or when a build runs out of disk, report it as blocked in the
 sandbox and name the `image-check-<target>` CI jobs that cover it.
 
-**Slim installs** (`make slim-core`, `make slim-extras
-SLIM_INTEGRATIONS="<name> <name>"`). No Docker; needs the package index.
-`scripts/slim_checks/run.sh` uses the interpreter in `PYTHON` (default:
-`python3` on `PATH`), which must be the `system-base` version with the `pip`
-and `venv` modules. A `uv venv` has no pip: pass `PYTHON=<path>` to a seeded
-venv's or a system interpreter, or report it as blocked. Extras that use
-`pyodbc`, such as `sql-server`, need unixODBC.
+**Slim installs.** No Docker; needs the package index.
+
+```bash
+make slim-core PYTHON=<interpreter>
+make slim-extras PYTHON=<interpreter> SLIM_INTEGRATIONS="<name> <name>"
+```
+
+`PYTHON` (default: `python3` on `PATH`) must be the `system-base` version
+with the `pip` and `venv` modules: a `uv venv --seed` one or a system one. If
+there is none, report it as blocked. An empty `SLIM_INTEGRATIONS` runs every
+integration, which is what CI runs for a requirements change and takes long.
+Run at least the integrations whose `requirements/<name>.in` is on the changed
+package's `# via` chain in `requirements.txt`, and report the rest as left to
+the `slim-extras` CI job. Extras that use `pyodbc` need unixODBC.
 
 ## Report
 
@@ -240,6 +264,7 @@ In the pull request description, say:
   counts. For each one you did not run: blocked, and why.
 - For a dependency change: every pin that moved, and why.
 - For a vulnerability fix: whether you read the fixed version in each image.
+  A version installed in the venv is not evidence for an image.
 - From the impact map: the image targets, the connection types and the manual
   checklist.
 - What is still unverified when the PR opens. For a packaging change on an
