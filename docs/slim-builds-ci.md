@@ -39,8 +39,8 @@ venv. Then:
 1. none of the manifest's driver modules (`imports`) is installed;
 2. the installed agent (`apollo.agent.agent`) and its manifest load from the wheel, run from a
    directory outside the checkout;
-3. each entry point of the shipped images (generic, AWS, Azure, Lambda) imports in a fresh
-   interpreter. The entry points live in `apollo/interfaces/`, which the package does not ship,
+3. each entry point of the shipped images (proxied (`apollo.interfaces.generic`), AWS, Azure,
+   Lambda) imports in a fresh interpreter. The entry points live in `apollo/interfaces/`, which the package does not ship,
    so these import from the checkout (with the rest of `apollo` from the wheel or the checkout,
    whichever comes first on the path);
 4. `tests/test_core_starts_alone.py`: the entry points import no driver, and with every driver

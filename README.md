@@ -72,11 +72,6 @@ docker run --rm --name local_agent -p8081:8081 -ePORT=8081 -it local_agent
 To build an image with only the integrations you use (for example `--build-arg MCD_INTEGRATIONS=snowflake`),
 see [docs/custom-images.md](docs/custom-images.md).
 
-Or running the latest dev image from DockerHub:
-```shell
-docker run --rm --name dev_agent -p8081:8081 -ePORT=8081 -it montecarlodata/pre-release-agent:latest-generic
-```
-
 And you can run the unit tests in Docker:
 ```shell
 docker build -t test_agent --target tests --platform=linux/amd64 --build-arg CACHEBUST="`date`" --progress=plain .
