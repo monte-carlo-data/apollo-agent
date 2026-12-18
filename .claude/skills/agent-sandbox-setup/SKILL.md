@@ -33,8 +33,9 @@ your report:
 - Never pipe a downloaded script into a shell (`curl … | sh`). Install tools
   through a package manager. Use the sandbox's own `uv` when it has one, and
   upgrade it only if a command here needs a newer one. If it has none, install
-  it from PyPI with `pipx`, or with `pip` inside a venv (a Debian or Ubuntu
-  system Python refuses a plain `pip install`).
+  it from PyPI with `pipx`, or with `pip` inside a venv outside the repo (a
+  Debian or Ubuntu system Python refuses a plain `pip install`), and put that
+  venv's `bin` on `PATH`.
 - Never claim a check passed if you did not run it. If a check can't run here,
   report it as blocked and say why. "CI will run it" is not a pass.
 - Don't rename the branch, change pipeline parameters or trigger pipelines to
@@ -98,19 +99,26 @@ MCD_REQUIRE_ALL_DRIVERS=1 .venv/bin/python -m pytest -p no:cacheprovider \
 ```
 
 The first three are steps of the `run-linter` job. That job has one more, "CI
-script tests", in a bare venv with only `pytest` and `boto3`: run it as
-written there when the change touches `scripts/`, `.circleci/` or the
-`Dockerfile`, which those tests guard. (`make test-image-checks` runs only some
-of those files, with the `python3` on `PATH`.)
+script tests", in a bare venv with only `pytest`, `boto3` and `botocore`: run
+it as written there when the change touches `scripts/`, `.circleci/` or the
+`Dockerfile`, which those tests guard. Its first line calls `python`; where the
+sandbox has none, create the bare venv with `.venv/bin/python -m venv` instead.
+(`make test-image-checks` runs only some of those files, with the `python3` on
+`PATH`.)
 
 The last command is not a CI job. CI runs the suite in the `run-test-docker`
 job, inside the `tests` Docker stage, which has no `scripts/`, `.in` files or
 `setup.py`, so some tests skip there. A run from the full checkout is a
 combination CI does not run: report it as that.
 
-`pyright` needs Node.js. With none on `PATH`, install `pyright[nodejs]` at
-the version `requirements-dev.txt` pins before running it: it brings Node as
-a wheel (one extra, unpinned package, in the sandbox only).
+`pyright` needs Node.js. With none on `PATH`, install `pyright[nodejs]` into
+`.venv`, at the version `requirements-dev.txt` pins, before running it: it
+brings Node as a wheel (one extra, unpinned package, in the sandbox only).
+
+```bash
+uv pip install --python .venv \
+  "pyright[nodejs]==$(grep -oE '^pyright==[0-9.]+' requirements-dev.txt | cut -d= -f3)"
+```
 
 If test modules fail to collect, fix the sandbox (step 1). If you can't,
 report the suite as blocked for those modules, by name, not as a pass.
@@ -125,11 +133,20 @@ target) on every branch. Run it here too when the change touches
 `uv` can download counts as available; if there is none, report the lane as
 blocked.
 
-Create a second venv outside the repo, so git, black and pyright never see it.
-Install the step 1 `setuptools` pin, `requirements.txt`,
-`requirements-azure.txt`, `requirements-dev.txt` and
-`requirements-cloudrun.txt`, and run `pytest tests` again. This is close to
-the `tests-azure` stage, not identical: the stage runs inside the image.
+Create a second venv outside the repo, so git, black and pyright never see it,
+and run the suite again:
+
+```bash
+uv venv --python <version from the azure stage> /opt/azure-venv
+uv pip install --python /opt/azure-venv \
+  "$(grep -o 'setuptools==[0-9.]*' .circleci/continue_config.yml | head -1)" \
+  -r requirements.txt -r requirements-azure.txt -r requirements-dev.txt \
+  -r requirements-cloudrun.txt
+/opt/azure-venv/bin/python -m pytest -p no:cacheprovider tests
+```
+
+Do the step 1 CA file check on this interpreter too. This is close to the
+`tests-azure` stage, not identical: the stage runs inside the image.
 
 ## 3. Changing dependency pins
 
@@ -142,11 +159,16 @@ wrong:
   several of those files has the same specifier in each. Per-image additions:
   `requirements-{dev,azure,cloudrun,lambda}.in`.
 - **A transitive package** is in no `.in` file. For a vulnerability fix, add
-  a version floor to the `.in` file of what pulls it in, with the advisory id
-  in a comment, plus a `scope = "transitive"` entry in
-  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`): the floor keeps
+  a version floor (`<pkg>>=<fixed version>`), with the advisory id in a
+  comment, to every file under `requirements/` that reaches the package: walk
+  up its `# via` lines in `requirements.txt` until you reach `-r
+  requirements/<name>.in` lines, through parents that are transitive
+  themselves. Use the same specifier in each file. Add a
+  `<pkg> = { scope = "transitive" }` entry to
+  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`). The floor keeps
   a later recompile from going below the fixed version. The existing floors
-  under `requirements/` do it this way; the README states no rule. For any
+  under `requirements/` do it this way (`pyasn1` is one, in several files and
+  the manifest); the README states no rule. For any
   other bump, `--upgrade-package <pkg>` on the lock alone is enough. Any
   dependency added to or removed from a `.in` file needs its manifest entry.
 - **Tool.** `pip-compile`, at the `pip-tools` version the README names. Not
@@ -170,7 +192,8 @@ wrong:
 
 **Then test the new lock, not the old venv.** Re-run the step 1 install, check
 the installed version is the new one (`uv pip show --python .venv <pkg>`), and
-run all of step 2 again, and the azure lane if it applies.
+run all of step 2 again, and the azure lane if it applies. The install never
+removes a package: if the recompile dropped one from a lock, recreate the venv.
 `tests/test_requirements.py` and `tests/test_impact_map_manifest.py` read the
 files, not the venv: they pass with the old version still installed.
 
@@ -254,7 +277,9 @@ there is none, report it as blocked. An empty `SLIM_INTEGRATIONS` runs every
 integration, which is what CI runs for a requirements change and takes long.
 Run at least the integrations whose `requirements/<name>.in` is on the changed
 package's `# via` chain in `requirements.txt`, and report the rest as left to
-the `slim-extras` CI job. Extras that use `pyodbc` need unixODBC.
+the `slim-extras` CI job. A `requirements/cloud-<name>.in` on that chain is a
+cloud, not an integration: `slim-core` covers the clouds. Extras that use
+`pyodbc` need unixODBC.
 
 ## Report
 
