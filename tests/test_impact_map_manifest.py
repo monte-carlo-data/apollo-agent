@@ -192,7 +192,7 @@ def test_requirements_files_match_dockerfile():
     for target in SHIPPED_STAGES:
         assert target in stages, f"Dockerfile has no `{target}` stage"
     # aws_proxied is proxied with a different CMD: it must install exactly the same files
-    assert stages.get("aws_proxied") == stages["generic"]
+    assert stages.get("aws_proxied") == stages["proxied"]
     from_dockerfile = {
         name: sorted(t for t in SHIPPED_STAGES if name in stages[t])
         for name in MANIFEST.requirements_files

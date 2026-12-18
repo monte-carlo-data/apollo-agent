@@ -1140,9 +1140,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--target",
         required=True,
-        type=canonical_target,
-        choices=sorted(TARGETS),
-        help=f"the Dockerfile target; {', '.join(sorted(TARGET_ALIASES))} still accepted",
+        choices=sorted([*TARGETS, *TARGET_ALIASES]),
+        help="the Dockerfile target (generic is the old name of proxied)",
     )
     parser.add_argument(
         "--image", help="image to check (default: apollo-check:<target>)"
@@ -1156,6 +1155,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"comma-separated subset of {','.join(ALL_CHECKS)}",
     )
     args = parser.parse_args(argv)
+    # The default image name keeps the name given (apollo-check:generic for --target generic).
+    args.target_name = args.target
+    args.target = canonical_target(args.target)
     args.checks = [c for c in args.checks.split(",") if c]
     unknown = sorted(set(args.checks) - set(ALL_CHECKS))
     if unknown:
@@ -1166,7 +1168,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     require_python()
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    image = args.image or f"apollo-check:{args.target}"
+    image = args.image or f"apollo-check:{args.target_name}"
     report = Checker(args.target, image, args.expected_version).run(args.checks)
     return summarize(report)
 

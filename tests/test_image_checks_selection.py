@@ -264,7 +264,7 @@ def test_cloud_packages_an_integration_already_installs_are_not_repeated(tmp_pat
     assert "google-cloud-storage" in gcp and "google-auth" not in gcp
 
 
-def test_generic_selection_needs_a_cloud(tmp_path):
+def test_proxied_selection_needs_a_cloud(tmp_path):
     proc = _run_select(tmp_path, "snowflake")
     assert proc.returncode == 0, proc.stderr
     proxied = tmp_path / "out" / "clouds" / "proxied"
@@ -273,7 +273,7 @@ def test_generic_selection_needs_a_cloud(tmp_path):
 
 
 @pytest.mark.parametrize("cloud", [*_TARGET_CLOUDS, "none", " GCP "])
-def test_generic_gets_the_cloud_it_names(tmp_path, cloud):
+def test_proxied_gets_the_cloud_it_names(tmp_path, cloud):
     proc = _run_select(tmp_path, "snowflake", "--cloud", cloud)
     assert proc.returncode == 0, proc.stderr
     out = tmp_path / "out"

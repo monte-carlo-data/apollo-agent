@@ -115,7 +115,7 @@ recognise (see "How your credentials are handled"). To see it, run again with
 | Option | Meaning |
 |---|---|
 | `--image` | The image to check, as a local tag or id (build or pull it first). Required. |
-| `--target` | The Dockerfile target it was built from: `proxied` (`generic`, its old name, is still accepted), `aws_proxied`, `cloudrun`, `lambda` or `azure`; `egress` for an egress (Generic) agent image built from the hermes-agent repository (see [The egress agent image](#the-egress-generic-agent-image)). Required. |
+| `--target` | The Dockerfile target it was built from: `proxied` (`generic`, its old name, is still accepted and reported as `proxied` in the output and the JSON result), `aws_proxied`, `cloudrun`, `lambda` or `azure`; `egress` for an egress (Generic) agent image built from the hermes-agent repository (see [The egress agent image](#the-egress-generic-agent-image)). Required. |
 | `--integrations` | The integrations you built it with, as you passed them to `MCD_INTEGRATIONS` (`all` for a full image). The check fails when the image serves anything else. Without it, the harness reports what the image serves. |
 | `--connections` | A connections file (below). Without it, only static checks run and the container has no network at all. |
 | `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. `host` is refused: it would expose the agent's unauthenticated endpoint on your machine. |

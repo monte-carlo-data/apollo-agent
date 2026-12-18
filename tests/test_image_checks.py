@@ -114,6 +114,8 @@ def test_generic_is_still_accepted_as_the_old_name_of_proxied():
     assert check_image.parse_args(["--target", "proxied"]).target == "proxied"
     assert check_image.canonical_target("generic") == "proxied"
     assert check_image.canonical_target("lambda") == "lambda"
+    # The default image name keeps the name given.
+    assert check_image.parse_args(["--target", "generic"]).target_name == "generic"
 
 
 # -- checks against a fake docker ------------------------------------------------------
