@@ -1,25 +1,36 @@
 ---
 name: agent-sandbox-setup
 description: >-
-  Set up a fresh, non-interactive agent sandbox for apollo-agent so lint and
-  tests can run, and verify the shipped Docker images when a change touches
-  packaging. Only when explicitly invoked to prepare an automated sandbox; do
-  not auto-select for interactive human sessions.
-disable-model-invocation: true
+  Use when an automated coding agent works on apollo-agent in a fresh,
+  non-interactive sandbox, for example to prepare a dependency bump or a
+  vulnerability fix: sets up the environment so lint and tests run, says what
+  CI checks on the branch and what it does not, and what the pull request must
+  report as unverified. Not needed in an interactive session on a machine that
+  is already set up.
 ---
 
 # Agent sandbox setup
 
-Prepare a fresh, automated sandbox so this repo's checks can run, and decide
-which extra checks a change needs. This repo ships one agent as several Docker
-images (`generic`, `cloudrun`, `lambda`, `azure`, plus the discontinued
-`aws_proxied`) that customers
-run in their own infrastructure, so a change that breaks an image is far more
-costly than a failing unit test.
+This repo ships one agent as several Docker images (`proxied`, `cloudrun`,
+`lambda`, `azure`, plus `aws_proxied` and the old name `generic`) that
+customers run in their own infrastructure. A change that breaks an image costs
+far more than a failing unit test, so say exactly what you ran and what you
+did not.
 
-Treat the steps below as intent, not a script. The source of truth is the
-`Dockerfile` and `.circleci/config.yml`; if they disagree with this file,
-follow them.
+This file is a guide to the repo's own tooling, not a copy of it. When it
+disagrees with one of these, follow that file and say so in your report:
+
+| Topic | Source of truth |
+|---|---|
+| Stages, base images, Python versions | `Dockerfile` |
+| CI jobs and their commands | `.circleci/continue_config.yml` (`.circleci/config.yml` is only the setup job that renders it) |
+| Which jobs a branch gets | `scripts/image_checks/pipeline_setup.py` |
+| Requirements layout | `docs/requirements.md` |
+| Changing a pin | `README.md`, "Fixing Vulnerabilities and Verifying Library Upgrades" |
+| Image checks | `docs/image-contract-tests.md`, `Makefile` |
+| What a packaging change can break | `docs/impact-map.md` |
+| Slim installs and slim images | `docs/slim-builds-ci.md`, `docs/custom-images.md` |
+| Branch image on a test agent (Layer 3) | `docs/layer3.md` |
 
 ## Ground rules
 
@@ -27,162 +38,201 @@ follow them.
 - Never pipe a downloaded script into a shell (`curl … | sh`). Install tools
   through a package manager.
 - Never claim a check passed if you did not run it. If a check can't run here,
-  report it as blocked and say why.
+  report it as blocked and say why. "CI will run it" is not a pass.
+- This repository is public, and so are its CI logs and pull requests. Put no
+  secrets, account ids, internal host names or internal test results in a
+  commit, a PR description or a comment.
 
-## 1. Python version
+## 1. Environment
 
-Read the versions from the `Dockerfile`, don't hardcode them:
+**Python version.** Read it from the `Dockerfile`, don't hardcode it:
 
 - Most images: the `system-base` stage (`FROM python:<version>-slim`). The
   `requirements*.txt` headers are compiled for the same `major.minor`.
-- `azure`: the `azure` stage's base image tag (`python:4-python<version>`). It
-  runs a newer Python than the other images.
+- `azure`: the `azure` stage's base image tag (`…/python:4-python<version>`).
+  It runs a newer Python than the other images.
 
-## 2. System libraries
+**System library.** `pyodbc` loads unixODBC (`libodbc.so.2`) at import time.
+Install it with the OS package manager (Debian/Ubuntu: `unixodbc`, as the
+`slim-extras` CI job does). Without it the SQL Server, Fabric and dedicated
+SQL pool test modules fail to collect, and so does part of
+`tests/test_integrations.py`.
 
-`pyodbc` needs the unixODBC runtime (`libodbc.so.2`) at import time. Install it
-through the OS package manager (Debian/Ubuntu: `libodbc2`, or `unixodbc` on
-older releases). Nothing else is needed for the unit tests: the Oracle driver
-runs in thin mode, and `teradatasql`, `ibm-db` and `psycopg2-binary` bundle
-their native code. `ibm-db` is only installed on x86_64.
-
-## 3. Virtual environment and dependencies
-
-Create the venv at `.venv` in the repo root. Pyright is configured to look
-there (`[tool.pyright]` in `pyproject.toml`).
-
-Install every requirements file into it, as CI's `run-linter` job does, plus
-`setuptools`:
+**Virtual environment.** Create it at `.venv` in the repo root: pyright is
+configured to look there (`[tool.pyright]` in `pyproject.toml`). Install what
+the `run-linter` CI job installs: all five requirements files, plus
+`setuptools` at the version that job pins.
 
 ```bash
-uv venv --python <version from step 1> .venv
-uv pip install --python .venv setuptools \
+uv venv --python <version from system-base> .venv
+uv pip install --python .venv \
+  "$(grep -o 'setuptools==[0-9.]*' .circleci/continue_config.yml | head -1)" \
   -r requirements.txt -r requirements-dev.txt -r requirements-cloudrun.txt \
   -r requirements-lambda.txt -r requirements-azure.txt
 ```
 
-`setuptools` isn't in the requirements, and new venvs don't include it. The
-git client imports `distutils`, which on Python 3.12+ only exists through the
-setuptools shim; without it, the `test_git_*` modules fail to collect.
+Two things go wrong when this is cut short:
 
-## 4. Lint and tests
+- `setuptools` is in no requirements file, and a new venv does not include it.
+  The git client imports `distutils`, which on Python 3.12+ only exists through
+  the setuptools shim, and `tests/test_packages.py` needs it too.
+- With only `requirements.txt` and `requirements-dev.txt`, the tests that
+  import the Azure Functions and Google Cloud logging SDKs fail to collect.
 
-Mirror CI (`run-linter`, `run-test-docker`). The pip `pyright` package needs
-Node.js, which CI's lint image ships. In the sandbox, install the `nodejs`
-extra at the pinned version:
+## 2. Lint and tests
+
+Run what the `run-linter` job runs. The pip `pyright` package needs Node.js,
+which CI's lint image has. If the sandbox has no Node.js, install the `nodejs`
+extra at the pinned version first:
 
 ```bash
-uv pip install --python .venv "pyright[nodejs]==<version pinned in requirements-dev.txt>"
+uv pip install --python .venv "$(grep -E '^pyright==' requirements-dev.txt | sed 's/pyright/pyright[nodejs]/')"
+```
+
+```bash
 .venv/bin/black --check .
 .venv/bin/pyright
-PYTHONPATH=. .venv/bin/pytest tests
+.venv/bin/python -m pytest -p no:cacheprovider tests
+MCD_REQUIRE_ALL_DRIVERS=1 .venv/bin/python -m pytest -p no:cacheprovider \
+  tests/test_requirements.py tests/test_image_checks_selection.py tests/test_packages.py
 ```
 
-## 5. The azure lane
+The last command is the job's "requirements layout and package tests" step:
+with `MCD_REQUIRE_ALL_DRIVERS=1` the tests that need every driver installed
+run and do not skip.
 
-Run this lane when the change touches `requirements.txt`, `requirements-azure*`,
-or the `azure` stage. The `azure` image runs on a different Python version, and
-CI runs the suite against it separately (`tests-azure`).
+If the change touches `scripts/`, also run that job's "CI script tests" step
+as written there. It uses a bare venv with only `pytest` and `boto3`, because
+those scripts must work with the standard library alone. `make
+test-image-checks` runs the image-check part of it.
 
-Create a second venv with the azure Python version. Install `setuptools`,
+If test modules fail to collect, fix the sandbox (see step 1) before you
+report. If you can't, report the suite as blocked for those modules and name
+them. Don't report a pass with modules left out.
+
+### The azure lane
+
+The `azure` image runs a newer Python, and CI runs the suite against it in the
+`run-test-docker-azure` job (the `tests-azure` Docker target) on every branch.
+Run it here as well when the change touches `requirements.txt`,
+`requirements-azure*` or the `azure` stage and that interpreter is available.
+
+Create a second venv outside the repo (only `.venv` is ignored by git and
+excluded from black) with the azure Python version. Install `setuptools`,
 `requirements.txt`, `requirements-azure.txt`, `requirements-dev.txt` and
-`requirements-cloudrun.txt`, and run `pytest` again. The `tests-azure` Docker
-target does the same thing.
+`requirements-cloudrun.txt`, as the `azure` and `tests-azure` stages do, and
+run `pytest tests` again.
 
-If `uv` downloads this interpreter, it has no default CA file
-(`ssl.get_default_verify_paths().cafile` is `None`), and the CA bundle tests
-fail. Point it at the system bundle:
+If `uv` downloaded that interpreter and the tests in
+`tests/test_aws_ca_bundle.py` fail, check
+`ssl.get_default_verify_paths().cafile`. When it is `None`, point the
+interpreter at the system bundle with
+`SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt` and run again.
 
-```bash
-SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt PYTHONPATH=. .venv-azure/bin/pytest tests
-```
+## 3. Changing dependency pins
 
-## 6. Changing dependency pins
+Follow the README section "Fixing Vulnerabilities and Verifying Library
+Upgrades", step 1, and `docs/requirements.md`. The points that are easy to get
+wrong:
 
-The `requirements*.txt` files are generated by `pip-compile` from the matching
-`.in` files. The command for each file is in its header.
+- Edit the file under `requirements/` that lists the package (`core.in`, a
+  cloud's file or an integration's file). `requirements.in` only includes
+  them. A package listed in several integration files must have the same
+  specifier in each.
+- Compile with the `pip-tools` version the README names, on the `system-base`
+  Python version, on linux/x86_64. The README runs it in a container. Without
+  Docker, a throwaway venv with that Python on a linux/x86_64 sandbox gives
+  the same result. On any other platform this step is blocked: environment
+  markers resolve differently and packages drop out of the lock.
+- Compile `requirements.txt` first. It constrains the other four files.
+- Bump only what you need, with `--upgrade-package <pkg>`. A full `--upgrade`
+  moves dozens of deliberate pins.
+- The diff against the base branch must show only the pins you meant to
+  change. Leave out header-only changes (the README names the one pip-tools
+  adds).
+- A dependency added to or removed from a `.in` file also needs its entry in
+  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`, "Maintaining it").
 
-- Use a throwaway venv on the step 1 Python version, with `pip==24.3.1` and
-  `pip-tools==7.4.1`. Newer pip releases break this pip-tools version.
-- Bump only what you need, with `--upgrade-package <pkg>` (`-P`). A full
-  `--upgrade` moves dozens of deliberate pins.
-- Files compiled with `-c requirements.txt` must keep that relative path; undo
-  any absolute path pip-compile writes into them. Also restore the header
-  command line if pip-compile adds flags like `--cert=None` to it.
-- The diff against the base branch should only show the pins you meant to change.
+`tests/test_requirements.py` and `tests/test_impact_map_manifest.py` check the
+layout and the manifest. Run them after any change to these files.
 
-## 7. Image checks (only when packaging changes)
+## 4. What CI checks on your branch
 
-Run these when the change touches a `requirements*` file, the `Dockerfile`, or
-anything the `Dockerfile` copies into an image (`resources/`). Branch CI builds
-only the `tests` and `tests-azure` targets, not the images customers run, so
-CI will **not** catch a broken shipped image. This step is the only place that
-does before merge.
+Read the job list from `.circleci/continue_config.yml` and the rules from
+`scripts/image_checks/pipeline_setup.py`. At the time of writing:
 
-If Docker isn't available in the sandbox, report this step as blocked, list
-the images it would have covered, and say that a person needs to build them.
-
-**Pick the targets.** Build only the images the change can affect:
-
-| Change | Targets |
+| Runs on | Jobs |
 |---|---|
-| `requirements.txt`, or the `system-base` or `base` stage | `generic`, `cloudrun`, `lambda`, `azure` |
-| `requirements-cloudrun*` | `cloudrun` |
-| `requirements-lambda*`, or the `lambda-builder` or `lambda` stage | `lambda` |
-| `requirements-azure*`, or the `azure` stage | `azure` |
-| A `resources/` file | every stage that copies it |
+| Every branch | `run-linter`, `run-test-docker`, `run-test-docker-azure`, `slim-core` |
+| A branch that changes packaging (`requirements*`, `Dockerfile`, `.dockerignore`, `resources/`, `scripts/select_*.py`) | also `image-check-<target>` for the targets the impact map selects: each builds the shipped image and runs the image contract checks on it (imports of every native driver, `ldd`, entrypoint health; see `docs/image-contract-tests.md`). Also `slim-extras` and `slim-image-check-proxied` |
+| A branch that changes integration client code or its tests | also `slim-extras` for those integrations |
 
-Stages inherit from one another (`FROM <stage> AS …`), so a change to a stage
-affects every stage built on it.
+`build-ok`, the required check, needs every one of these that the branch got.
+So a broken shipped image fails the PR. You don't need to write your own
+import smoke tests for images.
 
-**Build** each target. Build x86_64 images (`--platform linux/amd64`); that's
-what is shipped, and `ibm-db` is only present there.
+What does **not** run on an automated agent's branch:
 
-```bash
-docker build --platform linux/amd64 --target <target> -t apollo-check:<target> .
-```
+- **Layer 3** (`docs/layer3.md`): deploying the branch image to a test agent
+  and validating real connections. It runs only on branches pushed by a
+  person. Branches under the prefixes in `UNTRUSTED_BRANCH_PREFIXES`
+  (`scripts/image_checks/pipeline_setup.py`), which include the automated
+  agents' and Dependabot's, and pull requests from forks never get it.
+- Anything else against a live data source: connection validation, metadata
+  collection, query logs, monitors. No branch job covers these.
 
-Each build needs a few GB of free disk. If a build fails on a package install
-with "not enough free space", that's the sandbox, not the change: report it as
-blocked.
+The merge queue builds every image again, runs the same image checks and
+upgrades the golden agents (README, "Where CI pushes images"). That happens
+after a person has approved the PR, so it does not replace the report below.
 
-**Smoke-test** each image: import the agent's entry module and every native
-driver, using the image's own interpreter. An import that fails here would
-fail in a customer's deployment.
+## 5. Checks you can run before pushing
 
-| Target | Interpreter and path |
-|---|---|
-| `generic`, `cloudrun` | `/app/.venv/bin/python`, working directory `/app` |
-| `lambda` | `python3`, working directory `/var/task` |
-| `azure` | `python` with `PYTHONPATH=/home/site/wwwroot:/home/site/wwwroot/.python_packages/lib/site-packages` |
+**Impact map.** No dependencies, no Docker. Fetch the base branch first.
 
 ```bash
-docker run --rm --platform linux/amd64 --entrypoint <interpreter> apollo-check:<target> \
-  -c "import oracledb, pyodbc, ibm_db, teradatasql, psycopg2, snowflake.connector; import <entry module>"
+python3 scripts/impact_map.py --base origin/main --head HEAD
+python3 scripts/impact_map.py --base origin/main --head HEAD --format markdown
 ```
 
-What to import, per target:
+The JSON lists the image targets CI will build (`image_targets`), the
+connection types the change can affect (`connection_types`), what a person
+should check by hand (`manual_checks`) and packages it could not map
+(`unmapped_packages`; non-empty means it selected everything). The markdown
+form is the manual checklist. It needs Python 3.11 or newer.
 
-| Target | Entry import | Notes |
-|---|---|---|
-| `generic` | `apollo.interfaces.generic.main`, `apollo.interfaces.aws.main` | |
-| `cloudrun` | `apollo.interfaces.generic.main`, `google.cloud.logging` | `apollo.interfaces.cloudrun.main` needs real GCP credentials at import time |
-| `lambda` | `apollo.interfaces.lambda_function.handler` | |
-| `azure` | `function_app` (copied to the app root) | Set `APPLICATIONINSIGHTS_CONNECTION_STRING=InstrumentationKey=00000000-0000-0000-0000-000000000000`, since it configures telemetry at import time |
+**Image checks.** Only with a working Docker daemon and several GB of free
+disk per image. Use the Makefile target, which builds for `linux/amd64` and
+runs the same checks as CI:
 
-If a path or module above no longer matches the `Dockerfile`, follow the
-`Dockerfile` and say so in your report.
+```bash
+make image-check TARGET=<target from image_targets>
+```
 
-`aws_proxied` is discontinued but still built. Its stage only changes the
-`CMD` of `generic`, so don't build it; the `generic` row above covers its
-entry module.
+Without Docker, report this as blocked in the sandbox and say that the
+`image-check-<target>` CI jobs cover it. A build that fails for lack of disk
+space is the sandbox, not the change: report it as blocked.
 
-Also add the package the change bumps to the import list, if it isn't already
-covered by one of the imports above.
+**Slim installs.** No Docker; needs network access to the package index and
+the `system-base` Python on Linux. Worth running when the change moves a
+package between files under `requirements/` or changes what an integration's
+client imports:
+
+```bash
+make slim-core
+make slim-extras SLIM_INTEGRATIONS="<integration> <integration>"
+```
 
 ## Report
 
-Say which of steps 4, 5 and 7 you ran, and the result of each. Step 7 can't
-cover paths that only run against a live data source: connection validation,
-metadata collection and queries. List the integrations the change could affect
-there, so a person can check them on a deployed agent.
+In the pull request description, say:
+
+- Which of the commands above you ran, and the result of each, with the test
+  counts. For each one you did not run: blocked, and why.
+- For a dependency change: the pins that moved, and that nothing else did.
+- From the impact map: the image targets, the connection types and the manual
+  checklist.
+- What is still unverified when the PR opens. For a packaging change on an
+  automated agent's branch that is always at least: Layer 3 did not run, so
+  no real connection has been validated with this image. Name the connection
+  types a person should check, by pushing the change to a branch of their own
+  or on a deployed agent.
