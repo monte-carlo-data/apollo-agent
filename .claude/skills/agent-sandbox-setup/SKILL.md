@@ -85,8 +85,8 @@ in both lanes. Without it tests in `tests/test_aws_ca_bundle.py` fail.
 Don't cut the install short. `setuptools` is in no requirements file and a
 new venv has none: the git client imports `distutils`, which on Python 3.12+
 exists only through the setuptools shim, and `tests/test_packages.py` needs it.
-Without the cloudrun, lambda and azure files, the tests that import those
-platforms' SDKs fail to collect.
+Without the cloudrun and azure files, the tests that import those platforms'
+SDKs fail to collect; without the lambda file pyright reports a missing import.
 
 ## 2. Lint and tests
 
@@ -137,12 +137,12 @@ Create a second venv outside the repo, so git, black and pyright never see it,
 and run the suite again:
 
 ```bash
-uv venv --python <version from the azure stage> /opt/azure-venv
-uv pip install --python /opt/azure-venv \
+uv venv --python <version from the azure stage> /tmp/azure-venv
+uv pip install --python /tmp/azure-venv \
   "$(grep -o 'setuptools==[0-9.]*' .circleci/continue_config.yml | head -1)" \
   -r requirements.txt -r requirements-azure.txt -r requirements-dev.txt \
   -r requirements-cloudrun.txt
-/opt/azure-venv/bin/python -m pytest -p no:cacheprovider tests
+/tmp/azure-venv/bin/python -m pytest -p no:cacheprovider tests
 ```
 
 Do the step 1 CA file check on this interpreter too. This is close to the
@@ -160,15 +160,19 @@ wrong:
   `requirements-{dev,azure,cloudrun,lambda}.in`.
 - **A transitive package** is in no `.in` file. For a vulnerability fix, add
   a version floor (`<pkg>>=<fixed version>`), with the advisory id in a
-  comment, to every file under `requirements/` that reaches the package: walk
-  up its `# via` lines in `requirements.txt` until you reach `-r
-  requirements/<name>.in` lines, through parents that are transitive
-  themselves. Use the same specifier in each file. Add a
+  comment. Where it goes: walk up its `# via` lines in `requirements.txt`,
+  through parents that are transitive themselves, until you reach `-r
+  requirements/<name>.in` lines. If `requirements/core.in` is one of them,
+  the floor goes in `core.in` only: an integration or cloud file never
+  repeats a core package (`docs/requirements.md`; `idna` is one). Otherwise
+  it goes in each file reached, with the same specifier in each (`pyasn1` is
+  one, in several files). `tests/test_requirements.py` checks both. A package
+  that is only in a per-image lock gets its floor in that image's
+  `requirements-<image>.in` (`multidict` in `requirements-azure.in`). Add a
   `<pkg> = { scope = "transitive" }` entry to
-  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`). The floor keeps
-  a later recompile from going below the fixed version. The existing floors
-  under `requirements/` do it this way (`pyasn1` is one, in several files and
-  the manifest); the README states no rule. For any
+  `scripts/impact_map_manifest.toml` (`docs/impact-map.md`); for a package of
+  `requirements-dev.in` the scope is `dev`. The floor keeps a later recompile
+  from going below the fixed version. The README states no rule. For any
   other bump, `--upgrade-package <pkg>` on the lock alone is enough. Any
   dependency added to or removed from a `.in` file needs its manifest entry.
 - **Tool.** `pip-compile`, at the `pip-tools` version the README names. Not
@@ -181,9 +185,11 @@ wrong:
   resolve differently and packages drop out of the lock.
 - **Order and scope.** Compile all five files as the README does,
   `requirements.txt` first. Add `--upgrade-package <pkg>` to the command of
-  each file that pins the package in its own `.in`; for a package of
-  `requirements.txt` that is that command alone, and the constraint carries
-  the version to the other four. Never a full `--upgrade`.
+  each file that pins the package in its own `.in` or, for a transitive
+  package, of `requirements.txt` when that lock has it, otherwise of each
+  per-image lock that has it. For a package of `requirements.txt` that is
+  that command alone, and the constraint carries the version to the other
+  four. Never a full `--upgrade`.
 - **The diff.** Explain every pin that moved: a bump can move its own
   dependencies and `# via` lines. Keep each file's header as it is on the base
   branch (pip-tools may add or drop `--no-index` in the command line): revert
@@ -277,8 +283,9 @@ there is none, report it as blocked. An empty `SLIM_INTEGRATIONS` runs every
 integration, which is what CI runs for a requirements change and takes long.
 Run at least the integrations whose `requirements/<name>.in` is on the changed
 package's `# via` chain in `requirements.txt`, and report the rest as left to
-the `slim-extras` CI job. A `requirements/cloud-<name>.in` on that chain is a
-cloud, not an integration: `slim-core` covers the clouds. Extras that use
+the `slim-extras` CI job. `requirements/core.in` or a
+`requirements/cloud-<name>.in` on that chain is not an integration:
+`slim-core` covers core and the clouds. Extras that use
 `pyodbc` need unixODBC.
 
 ## Report
