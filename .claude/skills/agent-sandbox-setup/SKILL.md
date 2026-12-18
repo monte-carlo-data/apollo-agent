@@ -1,6 +1,7 @@
 ---
 name: agent-sandbox-setup
 description: Use when an automated coding agent works on apollo-agent in a fresh, non-interactive sandbox (a dependency bump, a vulnerability fix) — sets up the environment so lint and tests run, says what CI checks on the branch and what it does not, and what the pull request must report as unverified. Not needed in an interactive session on a machine that is already set up.
+disable-model-invocation: true
 ---
 
 # Agent sandbox setup
