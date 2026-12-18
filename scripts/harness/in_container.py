@@ -4,7 +4,7 @@ Passed as ``python -c <this source> <mode>``; never imported on the host. Stdlib
 agent itself in ``serve`` mode. Modes:
 
 - ``serve``: serve the agent's HTTP entry point (``apollo.interfaces.generic.main:app``, the same
-  Flask app the generic image runs) on 127.0.0.1 inside the container, with the stdlib WSGI
+  Flask app the proxied image runs) on 127.0.0.1 inside the container, with the stdlib WSGI
   server. Nothing is published outside the container: the execute endpoint has no
   authentication. Agent output goes to a log file on a tmpfs (memory only). With
   ``MCD_HARNESS_AGENT=egress`` (the egress agent's image, which has no HTTP execute endpoint)

@@ -361,9 +361,9 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
     proc, calls = run_harness(
         work,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "postgres",
         "--connections",
@@ -439,9 +439,9 @@ def test_static_checks_pass_without_network(tmp_path):
     proc, calls = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--json",
         "r.json",
     )
@@ -456,9 +456,9 @@ def test_wrong_expected_selection_fails(tmp_path):
     proc, _ = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "mysql",
     )
@@ -469,7 +469,7 @@ def test_wrong_expected_selection_fails(tmp_path):
 def test_config_error_exits_2_before_docker(tmp_path):
     write_connections(tmp_path / "c.json", [pg_entry({"$env": "NOT_SET_ANYWHERE"})])
     proc, calls = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", "--connections", "c.json"
+        tmp_path, "--image", "x", "--target", "proxied", "--connections", "c.json"
     )
     assert proc.returncode == 2
     assert "NOT_SET_ANYWHERE" in proc.stderr
@@ -502,7 +502,7 @@ def test_binary_file_value_is_a_config_error(tmp_path):
 
 def test_image_for_another_platform_is_refused_before_running_it(tmp_path):
     proc, calls = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", platform="linux/arm64"
+        tmp_path, "--image", "x", "--target", "proxied", platform="linux/arm64"
     )
     assert proc.returncode == 2
     assert "is linux/arm64; agent images must be built for linux/amd64" in proc.stderr
@@ -515,7 +515,7 @@ def test_agent_that_cannot_start_still_reports_and_writes_json(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--json",
         "r.json",
         mode="start-fails",
@@ -531,7 +531,7 @@ def test_agent_that_cannot_start_still_reports_and_writes_json(tmp_path):
 
 def test_health_without_the_agents_fields_fails(tmp_path):
     proc, _ = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", mode="health-empty"
+        tmp_path, "--image", "x", "--target", "proxied", mode="health-empty"
     )
     assert proc.returncode == 1
     assert "FAIL  agent.health: the health response is not the agent's" in proc.stdout
@@ -539,7 +539,7 @@ def test_health_without_the_agents_fields_fails(tmp_path):
 
 def test_left_out_type_that_is_served_fails_refusal(tmp_path):
     proc, _ = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", mode="refusal-succeeds"
+        tmp_path, "--image", "x", "--target", "proxied", mode="refusal-succeeds"
     )
     assert proc.returncode == 1
     assert (
@@ -555,7 +555,7 @@ def test_host_network_is_refused(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         "c.json",
         "--network",
@@ -618,7 +618,7 @@ def test_redaction_keeps_response_keys_and_unique_ids(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--json",
@@ -667,9 +667,9 @@ def test_selection_mismatch_names_missing_and_extra(tmp_path):
     proc, _ = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "mysql",
         "--skip-image-checks",
@@ -682,9 +682,9 @@ def test_unknown_expected_integration_is_named_with_the_known_list(tmp_path):
     proc, _ = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "postgres,oracel",
         "--skip-image-checks",
@@ -698,11 +698,24 @@ def test_unknown_expected_integration_is_named_with_the_known_list(tmp_path):
 
 def test_refusal_is_checked_once_per_left_out_integration(tmp_path):
     proc, _ = run_harness(
-        tmp_path, "--image", "my-agent:generic", "--target", "generic"
+        tmp_path, "--image", "my-agent:proxied", "--target", "proxied"
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = next(l for l in proc.stdout.splitlines() if "agent.refusal" in l)
     assert "mysql" in line and "oracle" in line
+
+
+def test_target_aliases_match_check_image():
+    assert harness.TARGET_ALIASES == harness.load_check_image().TARGET_ALIASES
+
+
+def test_generic_target_is_checked_as_proxied(tmp_path):
+    # `generic` is the proxied target's old name: still accepted, and checked as proxied.
+    proc, _ = run_harness(
+        tmp_path, "--image", "my-agent:proxied", "--target", "generic"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "(proxied target)" in proc.stdout
 
 
 def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
@@ -726,7 +739,7 @@ def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--skip-image-checks",
@@ -850,7 +863,7 @@ def test_default_mode_prints_no_agent_text_for_a_hostile_agent(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--json",
@@ -903,7 +916,7 @@ def test_agent_errors_are_shown_only_on_request_and_only_on_stderr(tmp_path):
     connections = write_connections(
         tmp_path / "c.json", [pg_entry({"$env": "PG_PASSWORD"})]
     )
-    args = ["--image", "x", "--target", "generic", "--connections", str(connections)]
+    args = ["--image", "x", "--target", "proxied", "--connections", str(connections)]
     proc, _ = run_harness(work, *args, "--json", "r.json", "--show-agent-errors")
     assert "connection failed: password" in proc.stderr  # the agent's words, redacted
     assert "redaction is best-effort" in proc.stderr
@@ -958,7 +971,7 @@ def test_opt_in_agent_text_goes_to_stderr_redacted_best_effort(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--json",
@@ -990,7 +1003,7 @@ def _run_one(tmp_path, entries, mode, *extra, env=None):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--skip-image-checks",
         "--connections",
         str(connections),
@@ -1186,7 +1199,7 @@ def test_old_python_gets_one_clear_line_before_any_check(monkeypatch):
     stdout, stderr = io.StringIO(), io.StringIO()
     monkeypatch.setattr(sys, "version_info", (3, 9, 6, "final", 0))
     code = harness.main(
-        ["--image", "x", "--target", "generic"], stdout=stdout, stderr=stderr
+        ["--image", "x", "--target", "proxied"], stdout=stdout, stderr=stderr
     )
     assert code == 2
     assert stdout.getvalue() == ""
@@ -1414,7 +1427,7 @@ def test_egress_image_checked_as_another_target_says_to_use_egress(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--skip-image-checks",
         mode="no-entry-point",
     )
@@ -1426,7 +1439,7 @@ def test_egress_image_checked_as_another_target_says_to_use_egress(tmp_path):
 
 
 def test_other_targets_do_not_select_the_egress_service(tmp_path):
-    proc, calls = run_harness(tmp_path, "--image", "x", "--target", "generic")
+    proc, calls = run_harness(tmp_path, "--image", "x", "--target", "proxied")
     assert proc.returncode == 0, proc.stdout
     serve = next(c for c in calls if c[-1] == "serve")
     assert not any(a.startswith(harness.AGENT_ENV) for a in serve)

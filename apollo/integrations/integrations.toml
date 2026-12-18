@@ -164,7 +164,7 @@ imports = ["mcp"]
 # cloud it was built for, and refuses the other clouds' credential backends and storage types
 # with the same "This agent image was built without ..." error as a left-out integration. A
 # full image ships every cloud and refuses nothing. The cloud follows the Dockerfile target
-# (lambda and aws_proxied: aws; cloudrun: gcp; azure: azure); the generic target takes the
+# (lambda and aws_proxied: aws; cloudrun: gcp; azure: azure); the proxied target takes the
 # MCD_CLOUD build argument (a cloud name below, or `none` for no cloud). See
 # docs/custom-images.md.
 #

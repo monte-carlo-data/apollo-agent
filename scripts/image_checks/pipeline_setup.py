@@ -61,7 +61,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-TARGETS: tuple[str, ...] = ("generic", "cloudrun", "lambda", "azure")
+TARGETS: tuple[str, ...] = ("proxied", "cloudrun", "lambda", "azure")
 DEFAULT_IMPACT_MAP = "scripts/impact_map.py"
 MAIN_BRANCH = "main"
 UNCHECKED_BRANCHES = ("dev", "main")

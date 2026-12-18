@@ -28,11 +28,11 @@ fail_open_paths = [
   "scripts/select_requirements.py",
 ]
 
-# Image target -> platforms its standing test agent runs on. `aws_proxied` is `generic` with a
-# different CMD and is checked inside the `generic` image, so it is never listed. `generic` has
+# Image target -> platforms its standing test agent runs on. `aws_proxied` is `proxied` with a
+# different CMD and is checked inside the `proxied` image, so it is never listed. `proxied` has
 # no standing test agent.
 [targets]
-generic = []
+proxied = []
 cloudrun = ["gcp"]
 lambda = ["aws"]
 azure = ["azure"]
@@ -40,7 +40,7 @@ azure = ["azure"]
 # Compiled requirements file -> image targets that install it (from the Dockerfile).
 # requirements-dev.txt only goes into the `tests` / `tests-azure` stages, which are not shipped.
 [requirements_files]
-"requirements.txt" = ["generic", "cloudrun", "lambda", "azure"]
+"requirements.txt" = ["proxied", "cloudrun", "lambda", "azure"]
 "requirements-cloudrun.txt" = ["cloudrun"]
 "requirements-lambda.txt" = ["lambda"]
 "requirements-azure.txt" = ["azure"]

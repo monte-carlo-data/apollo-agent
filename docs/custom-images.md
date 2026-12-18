@@ -98,13 +98,19 @@ the version and build number (see [Before you build](#before-you-build)), shown 
 | Platform | Target | Example |
 |---|---|---|
 | AWS Lambda | `lambda` | `docker build --platform linux/amd64 --target lambda --provenance=false --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:lambda .` |
-| Generic container (Docker, Kubernetes, ECS) | `generic` | `docker build --platform linux/amd64 --target generic --build-arg MCD_INTEGRATIONS=snowflake --build-arg MCD_CLOUD=aws <version args> -t my-agent:generic .` |
+| Your own container platform (Docker, Kubernetes, ECS), on any cloud or none | `proxied` | `docker build --platform linux/amd64 --target proxied --build-arg MCD_INTEGRATIONS=snowflake --build-arg MCD_CLOUD=aws <version args> -t my-agent:proxied .` |
 | AWS behind a proxy | `aws_proxied` | `docker build --platform linux/amd64 --target aws_proxied --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:aws-proxied .` |
 | GCP Cloud Run | `cloudrun` | `docker build --platform linux/amd64 --target cloudrun --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:cloudrun .` |
 | Azure Functions | `azure` | `docker build --platform linux/amd64 --target azure --build-arg MCD_INTEGRATIONS=snowflake <version args> -t my-agent:azure .` |
 
 A full image (`MCD_INTEGRATIONS=all`, the default) builds without them, but reports version
 `local`, build `0`: pass the release's values there too if you deploy it.
+
+The `proxied` target was called `generic` before, and `--target generic` still builds the same
+image. It is not Monte Carlo's Generic agent (the egress agent): to build a custom image of
+that agent, use hermes-agent's
+[`scripts/build_slim_generic.sh`](https://github.com/monte-carlo-data/hermes-agent/blob/main/scripts/build_slim_generic.sh)
+(see its [slim-generic-agent.md](https://github.com/monte-carlo-data/hermes-agent/blob/main/docs/slim-generic-agent.md)).
 
 ## Cloud
 
@@ -117,11 +123,11 @@ storage bucket. The cloud follows the target:
 | `lambda`, `aws_proxied` | AWS | AWS Secrets Manager | `S3` |
 | `cloudrun` | GCP | GCP Secret Manager | `GCS` |
 | `azure` | Azure | Azure Key Vault | `AZURE_BLOB` |
-| `generic` | `MCD_CLOUD` build argument | that cloud's | that cloud's |
+| `proxied` | `MCD_CLOUD` build argument | that cloud's | that cloud's |
 
-For `generic`, a custom image needs the `MCD_CLOUD` build argument: `aws`, `gcp`, `azure`, or
+For `proxied`, a custom image needs the `MCD_CLOUD` build argument: `aws`, `gcp`, `azure`, or
 `none` for an agent that uses no cloud service (credentials in environment variables or files,
-storage `S3_COMPATIBLE`, for example MinIO). `MCD_CLOUD` is for `generic` only: the other
+storage `S3_COMPATIBLE`, for example MinIO). `MCD_CLOUD` is for `proxied` only: the other
 targets fail the build when it is set. A full image ships every cloud's SDK and takes no
 `MCD_CLOUD`.
 
@@ -137,7 +143,7 @@ from a cloud other than the one it runs on:
 | `lambda`, `aws_proxied` | credentials in GCP Secret Manager or Azure Key Vault; `GCS` or `AZURE_BLOB` storage |
 | `cloudrun` | credentials in AWS Secrets Manager or Azure Key Vault; `S3` or `AZURE_BLOB` storage |
 | `azure` | credentials in AWS Secrets Manager or GCP Secret Manager; `S3` or `GCS` storage |
-| `generic` | the credential backends and storage of every cloud but `MCD_CLOUD`'s (all of them with `none`) |
+| `proxied` | the credential backends and storage of every cloud but `MCD_CLOUD`'s (all of them with `none`) |
 
 Full images (`MCD_INTEGRATIONS=all`, the images Monte Carlo publishes) are not affected: they
 ship every cloud's SDK and serve every combination. If your agent needs credentials or storage
@@ -145,11 +151,11 @@ in another cloud, deploy a full image. A custom image refuses such a request wit
 `IntegrationNotAvailableError`, for example:
 
 ```
-This agent image was built without Azure support (cloud-azure), so it cannot use self-hosted credentials of type azure_key_vault. A custom agent image serves only the cloud it was built for, here AWS. To use it, use a full agent image, or a generic custom image built with MCD_CLOUD=azure.
+This agent image was built without Azure support (cloud-azure), so it cannot use self-hosted credentials of type azure_key_vault. A custom agent image serves only the cloud it was built for, here AWS. To use it, use a full agent image, or a proxied custom image built with MCD_CLOUD=azure.
 ```
 
 Postgres connections that authenticate with an Azure managed identity need an `azure` image (or
-a `generic` one with `MCD_CLOUD=azure`).
+a `proxied` one with `MCD_CLOUD=azure`).
 
 ## What the image contains
 
@@ -209,7 +215,7 @@ integrations is only a little bigger than one with a single one. Measured on lin
 | Target | `all` | `snowflake` | `snowflake,databricks,bigquery` |
 |---|---|---|---|
 | `system-base` | 0.73 | 0.29 | 0.29 |
-| `generic` | 1.76 | 0.47 | 0.87 |
+| `proxied` | 1.76 | 0.47 | 0.87 |
 | `cloudrun` | 1.76 | 0.48 | 0.88 |
 | `lambda` | 2.81 | 1.21 | 1.60 |
 | `azure` | 3.76 | 2.49 | 2.89 |
@@ -227,7 +233,7 @@ Notes:
   has ODBC Driver 18, unixODBC and the Kerberos libraries.
 - Microsoft's licence terms: the build accepts them (`ACCEPT_EULA=Y`) only in the step that
   installs ODBC Driver 17, so with `sql-server` (or `all`) it accepts the terms of the Microsoft
-  ODBC driver, as the full image always has. Without `sql-server`, the `generic`, `aws_proxied`,
+  ODBC driver, as the full image always has. Without `sql-server`, the `proxied`, `aws_proxied`,
   `cloudrun`, `lambda` and `system-base` images have no Microsoft driver and no `ACCEPT_EULA` in
   their environment. The `azure` image is the exception: its base image, Microsoft's Azure
   Functions image, sets `ACCEPT_EULA=Y` in its environment and ships ODBC Driver 18
@@ -283,7 +289,7 @@ select_integrations: MCD_INTEGRATIONS=snowflake is a custom build: pass --build-
 
 Read the pair from the published image of your version and pass both values.
 
-A `generic` build with a list of integrations fails without `MCD_CLOUD`, and any build fails
+A `proxied` build with a list of integrations fails without `MCD_CLOUD`, and any build fails
 when `MCD_CLOUD` names an unknown cloud or is combined with `MCD_INTEGRATIONS=all`. The
 `lambda`, `aws_proxied`, `cloudrun` and `azure` targets fail when it is set at all: their cloud
 follows the target (see [Cloud](#cloud)).
@@ -308,7 +314,7 @@ sharing a Docker daemon don't overwrite each other):
 make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
 ```
 
-For `generic`, add the cloud: `make image-check TARGET=generic MCD_INTEGRATIONS=snowflake MCD_CLOUD=aws`.
+For `proxied`, add the cloud: `make image-check TARGET=proxied MCD_INTEGRATIONS=snowflake MCD_CLOUD=aws`.
 
 This build reports version `0.0.0-local`, build `1`, stand-ins for a check only: build the image
 you deploy with the release's values.

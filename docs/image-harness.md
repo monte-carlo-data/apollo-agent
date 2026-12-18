@@ -25,32 +25,32 @@ connection validations against the image, through your Monte Carlo account.
 ## Worked example
 
 Build a slim image for Postgres and MySQL from a checkout of the agent version you want, then
-check it. A selection needs the cloud the agent runs on (`MCD_CLOUD`, for the `generic` target)
+check it. A selection needs the cloud the agent runs on (`MCD_CLOUD`, for the `proxied` target)
 and the release's version and build number ([custom-images.md](custom-images.md) says where to
 find them):
 
 ```shell
-docker build --platform linux/amd64 --target generic \
+docker build --platform linux/amd64 --target proxied \
   --build-arg MCD_INTEGRATIONS=postgres,mysql --build-arg MCD_CLOUD=aws \
   --build-arg code_version=<version> --build-arg build_number=<build_number> \
-  -t my-agent:generic .
+  -t my-agent:proxied .
 
-python3 scripts/harness/check_agent_image.py --image my-agent:generic --target generic \
+python3 scripts/harness/check_agent_image.py --image my-agent:proxied --target proxied \
   --integrations postgres,mysql
 ```
 
 or, with `make`:
 
 ```shell
-make harness IMAGE=my-agent:generic TARGET=generic INTEGRATIONS=postgres,mysql
+make harness IMAGE=my-agent:proxied TARGET=proxied INTEGRATIONS=postgres,mysql
 ```
 
 ```
-==> checking my-agent:generic (generic target)
+==> checking my-agent:proxied (proxied target)
 PASS  image.selection: MCD_INTEGRATIONS=postgres,mysql: custom build marker lists mysql,postgres
 PASS  image.imports: MCD_INTEGRATIONS=postgres,mysql: 7/7 imports and probes (10 not shipped), 24/24 driver modules of the other integrations absent
 PASS  image.ldd: ldd: 97 shared objects resolve (/usr/bin/ldd)
-PASS  image.health: generic entrypoint health: HTTP 200, version 1.15.6,4242; aws_proxied entrypoint health: HTTP 200, version 1.15.6,4242
+PASS  image.health: proxied entrypoint health: HTTP 200, version 1.15.6,4242; aws_proxied entrypoint health: HTTP 200, version 1.15.6,4242
 PASS  agent.health: agent 1.15.6 (build 4242) answered health in 1s
 PASS  agent.selection: the image serves mysql, postgres
 PASS  agent.refusal: every left-out integration is refused with IntegrationNotAvailableError: aws-services, bigquery, ... , trino
@@ -83,7 +83,7 @@ keep the secrets in environment variables:
 
 ```shell
 export WAREHOUSE_PASSWORD=...   # however you load secrets in your shell or CI
-python3 scripts/harness/check_agent_image.py --image my-agent:generic --target generic \
+python3 scripts/harness/check_agent_image.py --image my-agent:proxied --target proxied \
   --integrations postgres,mysql --connections connections.json --json result.json
 ```
 
@@ -115,7 +115,7 @@ recognise (see "How your credentials are handled"). To see it, run again with
 | Option | Meaning |
 |---|---|
 | `--image` | The image to check, as a local tag or id (build or pull it first). Required. |
-| `--target` | The Dockerfile target it was built from: `generic`, `aws_proxied`, `cloudrun`, `lambda` or `azure`; `egress` for an egress (Generic) agent image built from the hermes-agent repository (see [The egress agent image](#the-egress-generic-agent-image)). Required. |
+| `--target` | The Dockerfile target it was built from: `proxied` (`generic`, its old name, is still accepted and reported as `proxied` in the output and the JSON result), `aws_proxied`, `cloudrun`, `lambda` or `azure`; `egress` for an egress (Generic) agent image built from the hermes-agent repository (see [The egress agent image](#the-egress-generic-agent-image)). Required. |
 | `--integrations` | The integrations you built it with, as you passed them to `MCD_INTEGRATIONS` (`all` for a full image). The check fails when the image serves anything else. Without it, the harness reports what the image serves. |
 | `--connections` | A connections file (below). Without it, only static checks run and the container has no network at all. |
 | `--network` | The Docker network for the agent container during connection checks. Default: Docker's default bridge. Use it to reach a database running in another container (`--network my-net`) or on a network only some Docker networks reach. `host` is refused: it would expose the agent's unauthenticated endpoint on your machine. |
@@ -285,12 +285,12 @@ the agent is deployed and registered.
 
 The image contract checks (`image.*`) run the image's own interpreter in containers with no
 network. For the agent checks (`agent.*`, `connection.*`) the harness starts the agent's HTTP
-entry point, the Flask app the `generic` image serves, inside your image with its own Python
+entry point, the Flask app the `proxied` image serves, inside your image with its own Python
 and packages: the same drivers, credential handling and connection code every target uses.
 
 | Target | Covered | Not covered |
 |---|---|---|
-| `generic`, `aws_proxied` | Everything above, including both entry points (`gunicorn` with the generic and the AWS app) answering health. | |
+| `proxied`, `aws_proxied` | Everything above, including both entry points (`gunicorn` with the `apollo.interfaces.generic` app and the AWS app) answering health. | |
 | `cloudrun` | Everything above; the Cloud Run entry point answers health with placeholder Google credentials and no network. | Google Cloud logging and IAM, which need Google Cloud. |
 | `lambda` | Everything above; the Lambda handler answers a health event in-process. Connection checks run through the agent's HTTP entry point inside the Lambda image. | The Lambda runtime itself (event delivery, IAM role, VPC), which needs AWS. |
 | `azure` | Everything above except the entry point: connection checks run through the agent's HTTP entry point inside the Azure image. With `--azure-functions-host`, the Functions host starts with a local storage emulator and answers health. | By default the Functions host, because it needs the Azurite storage emulator image (`mcr.microsoft.com`) and outbound network access to start. Azure identity, Key Vault and storage, which need Azure. |
@@ -368,8 +368,8 @@ Checked with another target, an egress image fails `agent.health`, and the harne
 ```json
 {
   "schema_version": 1,
-  "image": "my-agent:generic",
-  "target": "generic",
+  "image": "my-agent:proxied",
+  "target": "proxied",
   "result": "fail",
   "counts": {"pass": 8, "warn": 0, "fail": 1, "skip": 0},
   "agent": {

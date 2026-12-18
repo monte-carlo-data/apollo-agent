@@ -24,7 +24,7 @@ setup = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = setup
 spec.loader.exec_module(setup)
 
-ALL_TARGETS = ["generic", "cloudrun", "lambda", "azure"]
+ALL_TARGETS = ["proxied", "cloudrun", "lambda", "azure"]
 
 
 def _impact(platforms, types, **extra):
@@ -220,9 +220,9 @@ def test_connection_types_are_sanitized_and_deduplicated():
 TEMPLATE = textwrap.dedent(
     """\
     jobs:
-      # image-check:begin generic
-      - image-check-generic
-      # image-check:end generic
+      # image-check:begin proxied
+      - image-check-proxied
+      # image-check:end proxied
       # image-check:begin cloudrun
       - image-check-cloudrun
       # image-check:end cloudrun

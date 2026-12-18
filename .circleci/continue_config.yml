@@ -54,7 +54,7 @@ commands:
       target:
         description: Check profile in scripts/image_checks/check_image.py
         type: enum
-        enum: ["generic", "aws_proxied", "cloudrun", "lambda", "azure"]
+        enum: ["proxied", "aws_proxied", "cloudrun", "lambda", "azure"]
       version:
         description: Expected "<code_version>,<build_number>" in the image's version file
         type: string
@@ -429,7 +429,7 @@ jobs:
   # impact map selects (see .circleci/config.yml and scripts/image_checks/pipeline_setup.py).
   # With `integrations` set, a slim image (docs/slim-builds-ci.md): the build argument
   # MCD_INTEGRATIONS selects what it ships, and the checks read the selection from the image.
-  # A slim generic image also needs `cloud` (MCD_CLOUD): the other targets follow their own.
+  # A slim proxied image also needs `cloud` (MCD_CLOUD): the other targets follow their own.
   image-check:
     machine:
       image: ubuntu-2204:current
@@ -437,13 +437,13 @@ jobs:
       target:
         description: Dockerfile stage to build and check
         type: enum
-        enum: ["generic", "cloudrun", "lambda", "azure"]
+        enum: ["proxied", "cloudrun", "lambda", "azure"]
       integrations:
         description: MCD_INTEGRATIONS build argument; "all" builds the full image
         type: string
         default: all
       cloud:
-        description: MCD_CLOUD build argument (aws, gcp, azure, none), for a slim generic image only
+        description: MCD_CLOUD build argument (aws, gcp, azure, none), for a slim proxied image only
         type: string
         default: ""
     steps:
@@ -1194,8 +1194,8 @@ workflows:
       # integrations at once exercise the selection's merge: one build covers all three. With
       # no cloud, the image must ship no cloud SDK at all.
       - image-check:
-          name: slim-image-check-generic
-          target: generic
+          name: slim-image-check-proxied
+          target: proxied
           integrations: oracle,sql-server
           cloud: none
           filters:
@@ -1215,17 +1215,17 @@ workflows:
           filters:
             tags:
               only: /.*/
-      # image-check:begin generic
+      # image-check:begin proxied
       - image-check:
-          name: image-check-generic
-          target: generic
+          name: image-check-proxied
+          target: proxied
           filters:
             branches:
               ignore:
                 - dev
                 - main
                 - /^gh-readonly-queue\/.*/
-      # image-check:end generic
+      # image-check:end proxied
       # image-check:begin cloudrun
       - image-check:
           name: image-check-cloudrun
@@ -2170,8 +2170,8 @@ workflows:
             - run-test-docker-azure
             - slim-core
             - slim-extras  # slim:extras
-            - slim-image-check-generic  # slim:image
-            - image-check-generic  # image-check:generic
+            - slim-image-check-proxied  # slim:image
+            - image-check-proxied  # image-check:proxied
             - image-check-cloudrun  # image-check:cloudrun
             - image-check-lambda  # image-check:lambda
             - image-check-azure  # image-check:azure
@@ -2188,7 +2188,7 @@ workflows:
 
   # Nightly slim coverage (docs/slim-builds-ci.md): a scheduled pipeline on main with
   # slim_nightly=true. Every extra, and one slim image per shipped target: one integration, two
-  # integrations, Oracle, SQL Server (ODBC); each ships only its own cloud's SDK, the generic one
+  # integrations, Oracle, SQL Server (ODBC); each ships only its own cloud's SDK, the proxied one
 # GCP's (MCD_CLOUD). Nothing here needs a context or a secret.
   slim-nightly:
     when: << pipeline.parameters.slim_nightly >>
@@ -2204,8 +2204,8 @@ workflows:
           target: cloudrun
           integrations: databricks,postgres
       - image-check:
-          name: slim-image-check-generic-oracle
-          target: generic
+          name: slim-image-check-proxied-oracle
+          target: proxied
           integrations: oracle
           cloud: gcp
       - image-check:
