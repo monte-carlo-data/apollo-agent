@@ -1,2 +1,8 @@
 # Default owners
 * @monte-carlo-data/apollo
+
+# Image signing key and policy: request Security's review.
+/cosign*.pub @monte-carlo-data/apollo @monte-carlo-data/security
+/cosign.README.md @monte-carlo-data/apollo @monte-carlo-data/security
+/CODEOWNERS @monte-carlo-data/apollo @monte-carlo-data/security
+/.github/CODEOWNERS @monte-carlo-data/apollo @monte-carlo-data/security

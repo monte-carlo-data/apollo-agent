@@ -106,10 +106,8 @@ class TestDatabricksRestProxyClientRequests(TestCase):
     # ------------------------------------------------------------------
 
     @patch("requests.request")
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.oauth_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_do_request_with_databricks_oauth(
         self, mock_config_cls, mock_oauth_provider, mock_request
     ):
@@ -141,10 +139,8 @@ class TestDatabricksRestProxyClientRequests(TestCase):
     # ------------------------------------------------------------------
 
     @patch("requests.request")
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.azure_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.azure_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_do_request_with_azure_oauth(
         self, mock_config_cls, mock_azure_provider, mock_request
     ):

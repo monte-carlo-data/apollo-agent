@@ -13,9 +13,11 @@ class Db2ClientArgs(TypedDict):
     UID: Required[str]
     PWD: Required[str]
     PROTOCOL: Required[str]  # always "TCPIP"
-    # Optional timeouts (ibm_db connection string parameters)
-    querytimeout: NotRequired[int]
-    connecttimeout: NotRequired[int]
+    # Optional timeouts (ibm_db connection string parameters). Not coerced here
+    # (the mapper would turn True into 1): Db2ProxyClient checks they are whole
+    # seconds before they go into the connection string.
+    querytimeout: NotRequired[int | str]
+    connecttimeout: NotRequired[int | str]
     # SSL — contributed only by the ssl transform step when ca_data is present
     Security: NotRequired[str]  # "SSL"
     SSLServerCertificate: NotRequired[str]  # path to CA PEM file
@@ -37,6 +39,9 @@ DB2_CREDENTIALS_SCHEMA = {
             "pwd": {"type": "string", "required": True, "empty": False},
             "query_timeout_in_seconds": {"type": "integer"},
             "connect_timeout": {"type": "integer"},
+            # ibm_db keyword spellings, as the data-collector sends them.
+            "querytimeout": {"type": "integer"},
+            "connecttimeout": {"type": "integer"},
         },
     },
     "ssl_options": SSL_OPTIONS_FIELD,
@@ -82,8 +87,23 @@ DB2_DEFAULT_CTP = CtpConfig(
             "UID": "{{ raw.user | default(raw.username) | default(raw.uid) }}",
             "PWD": "{{ raw.password | default(raw.pwd) }}",
             "PROTOCOL": "TCPIP",
-            "querytimeout": "{{ raw.query_timeout_in_seconds | default(none) }}",
-            "connecttimeout": "{{ raw.connect_timeout | default(none) }}",
+            # The data-collector always sends the ibm_db keywords querytimeout /
+            # connecttimeout (its defaults, 840 s / 15 s). The documented
+            # query_timeout_in_seconds / connect_timeout come only from the
+            # customer (flat or self-hosted credentials, merged over the
+            # collector's connect_args), so a non-null documented key wins.
+            "querytimeout": (
+                "{{ raw.query_timeout_in_seconds"
+                " if raw.query_timeout_in_seconds is defined"
+                " and raw.query_timeout_in_seconds is not none"
+                " else raw.querytimeout | default(none) }}"
+            ),
+            "connecttimeout": (
+                "{{ raw.connect_timeout"
+                " if raw.connect_timeout is defined"
+                " and raw.connect_timeout is not none"
+                " else raw.connecttimeout | default(none) }}"
+            ),
         },
     ),
 )

@@ -229,6 +229,9 @@ curl http://localhost:8081/api/v1/upgrade -X POST -H "Content-Type: application/
 }'
 ```
 
+To check a release image's signature before requesting the upgrade, see
+[Image signature verification](../README.md#image-signature-verification).
+
 The requested image is validated before the agent redeploys; it is rejected unless it:
 - comes from the same registry and namespace as the currently running image (on a
   private registry such as ECR, the same registry/account), so the upgrade can only

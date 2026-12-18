@@ -66,13 +66,11 @@ deployment options.
 #### Local execution using Docker
 You can also execute the agent building and running a Docker image:
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 docker run --rm --name local_agent -p8081:8081 -ePORT=8081 -it local_agent
 ```
-Or running the latest dev image from DockerHub:
-```shell
-docker run --rm --name dev_agent -p8081:8081 -ePORT=8081 -it montecarlodata/pre-release-agent:latest-generic
-```
+To build an image with only the integrations you use (for example `--build-arg MCD_INTEGRATIONS=snowflake`),
+see [docs/custom-images.md](docs/custom-images.md).
 
 And you can run the unit tests in Docker:
 ```shell
@@ -132,9 +130,60 @@ You can use `BqProxyClient` as a reference, basically you just need to:
 In order to test in our dev environment you need to merge your branch into `dev`, that will automatically trigger a 
 dev build and upload the image to our `pre-release-agent` repository in DockerHub.
 
+### Where CI pushes images
+| Pipeline | Docker Hub | ECR | Tags | Golden agents upgraded |
+|---|---|---|---|---|
+| `dev` | `montecarlodata/pre-release-agent` | `mcd-pre-release-agent` | `<version>-<platform>` and `latest-<platform>` (ECR: `<version>`, `latest`) | dev |
+| Merge queue (`gh-readonly-queue/*`) | `montecarlodata/queue-agent` | `mcd-queue-agent` | `<version>-<platform>` only (ECR: `<version>` only) | prod |
+| `v*` tags | `montecarlodata/agent` | `mcd-agent` | `<version>-<platform>` and `latest-<platform>` (ECR: `<version>`, `latest`) | none |
+
+Merge-queue builds upgrade the prod golden agents before a change reaches `main`, but they
+haven't been through `dev`, so they get their own repositories and never a `latest` tag:
+`pre-release-agent:latest-*` is always the newest `dev` build. Use `pre-release-agent` (or
+`mcd-pre-release-agent`) to test; `queue-agent` images are for the golden agents only.
+
 Then, you can follow the instructions in our public docs to update the agents:
 - AWS: https://docs.getmontecarlo.com/docs/create-and-register-an-aws-agent#how-do-i-upgrade-the-agent
 - GCP: https://docs.getmontecarlo.com/docs/create-and-register-a-gcp-agent#how-do-i-upgrade-the-agent
+
+### Dev golden agents
+Every `dev` pipeline upgrades the shared dev golden agents (one per platform: GCP, Azure, AWS) to the new
+image and validates them, in the `{gcp,az,aws}-dev-update-and-validate-golden-agent` jobs of
+`.circleci/continue_config.yml`. Each of these jobs is in a CircleCI
+[serial group](https://circleci.com/docs/guides/orchestrate/controlling-serial-execution-across-your-organization/)
+per platform (`<project slug>/dev-golden-agent-{gcp,az,aws}`), so when two `dev` pipelines overlap, only one
+of them upgrades a given agent at a time; platforms still run in parallel. Jobs waiting for a group start in the
+order they reached it. A golden job that reaches its group after a newer pipeline's job for the same platform is
+already waiting or running is skipped (**not run**): a not-run golden job with a green build before it means a
+newer `dev` build superseded it, not a failure. The serial group never skips the newest pipeline's job.
+
+The skip only happens while the newer job is waiting or running. In the rare case that an older pipeline's job
+reaches its group after the newer one has already upgraded the agent (for example its build was much slower), it
+would ask the agent for an older version: dev versions are `X.Y.(Z+1)rc<pipeline number>`, and the agent's version
+floor (`validate_upgrade_image` in `apollo/agent/upgrade_validation.py`) rejects any image older than the one it
+runs. So before upgrading, each dev golden job reads the agent's running version (one `montecarlo agents health`
+call) and compares it with its own target (`scripts/golden_agent/precheck.py`, numerically: `rc1701` < `rc1702`,
+`1.14.11rc9999` < `1.14.12rc5`). If the agent already runs a strictly newer version, the job logs a line with
+`golden-agent-superseded` and both versions, then ends **success** with `circleci-agent step halt` in its
+`Skip if a newer version is already installed` step, without upgrading or validating. An equal version (a rerun)
+upgrades and validates as usual, and so does a version that can't be read or parsed (the agent is unreachable,
+say), so a real problem still fails in the upgrade or the version check. The `*-prod-*-merge-queue` jobs don't
+run this check (`skip_if_superseded` defaults to off).
+
+On GCP the upgrade can fail with `Update failed: 400 Container import failed`. Cloud Run pulls Docker Hub images
+through Google's `mirror.gcr.io`, which throttles its reads from Docker Hub while it fetches a freshly pushed tag
+(YET-3751); the image itself is normally fine. The `Update agent` step then fails at once with a line marked
+`golden-agent-import-failed` (`scripts/golden_agent/upgrade_failure.py`). Rerunning the job doesn't help: it sends
+the same image, Cloud Run creates no new revision and returns the same error. A new pipeline does, because a new tag
+gets a new revision: a new `dev` pipeline (a new commit is one way to get it), or the PR put back in the merge
+queue (the `gcp-prod-*-merge-queue` job reports it the same way). The agent keeps running its previous version meanwhile.
+A `404` or `429` from the same step is the mirror not resolving the tag yet, and is retried for up to 30 minutes.
+
+CircleCI implements each group with two extra jobs in the workflow, `serial-start-N` (lock) before the golden
+job and `serial-end-N` (unlock) after it, so in the API the golden job depends on `serial-start-N`, not on the
+build job. While a job waits for its group, `serial-start-N` is `running` and the golden job is `blocked` (the
+workflow shows `queued` once that is all it is waiting on); when it is superseded, all three are `not_run` and
+the workflow still ends `success`.
 
 ### Deploying new agents
 You can also deploy new agents instead of using the existing dev agents, you can follow the instructions for each 
@@ -181,6 +230,13 @@ To release a new version:
   - Publish the release
 - This will trigger another build process that will publish the images to our `agent` repository in DockerHub and
   the ECR repo (for Lambda images only).
+- The tag must be on `main`: the `sign-prod-*` jobs refuse to sign a tag whose commit isn't on `main`.
+  Only signing is gated: the publish jobs still push that tag's images, unsigned.
+- Each published image is then signed by its own `sign-prod-*` job. If one fails, re-run that job only;
+  never re-run the publish job (version tags are immutable).
+- A release is done when every `sign-prod-*` job is green. To check it from outside:
+  `python3 scripts/image_signing/verify_image_signatures.py --version <version> --ecr-regions <region>,... --check-latest`
+  (see [Image signature verification](#image-signature-verification)).
 
 ## License
 
@@ -189,6 +245,37 @@ See [LICENSE](https://github.com/monte-carlo-data/apollo-agent/blob/main/LICENSE
 ## Security
 
 See [SECURITY](https://github.com/monte-carlo-data/apollo-agent/blob/main/SECURITY.md) for more information.
+
+### Image signature verification
+
+Release images are signed with [Cosign](https://github.com/sigstore/cosign) using the key in
+[`cosign.pub`](cosign.pub). [`cosign.README.md`](cosign.README.md) lists what is signed, the key
+fingerprint (check it after downloading the key) and the rotation policy. Signatures are stored as
+`sha256-<digest>.sig` tags next to each image and recorded in the public Rekor log.
+
+Docker Hub, no credentials needed:
+
+```shell
+cosign verify --key cosign.pub montecarlodata/agent:<version>-<target>
+```
+
+ECR (the Lambda image): the repository allows pulls from any AWS account but not anonymous ones,
+so log in first with any AWS identity:
+
+```shell
+aws ecr get-login-password --region <region> | \
+  cosign login 590183797493.dkr.ecr.<region>.amazonaws.com -u AWS --password-stdin
+cosign verify --key cosign.pub 590183797493.dkr.ecr.<region>.amazonaws.com/mcd-agent:<version>
+```
+
+- **Pin the digest** that verified (`<image>@sha256:...`) when you deploy, so the image you run is
+  the one you checked.
+- **Private registries:** verify first, then copy by digest; `cosign copy <image>@<digest> <yours>`
+  copies the signature too, so the copy verifies with the same key.
+- **No internet access to Rekor:** add `--insecure-ignore-tlog` to check the signature alone.
+- **A whole release:** `python3 scripts/image_signing/verify_image_signatures.py --version <version>
+  [--ecr-regions <region>,...]` verifies every image of a version and waits for ECR signatures to
+  replicate to each region.
 
 ### SSRF protection
 
@@ -211,6 +298,28 @@ variables allow operators to tune this behaviour:
   `*` matches exactly one DNS label. It also applies to OAuth token endpoints. Set it through
   `MCD_ADDITIONAL_ENV_VARS`. Example:
   `MCD_MCP_ALLOWED_HOSTS=mcp.example.com,*.mcp.corp.internal`
+
+### Additional CloudWatch log groups (AWS)
+
+The AWS log endpoints (`/api/v1/aws/logs/filter`, `/api/v1/aws/logs/start_query`) read the agent's
+own log group (`MCD_LOG_GROUP_ID`) by default. A caller can ask for another Monte Carlo component's
+logs with an optional `source` parameter, but never by log group name: each source maps to one fixed
+log group in the agent's own account and region.
+
+- **`MCD_ALLOWED_LOG_GROUPS`** — comma-separated log group names the agent may read in addition to
+  its own. Unset or empty (the default): only the agent's own logs. Entries are trimmed and matched
+  exactly (no wildcards or prefixes). Set it through `MCD_ADDITIONAL_ENV_VARS`. The agent role also
+  needs read access to the group, which the component's own stack grants. Example:
+  `MCD_ALLOWED_LOG_GROUPS=/montecarlo/sfdc-run-events`
+
+| `source` | Log group |
+|---|---|
+| `agent` (default) | the agent's own (`MCD_LOG_GROUP_ID`) |
+| `sfdc-run-events` | `/montecarlo/sfdc-run-events` (Salesforce Data Cloud run events collector) |
+
+A source whose group is not in `MCD_ALLOWED_LOG_GROUPS` returns HTTP 403, without calling
+CloudWatch: `<source> logs are not enabled on this agent: add <log group> to MCD_ALLOWED_LOG_GROUPS`.
+An unknown `source` returns HTTP 400.
 
 ### MCP servers
 
@@ -301,7 +410,7 @@ You can build the Docker image for the Lambda agent using:
 ```shell
 docker build -t lambda_agent -f Dockerfile --target lambda --build-arg code_version=<version> --build-arg build_number=<build_number> --platform=linux/amd64 .
 ```
-With version being a semantic version like `0.0.2` and build_number just an integer number like `110`.
+With version being a semantic version like `0.0.2` and build_number the build number of that release, which Monte Carlo uses to decide which features the agent supports: a value too low makes connections fail with an "agent needs to be upgraded" error, and one too high makes Monte Carlo use features the agent does not have. The build checks only the values' shape, not that they are the release's. Both are required for a custom image; see [docs/custom-images.md](docs/custom-images.md#before-you-build) for how to get them.
 
 If you have your own ECR repo used for testing you'll need to login first:
 ```shell
@@ -323,10 +432,10 @@ aws lambda invoke --profile <aws_profile> --function-name <lambda_arn> --cli-bin
 ## Fixing Vulnerabilities and Verifying Library Upgrades
 
 ### 1. Updating Vulnerable Dependencies
-If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package in `requirements.in` to the latest secure version. For example, to update `teradatasql`:
+If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package to the latest secure version in the file under `requirements/` that lists it: `requirements/core.in`, the file of the cloud (`requirements/cloud-gcp.in`, `requirements/cloud-azure.in`) or the file of the integration that needs it (`requirements.in` only includes them; see [docs/requirements.md](docs/requirements.md)). For example, to update `teradatasql`:
 
 ```shell
-# Edit requirements.in and set the desired version, e.g.:
+# Edit requirements/teradata.in and set the desired version, e.g.:
 teradatasql==20.0.0.30
 
 # Recompile the locks, requirements.txt first (the others are constrained by it).
@@ -346,7 +455,7 @@ docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src python:3.13 sh -c 
 After updating dependencies, rebuild the Docker image to ensure the new versions are installed:
 
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 ```
 
 ### 3. Verifying Library Versions in the Image

@@ -33,7 +33,7 @@ apolloAgent:
     tag: local
     pullPolicy: IfNotPresent
     # For local development, you may need to build and load the image into minikube:
-    # docker build -t apollo-agent:local --target generic -f Dockerfile ..
+    # docker build -t apollo-agent:local --target proxied -f Dockerfile ..
     # minikube image load apollo-agent:local
   
   replicaCount: 1

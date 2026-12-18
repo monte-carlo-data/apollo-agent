@@ -8,6 +8,7 @@ from flask import Flask, request, Response, send_file, jsonify, render_template
 from flask_compress import Compress
 
 from apollo.agent.agent import Agent
+from apollo.agent.integrations import IntegrationNotAvailableError
 from apollo.common.agent.constants import TRACE_ID_HEADER
 from apollo.common.agent.env_vars import DEBUG_ENV_VAR
 from apollo.common.interfaces.agent_response import AgentResponse
@@ -217,6 +218,11 @@ def execute_agent_operation(
         credentials = _extract_credentials_in_request(
             json_request.get("credentials", {})
         )
+    except IntegrationNotAvailableError:
+        # A custom image's refusal (apollo.agent.clouds), already a whole sentence. No prefix:
+        # the redactor reads "credentials: <word>" as a secret and replaces the word.
+        logger.exception("Self-hosted credentials refused")
+        return AgentUtils.agent_response_for_last_exception(status_code=400)
     except Exception:  # noqa
         logger.exception("Failed to read self-hosted credentials")
         return AgentUtils.agent_response_for_last_exception(
@@ -1374,7 +1380,7 @@ def health() -> dict:
 
 @app.route("/swagger/openapi.json")
 def open_api():
-    # imported here so we don't need to add flask-swagger to requirements.in (it's only in requirements-dev.in)
+    # imported here so the agent does not need flask-swagger (it is only in requirements-dev.in)
     from flask_swagger import swagger
 
     swag = swagger(app)

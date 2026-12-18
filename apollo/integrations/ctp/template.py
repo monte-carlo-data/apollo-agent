@@ -1,8 +1,9 @@
 # apollo/integrations/ctp/template.py
-from typing import Any
+from itertools import chain, islice
+from typing import Any, Iterable
 
 from jinja2 import StrictUndefined, Undefined
-from jinja2.nativetypes import NativeEnvironment
+from jinja2.nativetypes import NativeCodeGenerator, NativeEnvironment, NativeTemplate
 from jinja2.sandbox import SandboxedEnvironment
 
 from apollo.integrations.ctp.models import PipelineState
@@ -43,6 +44,44 @@ class _NativeSandboxedEnvironment(SandboxedEnvironment, NativeEnvironment):
 
 
 _ENV = _NativeSandboxedEnvironment(undefined=StrictUndefined)
+
+
+def _concat_keeping_strings(values: Iterable[Any]) -> Any:
+    """``native_concat`` without its ``literal_eval``: a single node keeps its own type
+    (so ``"1234567890"`` stays a string), several nodes are joined as a string."""
+    values = iter(values)
+    head = list(islice(values, 2))
+    if not head:
+        return None
+    if len(head) == 1:
+        return head[0]
+    return "".join(str(v) for v in chain(head, values))
+
+
+class _StringPreservingCodeGenerator(NativeCodeGenerator):
+    def _output_const_repr(self, group: Iterable[Any]) -> str:
+        # NativeCodeGenerator folds constant output to text and relies on
+        # literal_eval to undo it; keep a lone constant (e.g. ``{{ none }}``) as is.
+        group = list(group)
+        if len(group) == 1:
+            return repr(group[0])
+        return super()._output_const_repr(group)
+
+
+class _StringPreservingEnvironment(_NativeSandboxedEnvironment):
+    code_generator_class = _StringPreservingCodeGenerator
+    concat = staticmethod(_concat_keeping_strings)  # type: ignore[assignment]
+
+
+class _StringPreservingTemplate(NativeTemplate):
+    # NativeTemplate.render concatenates through ``environment_class.concat``.
+    environment_class = _StringPreservingEnvironment
+
+
+_StringPreservingEnvironment.template_class = _StringPreservingTemplate
+
+
+_STR_ENV = _StringPreservingEnvironment(undefined=StrictUndefined)
 
 
 class _StrictDict(_CredentialNamespace):
@@ -93,6 +132,29 @@ class TemplateEngine:
         if isinstance(result, Undefined):
             result._fail_with_undefined_error()
         return result
+
+    @classmethod
+    def render_str(cls, value: Any, state: PipelineState) -> str | None:
+        """
+        Render a value that must be a string (an identifier, a user name, an ARN).
+        ``render`` returns native types, and NativeEnvironment ``literal_eval``s a
+        rendered string, so an all-digit ``"1234567890"`` would come back as an int
+        (and ``"0x10"`` as 16). This keeps strings as they are, turns other values
+        (e.g. a JSON number) into their string form, and keeps None.
+        """
+        if isinstance(value, str) and ("{{" in value or "{%" in value):
+            result = _STR_ENV.from_string(value).render(
+                raw=_StrictDict(state.raw),
+                derived=_StrictDict(state.derived),
+                context=_StrictDict(state.context),
+            )
+            if isinstance(result, Undefined):
+                result._fail_with_undefined_error()
+        else:
+            result = value
+        if result is None or isinstance(result, str):
+            return result
+        return str(result)
 
     @classmethod
     def evaluate_condition(cls, expression: str, state: PipelineState) -> bool:

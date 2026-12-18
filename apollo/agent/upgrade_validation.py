@@ -9,7 +9,7 @@ depth controls are enforced here, at the single choke point in
 `Agent._perform_update`, so all platforms (CloudRun, Azure, Lambda) are covered:
 
 1. Registry/namespace allow-list  - the candidate image must come from the same
-   registry (and, for multi-tenant public registries, the same namespace) as the
+   registry (and, for multi-tenant registries, the same namespace or path) as the
    image the agent is *currently* running. This turns "run any image" into "run
    another image from the place we already trust", and removes the arbitrary-code
    property that drives the High severity rating.
@@ -41,6 +41,11 @@ UPGRADE_ALLOWED_REPOS_ENV_VAR = "MCD_AGENT_UPGRADE_ALLOWED_REPOS"
 # tenant boundary and therefore must be pinned in addition to the host. For a
 # private registry (e.g. an ECR account host) the host itself is the boundary.
 _PUBLIC_MULTI_TENANT_REGISTRIES = frozenset({"docker.io"})
+
+# Artifact Registry hosts ("<region>-docker.pkg.dev") serve every project in the
+# region, and a remote repository can proxy any upstream image. Everything but the
+# image name ("<project>/<repository>/<org>") must match the running image.
+_PATH_SCOPED_REGISTRY_SUFFIX = "-docker.pkg.dev"
 
 _DEFAULT_REGISTRY = "docker.io"
 
@@ -157,7 +162,14 @@ def _matches_allowed_source(candidate: ImageRef, current: ImageRef) -> bool:
     # must match too; on a private registry the host already scopes it.
     if current.is_public_registry:
         return candidate.namespace == current.namespace
+    if current.registry.endswith(_PATH_SCOPED_REGISTRY_SUFFIX):
+        return _repository_path(candidate) == _repository_path(current)
     return True
+
+
+def _repository_path(ref: ImageRef) -> str:
+    """The repository without its last segment (the image name)."""
+    return ref.repository.rpartition("/")[0]
 
 
 def _platform_tag_suffix(ref: ImageRef) -> Optional[str]:

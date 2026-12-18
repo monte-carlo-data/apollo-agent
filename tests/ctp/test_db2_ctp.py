@@ -1,7 +1,9 @@
 import os
 from unittest import TestCase
 
-from apollo.integrations.ctp.defaults.db2 import DB2_DEFAULT_CTP
+from apollo.credentials.base import BaseCredentialsService
+from apollo.credentials.schema.validator import validate
+from apollo.integrations.ctp.defaults.db2 import DB2_CREDENTIALS_SCHEMA, DB2_DEFAULT_CTP
 from apollo.integrations.ctp.pipeline import CtpPipeline
 from apollo.integrations.ctp.registry import CtpRegistry
 
@@ -138,6 +140,116 @@ class TestDb2Ctp(TestCase):
             }
         )
         self.assertEqual(30, args["connecttimeout"])
+
+    def test_dc_preshaped_timeouts_pass_through(self):
+        """YET-4117: the data-collector sends the ibm_db keywords
+        querytimeout / connecttimeout inside connect_args."""
+        resolved = CtpRegistry.resolve(
+            "db2",
+            {
+                "connect_args": {
+                    "hostname": "h",
+                    "port": 50000,
+                    "database": "d",
+                    "uid": "u",
+                    "pwd": "p",
+                    "querytimeout": 840,
+                    "connecttimeout": 15,
+                },
+                "ssl_options": {},
+            },
+        )
+        args = resolved["connect_args"]
+        self.assertEqual(840, args["querytimeout"])
+        self.assertEqual(15, args["connecttimeout"])
+
+    def test_documented_timeout_keys_take_precedence(self):
+        """The documented keys come only from the customer; the driver keys are
+        the data-collector's defaults, so the customer's own values win."""
+        args = _resolve(
+            {
+                "host": "h",
+                "db_name": "d",
+                "user": "u",
+                "password": "p",
+                "querytimeout": 840,
+                "query_timeout_in_seconds": 120,
+                "connecttimeout": 15,
+                "connect_timeout": 30,
+            }
+        )
+        self.assertEqual(120, args["querytimeout"])
+        self.assertEqual(30, args["connecttimeout"])
+
+    def test_self_hosted_timeouts_beat_collector_defaults(self):
+        """Self-hosted: the agent merges the data-collector's connect_args
+        (which always carry querytimeout=840 / connecttimeout=15) with the
+        customer's secret. The customer's documented timeouts must win."""
+        merged = BaseCredentialsService("test")._merge_connect_args(
+            incoming_credentials={
+                "connect_args": {
+                    "hostname": "h",
+                    "port": 50000,
+                    "database": "d",
+                    "uid": "u",
+                    "pwd": "fake-password",
+                    "querytimeout": 840,
+                    "connecttimeout": 15,
+                },
+                "ssl_options": {},
+            },
+            external_credentials={
+                "connect_args": {
+                    "hostname": "h",
+                    "port": 50000,
+                    "database": "d",
+                    "uid": "u",
+                    "pwd": "fake-password",
+                    "query_timeout_in_seconds": 120,
+                    "connect_timeout": 30,
+                }
+            },
+        )
+        args = CtpRegistry.resolve("db2", merged)["connect_args"]
+        self.assertEqual(120, args["querytimeout"])
+        self.assertEqual(30, args["connecttimeout"])
+
+    def test_null_documented_timeout_falls_back_to_driver_key(self):
+        args = _resolve(
+            {
+                "host": "h",
+                "db_name": "d",
+                "user": "u",
+                "password": "p",
+                "querytimeout": 840,
+                "query_timeout_in_seconds": None,
+                "connecttimeout": 15,
+                "connect_timeout": None,
+            }
+        )
+        self.assertEqual(840, args["querytimeout"])
+        self.assertEqual(15, args["connecttimeout"])
+
+    def test_null_timeouts_are_omitted(self):
+        args = _resolve(
+            {
+                "host": "h",
+                "db_name": "d",
+                "user": "u",
+                "password": "p",
+                "querytimeout": None,
+                "connecttimeout": None,
+            }
+        )
+        self.assertNotIn("querytimeout", args)
+        self.assertNotIn("connecttimeout", args)
+
+    def test_schema_type_checks_driver_timeout_keys(self):
+        base = {"hostname": "h", "port": 50000, "database": "d", "uid": "u", "pwd": "p"}
+        ok = {"connect_args": {**base, "querytimeout": 840, "connecttimeout": 15}}
+        bad = {"connect_args": {**base, "querytimeout": "14m"}}
+        self.assertEqual({}, validate(DB2_CREDENTIALS_SCHEMA, ok))
+        self.assertIn("connect_args", validate(DB2_CREDENTIALS_SCHEMA, bad))
 
     def test_timeouts_absent_when_not_provided(self):
         args = _resolve({"host": "h", "db_name": "d", "user": "u", "password": "p"})

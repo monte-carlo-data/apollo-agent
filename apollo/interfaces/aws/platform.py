@@ -12,6 +12,7 @@ from apollo.common.agent.env_vars import (
     MCD_AGENT_CLOUD_PLATFORM_ENV_VAR,
 )
 from apollo.common.agent.models import AgentConfigurationError
+from apollo.interfaces.lambda_function.log_sources import AWS_LOG_SOURCE_AGENT
 from apollo.interfaces.lambda_function.platform import AwsPlatformProvider
 
 logger = logging.getLogger(__name__)
@@ -56,12 +57,15 @@ class AwsGenericPlatformProvider(AwsPlatformProvider):
         start_time_str: Optional[str],
         end_time_str: Optional[str],
         limit: int,
+        source: str = AWS_LOG_SOURCE_AGENT,
     ) -> Dict | None:
         try:
             return super().filter_log_events(
-                pattern, start_time_str, end_time_str, limit
+                pattern, start_time_str, end_time_str, limit, source
             )
         except AgentConfigurationError:
+            if source != AWS_LOG_SOURCE_AGENT:
+                raise
             # if env var is not set, log collection is disabled for AWS generic
             logger.info("Log collection is disabled for this agent")
             return None
@@ -72,14 +76,19 @@ class AwsGenericPlatformProvider(AwsPlatformProvider):
         start_time_str: Optional[str],
         end_time_str: Optional[str],
         limit: int,
+        source: str = AWS_LOG_SOURCE_AGENT,
     ) -> Dict | None:
         """
         Returns a dictionary with a "query_id" with the ID of the query, results can be obtained using
         get_logs_query_results.
         """
         try:
-            return super().start_logs_query(query, start_time_str, end_time_str, limit)
+            return super().start_logs_query(
+                query, start_time_str, end_time_str, limit, source
+            )
         except AgentConfigurationError:
+            if source != AWS_LOG_SOURCE_AGENT:
+                raise
             # if env var is not set, log collection is disabled for AWS generic
             logger.info("Log collection is disabled for this agent")
             return None

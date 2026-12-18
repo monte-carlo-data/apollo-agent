@@ -26,7 +26,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
-      target: generic
+      target: proxied
       platforms:
         - linux/amd64
     container_name: apollo-agent

@@ -1,0 +1,3 @@
+# Integration `azure-data-factory` (connection types: azure-data-factory). Extra: mcd-agent[azure-data-factory].
+# Authenticates with msal, which it lists itself: the Azure SDK is not core.
+msal>=1.38.0  # VULN-1806 (AIKIDO-2026-10042); allow cryptography>=49 (AIKIDO-2026-94131); 1.36.0 capped cryptography<49, 1.31.0 capped <46

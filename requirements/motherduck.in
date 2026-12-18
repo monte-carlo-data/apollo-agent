@@ -1,0 +1,3 @@
+# Integration `motherduck` (connection types: motherduck). Extra: mcd-agent[motherduck].
+
+duckdb==2.0.1  # must be in the client range MotherDuck accepts (its duckdb-versions.json); 2.0.1 fixes CVE-2026-111497

@@ -13,6 +13,11 @@ error paths under `AgentConfigurationError`.
 import os
 from typing import Optional, cast
 
+from apollo.agent.clouds import (
+    STORAGE,
+    check_storage_type_allowed,
+    missing_cloud_sdk_error,
+)
 from apollo.common.agent.constants import (
     PLATFORM_AWS,
     PLATFORM_AWS_GENERIC,
@@ -62,30 +67,16 @@ def get_storage_client(platform: Optional[str] = None) -> BaseStorageClient:
             f"Missing {STORAGE_TYPE_ENV_VAR} env var and no platform default available"
         )
 
-    # Import driver modules only when needed so that importing this factory
-    # module does not pull all cloud SDKs into the process.
-    if storage == STORAGE_TYPE_S3:
-        from apollo.integrations.s3.s3_reader_writer import S3ReaderWriter
-
-        storage_class = S3ReaderWriter
-    elif storage == STORAGE_TYPE_GCS:
-        from apollo.integrations.gcs.gcs_reader_writer import GcsReaderWriter
-
-        storage_class = GcsReaderWriter
-    elif storage == STORAGE_TYPE_AZURE:
-        from apollo.integrations.azure_blob.azure_blob_reader_writer import (
-            AzureBlobReaderWriter,
-        )
-
-        storage_class = AzureBlobReaderWriter
-    elif storage == STORAGE_TYPE_S3_COMPATIBLE:
-        from apollo.integrations.s3_compatible.s3_compatible_reader_writer import (
-            S3CompatibleReaderWriter,
-        )
-
-        storage_class = S3CompatibleReaderWriter
-    else:
-        raise AgentConfigurationError(f"Invalid storage type: {storage}")
+    # A custom image refuses the storage types of another cloud (apollo.agent.clouds).
+    check_storage_type_allowed(storage)
+    try:
+        storage_class = _storage_class(storage)
+    except ModuleNotFoundError as exc:
+        # The storage type's cloud SDK is not installed: report the cloud, not the module.
+        error = missing_cloud_sdk_error(STORAGE, storage, exc)
+        if error:
+            raise error from exc
+        raise
 
     prefix: Optional[str] = os.getenv(
         STORAGE_PREFIX_ENV_VAR, STORAGE_PREFIX_DEFAULT_VALUE
@@ -94,3 +85,29 @@ def get_storage_client(platform: Optional[str] = None) -> BaseStorageClient:
         prefix = None
 
     return cast(BaseStorageClient, storage_class(prefix=prefix))
+
+
+def _storage_class(storage: str) -> type[BaseStorageClient]:
+    # Import driver modules only when needed so that importing this factory
+    # module does not pull all cloud SDKs into the process.
+    if storage == STORAGE_TYPE_S3:
+        from apollo.integrations.s3.s3_reader_writer import S3ReaderWriter
+
+        return S3ReaderWriter
+    elif storage == STORAGE_TYPE_GCS:
+        from apollo.integrations.gcs.gcs_reader_writer import GcsReaderWriter
+
+        return GcsReaderWriter
+    elif storage == STORAGE_TYPE_AZURE:
+        from apollo.integrations.azure_blob.azure_blob_reader_writer import (
+            AzureBlobReaderWriter,
+        )
+
+        return AzureBlobReaderWriter
+    elif storage == STORAGE_TYPE_S3_COMPATIBLE:
+        from apollo.integrations.s3_compatible.s3_compatible_reader_writer import (
+            S3CompatibleReaderWriter,
+        )
+
+        return S3CompatibleReaderWriter
+    raise AgentConfigurationError(f"Invalid storage type: {storage}")

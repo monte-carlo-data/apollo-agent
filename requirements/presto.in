@@ -1,0 +1,3 @@
+# Integration `presto` (connection types: presto). Extra: mcd-agent[presto].
+
+presto-python-client==0.8.3

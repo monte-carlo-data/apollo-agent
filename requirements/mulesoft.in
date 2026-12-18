@@ -1,0 +1,2 @@
+# Integration `mulesoft` (connection types: mulesoft). Extra: mcd-agent[mulesoft].
+# Runs on core packages only; the file exists so the extra does.

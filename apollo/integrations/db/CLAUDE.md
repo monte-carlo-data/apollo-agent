@@ -43,7 +43,9 @@ JSON-serializable silently survive until the transport's `json.dumps`, where the
 is far from the real cause. The fix pattern is a per-client `_process_row` override that
 converts the driver type before serializing. Precedent: `OracleProxyClient` reads
 `oracledb.LOB` values in full (CLOB/NCLOB → `str`, BLOB → `bytes`, which rides the
-existing `__type__: "bytes"` wire form). Read/convert the value here — `process_result`
+existing `__type__: "bytes"` wire form). `MotherDuckProxyClient` sends duckdb's
+`DuckDBPyType` type codes as their SQL name, and UUID/INTERVAL values (also nested) and
+MAP keys that JSON can't hold (DATE, DECIMAL, ...) as strings. Read/convert the value here — `process_result`
 runs inside `_execute` while the connection is still open, so connection-bound values
 (e.g. LOB reads) are still valid; they would not be later on the results-push path.
 
@@ -128,7 +130,10 @@ Two rules if you add another one:
 **Runtime dependency:** the password credential form shells out to `kinit`, so
 `krb5-user` / `krb5-workstation` must be installed in every runtime base — `system-base`,
 `lambda`, and `azure` each build independently and each needs its own install. A base
-missing it fails only on the password form, and only at connect time.
+missing it fails only on the password form, and only at connect time. The install is the
+`kerberos` system package of the `sql-server` integration in `integrations.toml`: images built
+without `sql-server` (`MCD_INTEGRATIONS`) leave it out, and the image checks' `Kerberos kinit`
+probe runs it wherever `sql-server` is selected.
 
 ### Concurrent batch reads (agent-side fan-out)
 

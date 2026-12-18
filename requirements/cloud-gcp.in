@@ -1,0 +1,9 @@
+# Cloud `gcp` (apollo/integrations/integrations.toml [clouds.gcp]): the SDKs of the agent's own
+# GCP Secret Manager credentials and GCS storage. Extra: mcd-agent[cloud-gcp]. A custom image
+# installs it when built for GCP (cloudrun target, or proxied with MCD_CLOUD=gcp).
+google-cloud-secret-manager==2.25.0
+google-cloud-storage==2.19.0  # 2.10.0 shipped a legacy setuptools namespace (nspkg.pth + namespace_packages.txt for `google`), which corrupts the `google` namespace under Python 3.13 and crashes the Azure Functions worker (KeyError: 'google'). 2.19.0 uses native PEP 420 namespaces.
+grpcio>=1.85.1  # VULN-2730: AIKIDO-2026-473995, AIKIDO-2026-652035; transitive via google-api-core
+pyasn1>=0.6.5  # CVE-2026-30922 (uncontrolled recursion), CVE-2026-23490, CVE-2026-59884/59885/59886, CVE-2026-119194..119197
+google-crc32c>=1.7.0  # lowest release with a cp313 wheel (else pure-python fallback); transitive via google-cloud-storage
+protobuf==5.29.6

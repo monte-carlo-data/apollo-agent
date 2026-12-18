@@ -2,8 +2,6 @@ import logging
 import time
 from typing import Optional
 
-from databricks.sdk.core import Config, azure_service_principal, oauth_service_principal
-
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
@@ -103,6 +101,14 @@ class ResolveDatabricksTokenTransform(Transform):
     ) -> str:
         # OAuth takes priority over PAT — customers who migrated may have stale PAT present.
         if client_id and client_secret:
+            # databricks-sdk is a Databricks-only dependency: import it when OAuth is used, not
+            # when the transform registry imports this module, so other connectors work without it.
+            from databricks.sdk.core import (
+                Config,
+                azure_service_principal,
+                oauth_service_principal,
+            )
+
             is_azure = bool(azure_tenant_id and azure_workspace_resource_id)
             if is_azure:
                 config = Config(

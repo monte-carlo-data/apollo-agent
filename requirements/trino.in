@@ -1,0 +1,7 @@
+# Integration `trino` (connection types: starburst-galaxy, starburst-enterprise). Extra: mcd-agent[trino].
+# lz4 is shared with clickhouse.in and databricks.in (same pin).
+
+trino==0.336.0
+orjson>=3.11.6  # CVE-2025-67221: recursion DoS in orjson.dumps thru 3.11.4
+lz4>=4.4.3  # lowest release with a cp313 wheel (no compiler in the image); transitive
+zstandard>=0.24.0  # lowest release with a cp314 wheel (azure image, YET-2254); transitive via trino

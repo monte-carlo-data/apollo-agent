@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 # Pinned host keys for the public Git hosts, from each provider's published list
 # (see the header of the file). Shipped inside the package so every runtime that
-# copies apollo/ (generic, cloudrun, aws, lambda, azure) has it.
+# copies apollo/ (proxied, cloudrun, aws, lambda, azure) has it.
 BUNDLED_KNOWN_HOSTS_PATH = Path(__file__).with_name("known_hosts")
 
 # scp-like Git URL: [user@]host:path. The host may be bracketed ([host]:path).

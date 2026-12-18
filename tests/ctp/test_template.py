@@ -106,3 +106,37 @@ class TestTemplateEngine(TestCase):
             "{{ raw._user_agent_entry | default(none) }}", state
         )
         self.assertEqual("Monte Carlo", result)
+
+
+class TestRenderStr(TestCase):
+    """render_str keeps strings as strings: NativeEnvironment would literal_eval them."""
+
+    def _render(self, template, raw):
+        return TemplateEngine.render_str(template, PipelineState(raw=raw))
+
+    def test_all_digit_and_literal_looking_strings_stay_strings(self):
+        for value in ("1234567890", "0123", "0x10", "1e5", "True", "None", "[1]"):
+            self.assertEqual(value, self._render("{{ raw.v }}", {"v": value}), value)
+
+    def test_numbers_become_their_string_form(self):
+        self.assertEqual("12345", self._render("{{ raw.v }}", {"v": 12345}))
+
+    def test_none_and_missing_stay_none(self):
+        self.assertIsNone(self._render("{{ none }}", {}))
+        self.assertIsNone(self._render("{{ raw.v | default(none) }}", {}))
+        self.assertIsNone(self._render("{{ raw.v }}", {"v": None}))
+
+    def test_non_template_values(self):
+        self.assertEqual(
+            "plain", TemplateEngine.render_str("plain", PipelineState(raw={}))
+        )
+        self.assertIsNone(TemplateEngine.render_str(None, PipelineState(raw={})))
+
+    def test_render_is_unchanged(self):
+        # Other transforms rely on native types from render().
+        self.assertEqual(
+            1234567890,
+            TemplateEngine.render(
+                "{{ raw.v }}", PipelineState(raw={"v": "1234567890"})
+            ),
+        )
