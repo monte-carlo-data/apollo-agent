@@ -290,7 +290,7 @@ and packages: the same drivers, credential handling and connection code every ta
 
 | Target | Covered | Not covered |
 |---|---|---|
-| `proxied`, `aws_proxied` | Everything above, including both entry points (`gunicorn` with the generic and the AWS app) answering health. | |
+| `proxied`, `aws_proxied` | Everything above, including both entry points (`gunicorn` with the `apollo.interfaces.generic` app and the AWS app) answering health. | |
 | `cloudrun` | Everything above; the Cloud Run entry point answers health with placeholder Google credentials and no network. | Google Cloud logging and IAM, which need Google Cloud. |
 | `lambda` | Everything above; the Lambda handler answers a health event in-process. Connection checks run through the agent's HTTP entry point inside the Lambda image. | The Lambda runtime itself (event delivery, IAM role, VPC), which needs AWS. |
 | `azure` | Everything above except the entry point: connection checks run through the agent's HTTP entry point inside the Azure image. With `--azure-functions-host`, the Functions host starts with a local storage emulator and answers health. | By default the Functions host, because it needs the Azurite storage emulator image (`mcr.microsoft.com`) and outbound network access to start. Azure identity, Key Vault and storage, which need Azure. |
