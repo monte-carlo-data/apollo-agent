@@ -109,7 +109,7 @@ When it runs, and for which integrations:
 ### Slim image checks
 
 The `image-check` job with `integrations` set builds the image with `--build-arg
-MCD_INTEGRATIONS=<selection>` (and, for `generic`, `cloud`: `--build-arg MCD_CLOUD=<cloud>`) and
+MCD_INTEGRATIONS=<selection>` (and, for `proxied`, `cloud`: `--build-arg MCD_CLOUD=<cloud>`) and
 runs the [image contract checks](image-contract-tests.md),
 which follow the image's own selection.
 
@@ -118,12 +118,12 @@ selection it was built with.
 
 - Pull requests, on the same packaging changes as `slim-extras` (not on client-only changes, not
   on `main` or in the merge queue):
-  `slim-image-check-generic`, `generic` with `oracle,sql-server` and `MCD_CLOUD=none`. Oracle
+  `slim-image-check-proxied`, `proxied` with `oracle,sql-server` and `MCD_CLOUD=none`. Oracle
   (Instant Client) and SQL Server (ODBC) need the most from the image, and two integrations at
   once exercise the selection's merge, so one build covers all three; with no cloud the image
   must ship no cloud SDK at all. `build-ok` requires it when it runs.
 - Nightly, one per shipped target: `lambda` with `snowflake` (one integration), `cloudrun` with
-  `databricks,postgres` (two), `generic` with `oracle` and `MCD_CLOUD=gcp`, `azure` with
+  `databricks,postgres` (two), `proxied` with `oracle` and `MCD_CLOUD=gcp`, `azure` with
   `sql-server` (ODBC). Each ships its own cloud's SDK and no other cloud's (the `imports`
   check).
 
@@ -135,8 +135,8 @@ that workflow instead of `build-and-deploy`.
 
 **Nothing triggers it yet.** It needs a CircleCI scheduled trigger on `main` with
 `slim_nightly=true` (project settings, by a project admin), or a manual trigger. Until then the
-four nightly slim images (`lambda`, `cloudrun`, `generic` with `oracle` alone, `azure`) run
-nowhere: pull requests build only the `generic` slim image, and no build covers the slim
+four nightly slim images (`lambda`, `cloudrun`, `proxied` with `oracle` alone, `azure`) run
+nowhere: pull requests build only the `proxied` slim image, and no build covers the slim
 `lambda`, `cloudrun` or `azure` images. `slim-extras` does not depend on it: it runs in the
 merge queue and on `main`.
 
@@ -174,7 +174,7 @@ Measured on CircleCI in the pipeline of the pull request that added these jobs (
 | `slim-core` | about 1 minute | every pipeline |
 | `slim-extras`, every integration | 4 nodes of 3.5 to 5 minutes (about 16 node-minutes, 21 to 53 seconds per integration) | slim-relevant branches, merge queue, `main` merges, nightly |
 | `slim-extras`, the integrations a branch's client code or tests touch | one node per integration up to 4: each node's setup (checkout, unixODBC, wheel) plus 21 to 53 seconds per integration; not measured on its own yet | client-only branches |
-| `slim-image-check-generic` (`oracle,sql-server`) | about 1.5 minutes | slim-relevant branches |
+| `slim-image-check-proxied` (`oracle,sql-server`) | about 1.5 minutes | slim-relevant branches |
 | four nightly slim images | not measured yet; at most the full image check of the same target (2.5 to 3.5 minutes) | nightly |
 
 Added CI minutes: about 1 per pipeline everywhere; about 18 more on a branch that changes what
@@ -205,7 +205,7 @@ make slim-extras SLIM_INTEGRATIONS="snowflake postgres"
 docker run --rm --platform linux/amd64 -v "$PWD":/src:ro cimg/python:3.13 bash -c 'cp -r /src /tmp/w && cd /tmp/w && scripts/slim_checks/run.sh extras snowflake'
 ```
 
-A slim image: `make image-check TARGET=generic MCD_INTEGRATIONS=oracle,sql-server MCD_CLOUD=none`.
+A slim image: `make image-check TARGET=proxied MCD_INTEGRATIONS=oracle,sql-server MCD_CLOUD=none`.
 
 The check script alone, in a venv you prepared: `python scripts/slim_checks/slim_check.py core`,
 `... extra <name>`, `... cloud <name>`, `... clouds` (the manifest's cloud names), `... tests

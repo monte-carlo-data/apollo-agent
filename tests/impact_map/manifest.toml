@@ -4,13 +4,13 @@ packaging_paths = ["requirements*.txt", "requirements*.in", "Dockerfile", "resou
 fail_open_paths = ["Dockerfile", "resources/*"]
 
 [targets]
-generic = []
+proxied = []
 cloudrun = ["gcp"]
 lambda = ["aws"]
 azure = ["azure"]
 
 [requirements_files]
-"requirements.txt" = ["generic", "cloudrun", "lambda", "azure"]
+"requirements.txt" = ["proxied", "cloudrun", "lambda", "azure"]
 "requirements-azure.txt" = ["azure"]
 "requirements-dev.txt" = []
 

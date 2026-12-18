@@ -2,7 +2,7 @@
 """Check an agent image you built before you deploy it (test harness, stage 1).
 
 Usage:
-    python3 scripts/harness/check_agent_image.py --image my-agent:generic --target generic \\
+    python3 scripts/harness/check_agent_image.py --image my-agent:proxied --target proxied \\
         [--integrations snowflake,postgres] [--connections connections.json] \\
         [--network NAME] [--json result.json] [--show-agent-errors] [--verbose]
 
@@ -61,7 +61,10 @@ IN_CONTAINER_SOURCE = (HERE / "in_container.py").read_text()
 RESULT_MARKER = "@@HARNESS-RESULT@@"
 SCHEMA_VERSION = 1
 EGRESS = "egress"
-TARGETS = ("generic", "aws_proxied", "cloudrun", "lambda", "azure", EGRESS)
+TARGETS = ("proxied", "aws_proxied", "cloudrun", "lambda", "azure", EGRESS)
+# Old target names, still accepted: `generic` was the proxied target's name. Kept in step with
+# check_image.py's TARGET_ALIASES (tests/test_image_checks_harness.py compares them).
+TARGET_ALIASES = {"generic": "proxied"}
 IMAGE_CHECKS = ("selection", "imports", "ldd", "health")
 SELECTION_ENV = "MCD_INTEGRATIONS"
 PLATFORM = "linux/amd64"
@@ -1606,9 +1609,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument(
         "--target",
         required=True,
+        type=lambda name: TARGET_ALIASES.get(name, name),
         choices=TARGETS,
-        help="the Dockerfile target it was built from; egress for an egress (Generic) agent"
-        " image built from the hermes-agent repository",
+        help="the Dockerfile target it was built from (generic, its old name, is accepted for"
+        " proxied); egress for an egress (Generic) agent image built from the hermes-agent"
+        " repository",
     )
     parser.add_argument(
         "--integrations",

@@ -30,7 +30,7 @@ impact_map = importlib.util.module_from_spec(_spec)
 sys.modules["impact_map"] = impact_map
 _spec.loader.exec_module(impact_map)
 
-ALL_TARGETS = ["generic", "cloudrun", "lambda", "azure"]
+ALL_TARGETS = ["proxied", "cloudrun", "lambda", "azure"]
 ALL_PLATFORMS = ["aws", "gcp", "azure"]
 ALL_TYPES = ["db2", "glue", "snowflake", "sql-server"]
 

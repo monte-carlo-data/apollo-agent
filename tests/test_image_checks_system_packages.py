@@ -399,7 +399,7 @@ def test_the_selection_file_never_ships():
     for text in copies:
         source = text.split()[-2]
         assert source in ("/out/requirements.txt", "/out/marker/") or re.fullmatch(
-            r"/out/clouds/(aws|gcp|azure|generic)/marker/", source
+            r"/out/clouds/(aws|gcp|azure|proxied)/marker/", source
         ), text
 
 
@@ -699,9 +699,9 @@ SSH = {"openssh-client"}
     [
         # Lambda: git-core (core) requires openssh-clients, so ssh is there whatever the selection.
         ("lambda", "snowflake", SSH, None, None, []),
-        ("generic", "looker,looker-git", SSH, None, None, []),
+        ("proxied", "looker,looker-git", SSH, None, None, []),
         (
-            "generic",
+            "proxied",
             "snowflake",
             SSH,
             None,
@@ -723,9 +723,9 @@ SSH = {"openssh-client"}
         ),
         # Licence terms: no image of ours sets ACCEPT_EULA, and only the Azure Functions base
         # brings a Microsoft driver of its own.
-        ("generic", "all", ALL_PIECES, None, None, []),
+        ("proxied", "all", ALL_PIECES, None, None, []),
         (
-            "generic",
+            "proxied",
             "all",
             ALL_PIECES,
             "Y",
@@ -783,7 +783,7 @@ def test_check_system_per_target(
     "target, selection, odbc, tools, eula, failures, says",
     [
         (
-            "generic",
+            "proxied",
             "snowflake",
             [],
             ["mssql-tools18"],

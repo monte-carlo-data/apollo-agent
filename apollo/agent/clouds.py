@@ -3,7 +3,7 @@ The cloud a custom image was built for, and the cloud-specific features it serve
 
 A custom image (built with only some integrations, see `apollo.agent.custom_build`) ships only
 the SDKs of the cloud it runs on: the Dockerfile target decides it (lambda and aws_proxied: aws,
-cloudrun: gcp, azure: azure) and the generic target takes the `MCD_CLOUD` build argument (a
+cloudrun: gcp, azure: azure) and the proxied target takes the `MCD_CLOUD` build argument (a
 cloud, or `none`). The build writes it to a marker file next to the custom build marker,
 `apollo/agent/custom_build_cloud`: one line, a cloud name from the manifest's `[clouds]` or
 `none`. A full image has no such file and serves every cloud.
@@ -63,7 +63,7 @@ def _remedy(cloud: str, image_cloud: str | None) -> str:
         # No cloud marker: not a custom image but a package install without the cloud's SDKs.
         return f"To use it, install mcd-agent[{cloud_extra(cloud)}] or use a full agent image."
     return (
-        "To use it, use a full agent image, or a generic custom image built with "
+        "To use it, use a full agent image, or a proxied custom image built with "
         f"MCD_CLOUD={cloud}."
     )
 

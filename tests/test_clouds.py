@@ -163,7 +163,7 @@ class CredentialsBackendTests(_MarkerTestCase):
             "This agent image was built without Azure support (cloud-azure), so it cannot "
             "use self-hosted credentials of type azure_key_vault. A custom agent image serves "
             "only the cloud it was built for, here AWS. To use it, use a full agent image, or a "
-            "generic custom image built with MCD_CLOUD=azure.",
+            "proxied custom image built with MCD_CLOUD=azure.",
             str(error),
         )
         self.assertEqual(

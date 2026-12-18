@@ -89,22 +89,31 @@ def test_markers_match():
 
 
 def test_parse_args_defaults_to_all_checks():
-    args = check_image.parse_args(["--target", "generic"])
+    args = check_image.parse_args(["--target", "proxied"])
     assert args.checks == list(check_image.ALL_CHECKS)
 
 
 def test_parse_args_rejects_unknown_check_and_target():
     with pytest.raises(SystemExit):
-        check_image.parse_args(["--target", "generic", "--checks", "imports,bogus"])
+        check_image.parse_args(["--target", "proxied", "--checks", "imports,bogus"])
     with pytest.raises(SystemExit):
         check_image.parse_args(["--target", "windows"])
 
 
 def test_branch_targets_have_profiles():
-    for target in ("generic", "cloudrun", "lambda", "azure", "aws_proxied"):
+    for target in ("proxied", "cloudrun", "lambda", "azure", "aws_proxied"):
         assert target in check_image.TARGETS
-    # aws_proxied isn't built on branches, so the generic image covers its entry module
-    assert "apollo.interfaces.aws.main" in check_image.TARGETS["generic"].entry_modules
+    # aws_proxied isn't built on branches, so the proxied image covers its entry module
+    assert "apollo.interfaces.aws.main" in check_image.TARGETS["proxied"].entry_modules
+
+
+def test_generic_is_still_accepted_as_the_old_name_of_proxied():
+    # `generic` was the proxied target's name until it was renamed; scripts may still pass it.
+    assert "generic" not in check_image.TARGETS
+    assert check_image.parse_args(["--target", "generic"]).target == "proxied"
+    assert check_image.parse_args(["--target", "proxied"]).target == "proxied"
+    assert check_image.canonical_target("generic") == "proxied"
+    assert check_image.canonical_target("lambda") == "lambda"
 
 
 # -- checks against a fake docker ------------------------------------------------------
@@ -157,7 +166,7 @@ def test_import_check_that_cannot_run_is_a_failure():
 
 def test_ldd_ignores_only_listed_pairs(capsys):
     checker = FakeChecker(
-        "generic",
+        "proxied",
         {
             "scanned": 3,
             "tool": "/usr/bin/ldd",
@@ -176,8 +185,8 @@ def test_ldd_ignores_only_listed_pairs(capsys):
     checker.check_ldd()
     headlines = [f.headline for f in checker.report.failures]
     assert headlines == [
-        "libodbc.so.2 not found for /app/.venv/x/pyodbc.so (ldd) in the generic image",
-        "libtcl8.6.so not found for /app/.venv/x/pyodbc.so (ldd) in the generic image",
+        "libodbc.so.2 not found for /app/.venv/x/pyodbc.so (ldd) in the proxied image",
+        "libtcl8.6.so not found for /app/.venv/x/pyodbc.so (ldd) in the proxied image",
     ]
 
 
@@ -195,8 +204,8 @@ def test_ldd_ignores_only_listed_pairs(capsys):
     ],
 )
 def test_health_result(result, expected):
-    checker = FakeChecker("generic", None)
-    checker._check_health_result("generic entrypoint", result, "logs")
+    checker = FakeChecker("proxied", None)
+    checker._check_health_result("proxied entrypoint", result, "logs")
     if expected is None:
         assert checker.report.failures == []
     else:
@@ -275,7 +284,7 @@ def test_http_health_times_out_readably():
 def test_unexpected_exception_is_reported_and_later_checks_still_run(
     monkeypatch, capsys
 ):
-    checker = check_image.Checker("generic", "img", None)
+    checker = check_image.Checker("proxied", "img", None)
     ran = []
 
     def crash():
@@ -285,7 +294,7 @@ def test_unexpected_exception_is_reported_and_later_checks_still_run(
     monkeypatch.setattr(checker, "check_ldd", lambda: ran.append("ldd"))
     report = checker.run(["imports", "ldd"])
     assert [f.headline for f in report.failures] == [
-        "imports check crashed in the generic image"
+        "imports check crashed in the proxied image"
     ]
     assert ran == ["ldd"]
 

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = 1
-ALL_TARGETS = ("generic", "cloudrun", "lambda", "azure")
+ALL_TARGETS = ("proxied", "cloudrun", "lambda", "azure")
 ALL_PLATFORMS = ("aws", "gcp", "azure")
 AREAS = ("metadata_collection", "query_logs", "monitors", "other")
 SCOPES = ("direct", "transitive", "runtime", "dev")

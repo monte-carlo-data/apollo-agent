@@ -66,7 +66,7 @@ deployment options.
 #### Local execution using Docker
 You can also execute the agent building and running a Docker image:
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 docker run --rm --name local_agent -p8081:8081 -ePORT=8081 -it local_agent
 ```
 To build an image with only the integrations you use (for example `--build-arg MCD_INTEGRATIONS=snowflake`),
@@ -460,7 +460,7 @@ docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src python:3.13 sh -c 
 After updating dependencies, rebuild the Docker image to ensure the new versions are installed:
 
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 ```
 
 ### 3. Verifying Library Versions in the Image

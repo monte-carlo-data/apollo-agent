@@ -30,7 +30,7 @@ and callers should then build and check everything.
   "packaging_changed": true,
   "changed_files": ["requirements.txt"],
   "changed_packages": [{"name": "pyodbc", "from": "5.1.0", "to": "5.2.0", "requirements_files": ["requirements.txt"]}],
-  "image_targets": ["generic", "cloudrun", "lambda", "azure"],
+  "image_targets": ["proxied", "cloudrun", "lambda", "azure"],
   "platforms": ["aws", "gcp", "azure"],
   "connection_types": ["azure-dedicated-sql-pool", "azure-sql-database", "microsoft-fabric", "sql-server"],
   "manual_checks": [{"area": "metadata_collection", "connection_type": "sql-server", "reason": "pyodbc 5.1.0 → 5.2.0: ..."}],
@@ -43,8 +43,8 @@ and callers should then build and check everything.
 | `packaging_changed` | A file matching `packaging_paths` changed (`requirements*`, `Dockerfile`, `.dockerignore`, `resources/`). When false, every list is empty. |
 | `changed_files` | The packaging files that changed. Code changes are not listed. |
 | `changed_packages` | Pins that differ between the refs. `from`/`to` is `null` for a removed/added pin; a URL pin's version is its URL. |
-| `image_targets` | ⊆ `generic`, `cloudrun`, `lambda`, `azure`. `aws_proxied` is `generic` with another `CMD`, so it is never listed: check its entry module in the `generic` image. |
-| `platforms` | ⊆ `aws`, `gcp`, `azure`: the platforms of the selected targets (`lambda` → aws, `cloudrun` → gcp, `azure` → azure; `generic` has no standing test agent). |
+| `image_targets` | ⊆ `proxied`, `cloudrun`, `lambda`, `azure`. `aws_proxied` is `proxied` with another `CMD`, so it is never listed: check its entry module in the `proxied` image. |
+| `platforms` | ⊆ `aws`, `gcp`, `azure`: the platforms of the selected targets (`lambda` → aws, `cloudrun` → gcp, `azure` → azure; `proxied` has no standing test agent). |
 | `connection_types` | REST API v2 connection types (`GET /connection-types`, the names the `apollo-agent-dev-smoke-test` skill takes), e.g. `sql-server`, `bigquery`, `databricks-sql-warehouse`. |
 | `manual_checks` | Paths CI can't exercise. `area` ∈ `metadata_collection`, `query_logs`, `monitors`, `other`; `connection_type` is `null` for `other` checks that aren't about one connection type. |
 | `unmapped_packages` | Packages it couldn't map. Non-empty means it failed open. |

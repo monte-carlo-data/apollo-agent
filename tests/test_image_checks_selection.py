@@ -225,7 +225,7 @@ def test_all_installs_no_cloud_and_writes_no_cloud_marker(tmp_path):
     proc = _run_select(tmp_path, "all")
     assert proc.returncode == 0, proc.stderr
     out = tmp_path / "out"
-    for target in (*_TARGET_CLOUDS, "generic"):
+    for target in (*_TARGET_CLOUDS, "proxied"):
         assert _cloud_lines(out, target) == [], target
         assert not any((out / "clouds" / target / "marker").iterdir()), target
         assert not (out / "clouds" / target / "missing").exists(), target
@@ -267,9 +267,9 @@ def test_cloud_packages_an_integration_already_installs_are_not_repeated(tmp_pat
 def test_generic_selection_needs_a_cloud(tmp_path):
     proc = _run_select(tmp_path, "snowflake")
     assert proc.returncode == 0, proc.stderr
-    generic = tmp_path / "out" / "clouds" / "generic"
-    assert "--build-arg MCD_CLOUD=" in (generic / "missing").read_text()
-    assert _cloud_marker(tmp_path / "out", "generic") is None
+    proxied = tmp_path / "out" / "clouds" / "proxied"
+    assert "--build-arg MCD_CLOUD=" in (proxied / "missing").read_text()
+    assert _cloud_marker(tmp_path / "out", "proxied") is None
 
 
 @pytest.mark.parametrize("cloud", [*_TARGET_CLOUDS, "none", " GCP "])
@@ -278,10 +278,10 @@ def test_generic_gets_the_cloud_it_names(tmp_path, cloud):
     assert proc.returncode == 0, proc.stderr
     out = tmp_path / "out"
     expected = cloud.strip().lower()
-    assert not (out / "clouds" / "generic" / "missing").exists()
-    assert _cloud_marker(out, "generic") == f"{expected}\n"
+    assert not (out / "clouds" / "proxied" / "missing").exists()
+    assert _cloud_marker(out, "proxied") == f"{expected}\n"
     same = _cloud_lines(out, expected) if expected != "none" else []
-    assert _cloud_lines(out, "generic") == same
+    assert _cloud_lines(out, "proxied") == same
 
 
 @pytest.mark.parametrize(
@@ -319,7 +319,7 @@ def test_selection_stage_passes_the_cloud():
 @pytest.mark.parametrize(
     "install_stage, marker_stage, target, agent_dir",
     [
-        ("generic", "generic", "generic", "./apollo/agent/"),
+        ("proxied", "proxied", "proxied", "./apollo/agent/"),
         ("aws_proxied", "aws_proxied", "aws", "./apollo/agent/"),
         ("cloudrun", "cloudrun", "gcp", "./apollo/agent/"),
         ("lambda-builder", "lambda", "aws", '"${LAMBDA_TASK_ROOT}/apollo/agent/"'),
@@ -341,13 +341,13 @@ def test_every_target_installs_and_marks_its_cloud(
         f"/out/clouds/{target}/marker/ {agent_dir}"
     )
     assert marker in stages[marker_stage]
-    if target == "generic":
+    if target == "proxied":
         assert "if [ -e /tmp/build/cloud/missing ]" in stages[install_stage]
     else:
-        # MCD_CLOUD is for the generic target only
+        # MCD_CLOUD is for the proxied target only
         assert re.search(r"^ARG MCD_CLOUD$", stages[install_stage], flags=re.M)
         assert (
-            'if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target'
+            'if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the proxied target'
             in (stages[install_stage])
         )
 
@@ -356,6 +356,20 @@ def _stages():
     """{stage name: body} of the Dockerfile."""
     parts = re.split(r"^FROM .* AS (\S+)\s*$", DOCKERFILE, flags=re.M)
     return dict(zip(parts[1::2], parts[2::2]))
+
+
+def test_generic_is_an_alias_stage_of_proxied():
+    # `docker build --target generic` (the old name) must build the proxied image unchanged:
+    # a stage with no instruction of its own.
+    stages = _stages()
+    assert "apollo.interfaces.generic.main:app" in stages["proxied"]
+    assert re.search(r"^FROM proxied AS generic\s*$", DOCKERFILE, flags=re.M)
+    body = [
+        line
+        for line in stages["generic"].splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert body == []
 
 
 def test_default_is_all_and_the_selection_stage_validates_it():
@@ -690,8 +704,8 @@ _SNOWFLAKE = {"exists": True, "content": "snowflake\n"}
         ("cloudrun", _cloud_info("snowflake", "gcp", _SNOWFLAKE), None),
         ("azure", _cloud_info("snowflake", "azure", _SNOWFLAKE), None),
         ("aws_proxied", _cloud_info("snowflake", "aws", _SNOWFLAKE), None),
-        ("generic", _cloud_info("snowflake", "none", _SNOWFLAKE), None),
-        ("generic", _cloud_info("snowflake", "gcp", _SNOWFLAKE), None),
+        ("proxied", _cloud_info("snowflake", "none", _SNOWFLAKE), None),
+        ("proxied", _cloud_info("snowflake", "gcp", _SNOWFLAKE), None),
         (
             "lambda",
             _cloud_info("all", "aws"),
@@ -708,7 +722,7 @@ _SNOWFLAKE = {"exists": True, "content": "snowflake\n"}
             "does not match the lambda target",
         ),
         (
-            "generic",
+            "proxied",
             _cloud_info("snowflake", "mars", _SNOWFLAKE),
             "names an unknown cloud",
         ),
@@ -1188,7 +1202,7 @@ def test_check_image_requires_python_3_11():
 @pytest.mark.parametrize(
     "script, args",
     [
-        (ROOT / "scripts" / "image_checks" / "check_image.py", ["--target", "generic"]),
+        (ROOT / "scripts" / "image_checks" / "check_image.py", ["--target", "proxied"]),
         (SELECT_SCRIPT, ["snowflake", "--out", "/nonexistent"]),
         (SCRIPTS / "select_requirements.py", ["snowflake"]),
     ],
@@ -1352,7 +1366,7 @@ def test_make_image_check_builds_under_a_tag_of_its_own():
     first = _make_dry_run_text("image-check")
     second = _make_dry_run_text("image-check")
     [tag] = re.findall(r"--tag (\S+)", first)
-    assert tag != "apollo-check:generic"
+    assert tag != "apollo-check:proxied"
     assert re.findall(r"--tag (\S+)", second) != [tag]
     assert f"--image {tag} " in first
 
