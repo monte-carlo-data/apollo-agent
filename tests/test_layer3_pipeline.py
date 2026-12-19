@@ -387,7 +387,11 @@ def _entries(config):
     """{job name: text of its entry} for the build-and-deploy workflow of a config.
 
     Read from the text: the bare venv these tests run in on CI has no YAML parser."""
-    workflow = config[config.index("\n  build-and-deploy:\n") :]
+    workflow = config[config.index("\n  build-and-deploy:\n") + 1 :]
+    # Up to the next workflow (slim-nightly has jobs of the same names).
+    following = re.search(r"(?m)^  \S[^\n]*:\n", workflow.split("\n", 1)[1])
+    if following:
+        workflow = workflow[: workflow.index("\n") + 1 + following.start()]
     entries = {}
     for chunk in re.split(r"(?m)^      - ", workflow)[1:]:
         named = re.search(r"(?m)^          name: (\S+)$", chunk)
@@ -418,7 +422,7 @@ def _assert_requires_exist(config):
     """Every `requires` names a job of the workflow, and the text is well formed enough
     for that to mean something: no markers left, no tabs, the entries all parsed."""
     assert "\t" not in config
-    assert not re.search(r"(image-check|layer3):(begin|end)", config)
+    assert not re.search(r"(image-check|layer3|slim):(begin|end)", config)
     requires = _requires(config)
     assert {"run-linter", "run-test-docker", "build-ok"} <= set(requires)
     for name, needs in requires.items():
@@ -1033,3 +1037,49 @@ def test_e2e_real_config(repo, env, packaging, enabled, jobs, required):
     assert (
         out[: out.index("\nworkflows:")] == template[: template.index("\nworkflows:")]
     )
+
+
+@pytest.mark.parametrize("packaging", [True, False])
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_e2e_real_config_queue_keeps_the_slim_extras_gate(repo, packaging, enabled):
+    # The queue runs the whole slim-extras matrix and build-ok waits for it, whatever
+    # Layer 3 does with the same build.
+    (repo / "template.yml").write_text(CONTINUE.read_text())
+    _change_packaging(repo) if packaging else _change_code(repo)
+    out, params, log = _run(repo, enabled, QUEUE)
+    assert (
+        "slim jobs: slim-core, extras (merge queue: every entry runs the extras matrix)"
+        in log
+    )
+    assert "slim-extras: every integration" in log
+    entries, gate = _entries(out), _requires(out)["build-ok"]
+    assert {"slim-core", "slim-extras"} <= set(entries)
+    assert "slim-core" in gate and "slim-extras" in gate
+    # The slim image check is for feature branches.
+    assert "slim-image-check-proxied" not in entries
+    assert "slim-image-check-proxied" not in gate
+    # Every integration, on the continuation's default number of nodes.
+    assert not [name for name in params if name.startswith("slim_")]
+    _assert_requires_exist(out)
+
+
+def test_e2e_real_config_gates_of_main_are_all_kept_in_the_queue(repo):
+    # Layer 3 only adds to what build-ok waits for in the queue: with a packaging change
+    # the gate is the code-only gate plus the Layer 3 run job.
+    (repo / "template.yml").write_text(CONTINUE.read_text())
+    _change_code(repo)
+    code_only = _requires(_run(repo, "true", QUEUE)[0])["build-ok"]
+    _change_packaging(repo)
+    packaging = _requires(_run(repo, "true", QUEUE)[0])["build-ok"]
+    assert [name for name in packaging if name != "layer3-run-aws"] == code_only
+    assert packaging.count("layer3-run-aws") == 1
+    # And the code-only gate is every line of the template's that is not a branch-only
+    # one (image checks, the slim image check) or Layer 3's.
+    template = _entries(CONTINUE.read_text())["build-ok"]
+    kept = [
+        line.split()[1]
+        for line in template[template.index("requires:") :].splitlines()
+        if re.match(r"^            - \S+", line)
+        and not re.search(r"# (image-check|layer3-required|slim:image)", line)
+    ]
+    assert code_only == kept

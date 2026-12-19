@@ -189,9 +189,9 @@ def select_slim(
     runs and is not selected here)."""
     if kind == "protected" and branch == MAIN_BRANCH:
         return Slim(["extras"], "main: every merge runs the extras matrix")
-    if kind == "protected" and branch and branch.startswith(QUEUE_PREFIX):
+    if kind == QUEUE:
         return Slim(["extras"], "merge queue: every entry runs the extras matrix")
-    if kind != "branch":
+    if kind != BRANCH:
         return Slim([], f"{kind} build")
     if changed_files is None:
         return Slim(list(SLIM_JOBS), "could not list the changed files (fail-open)")
