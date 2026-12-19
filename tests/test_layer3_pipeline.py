@@ -24,7 +24,7 @@ setup = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = setup
 spec.loader.exec_module(setup)
 
-ALL_TARGETS = ["generic", "cloudrun", "lambda", "azure"]
+ALL_TARGETS = ["proxied", "cloudrun", "lambda", "azure"]
 
 
 def _impact(platforms, types, **extra):
@@ -245,9 +245,9 @@ def test_connection_types_are_sanitized_and_deduplicated():
 TEMPLATE = textwrap.dedent(
     """\
     jobs:
-      # image-check:begin generic
-      - image-check-generic
-      # image-check:end generic
+      # image-check:begin proxied
+      - image-check-proxied
+      # image-check:end proxied
       # image-check:begin cloudrun
       - image-check-cloudrun
       # image-check:end cloudrun
@@ -287,7 +287,7 @@ def _gate(out):
 
 
 def test_render_layer3_required_marker():
-    required = setup.render(TEMPLATE, ["lambda"], ["aws"], ["aws"])
+    required = setup.render(TEMPLATE, ["lambda"], ["aws"], layer3_required=["aws"])
     assert _gate(required) == [
         "        - run-linter",
         "        - layer3-run-aws  # layer3-required:aws",
@@ -295,12 +295,12 @@ def test_render_layer3_required_marker():
     # Not required: the jobs stay, the gate's line goes.
     for not_required in (
         setup.render(TEMPLATE, ["lambda"], ["aws"]),
-        setup.render(TEMPLATE, ["lambda"], ["aws"], []),
+        setup.render(TEMPLATE, ["lambda"], ["aws"], layer3_required=[]),
     ):
         assert "layer3-build-push-aws" in not_required
         assert _gate(not_required) == ["        - run-linter"]
     # Never a requires on a removed job.
-    removed = setup.render(TEMPLATE, ["lambda"], [], ["aws"])
+    removed = setup.render(TEMPLATE, ["lambda"], [], layer3_required=["aws"])
     assert "layer3" not in removed
     assert _gate(removed) == ["        - run-linter"]
 
@@ -352,7 +352,7 @@ def test_real_config_with_layer3_aws():
 
 def test_real_config_with_layer3_aws_required():
     # What a merge-queue build with a packaging change gets.
-    out = setup.render(CONTINUE.read_text(), [], ["aws"], ["aws"])
+    out = setup.render(CONTINUE.read_text(), [], ["aws"], layer3_required=["aws"])
     assert _workflow_jobs(out) == {"layer3-build-push-aws", "layer3-run-aws"}
     requires = _requires(out)
     assert "layer3-run-aws" in requires["build-ok"]
@@ -367,7 +367,7 @@ def test_real_config_with_layer3_aws_required():
 
 
 def test_real_config_never_requires_a_removed_layer3_job():
-    out = setup.render(CONTINUE.read_text(), [], [], ["aws"])
+    out = setup.render(CONTINUE.read_text(), [], [], layer3_required=["aws"])
     assert _workflow_jobs(out) == set()
     assert not any("layer3" in name for name in _requires(out)["build-ok"])
     _assert_requires_exist(out)

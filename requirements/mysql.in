@@ -1,0 +1,3 @@
+# Integration `mysql` (connection types: mysql). Extra: mcd-agent[mysql].
+
+PyMySQL>=1.1.3  # AIKIDO-2026-10818

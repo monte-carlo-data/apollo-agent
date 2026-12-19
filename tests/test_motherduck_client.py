@@ -5,7 +5,6 @@ from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
 import duckdb
-from psycopg2.errors import InsufficientPrivilege  # noqa
 
 from apollo.agent.agent import Agent
 from apollo.common.agent.constants import (

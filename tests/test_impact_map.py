@@ -30,7 +30,7 @@ impact_map = importlib.util.module_from_spec(_spec)
 sys.modules["impact_map"] = impact_map
 _spec.loader.exec_module(impact_map)
 
-ALL_TARGETS = ["generic", "cloudrun", "lambda", "azure"]
+ALL_TARGETS = ["proxied", "cloudrun", "lambda", "azure"]
 ALL_PLATFORMS = ["aws", "gcp", "azure"]
 ALL_TYPES = ["db2", "glue", "snowflake", "sql-server"]
 
@@ -59,6 +59,11 @@ class FixtureRepo:
         _git(path, "config", "commit.gpgsign", "false")
         self._commit("base")
         _git(path, "tag", "base")
+
+    def commit_base(self) -> None:
+        """Make the current tree the `base` the analysis compares against."""
+        self._commit("base")
+        _git(self.path, "tag", "-f", "base")
 
     def _commit(self, message: str) -> None:
         _git(self.path, "add", "-A")
@@ -254,6 +259,32 @@ def test_in_file_changed_without_recompile_fails_open(repo: FixtureRepo):
     assert report["changed_files"] == ["requirements.in"]
     assert report["unmapped_packages"] == ["pyodbc"]
     assert report["image_targets"] == ALL_TARGETS
+
+
+def test_split_in_file_compiles_into_requirements_txt(repo: FixtureRepo):
+    # requirements/<integration>.in files are included by requirements.in, so their lock is
+    # requirements.txt; a bump recompiled there maps like any other.
+    repo.edit("requirements/sql-server.in", lambda _: "pyodbc==5.1.0\n")
+    repo.commit_base()
+    repo.replace("requirements/sql-server.in", "pyodbc==5.1.0", "pyodbc==5.2.0")
+    repo.replace("requirements.txt", "pyodbc==5.1.0", "pyodbc==5.2.0")
+    report = repo.analyze()
+    assert report["changed_files"] == ["requirements.txt", "requirements/sql-server.in"]
+    assert report["unmapped_packages"] == []
+    assert report["connection_types"] == ["sql-server"]
+
+
+def test_split_in_file_changed_without_recompile_fails_open(repo: FixtureRepo):
+    repo.edit("requirements/sql-server.in", lambda _: "pyodbc==5.1.0\n")
+    repo.commit_base()
+    repo.replace("requirements/sql-server.in", "pyodbc==5.1.0", "pyodbc==5.2.0")
+    report = repo.analyze()
+    assert report["unmapped_packages"] == ["pyodbc"]
+    assert report["image_targets"] == ALL_TARGETS
+    assert any(
+        "`requirements.txt` was not recompiled" in c["reason"]
+        for c in report["manual_checks"]
+    )
 
 
 def test_in_file_comment_only_change_is_not_an_impact(repo: FixtureRepo):

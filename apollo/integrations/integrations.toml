@@ -1,0 +1,275 @@
+# Integration manifest: the catalog of integrations this agent knows about.
+#
+# Read at run time by apollo/agent/integrations.py. It is the same file in every image; which
+# integrations an image serves is decided by the MCD_INTEGRATIONS environment variable, a
+# comma-separated list of the integration names below (unset, empty or "all": every integration).
+#
+# [core]
+#   connection_types  client types that are part of the agent itself, not integrations. Always
+#                     served, whatever the selection.
+#
+# [integrations.<name>]  one table per integration. <name> is what MCD_INTEGRATIONS lists.
+#   connection_types  connection types it serves, as keys of _CLIENT_FACTORY_MAPPING in
+#                     apollo/agent/proxy_client_factory.py. Connection types that share a driver
+#                     share an integration (for example sql-server and the Azure SQL types).
+#   imports           modules of its third-party driver. Each module has one owner. Empty when the
+#                     integration runs on core libraries only (requests, boto3).
+#
+#   system_packages   names of the [system_packages.<name>] entries below it needs. Optional.
+#
+# Every key of _CLIENT_FACTORY_MAPPING is in exactly one connection_types list; a test enforces it.
+#
+# Requirements: each integration's packages are in requirements/<name>.in (core's in
+# requirements/core.in), and <name> is also its pip extra (mcd-agent[<name>]). This file is the
+# list of names; tests/test_requirements.py fails when a name has no requirements file, a file
+# has no name, or an integration's `imports` are not installed by core plus its own file.
+
+[core]
+connection_types = ["http", "storage"]
+system_packages = ["git", "curl"]
+
+[integrations.snowflake]
+connection_types = ["snowflake"]
+imports = ["snowflake.connector"]
+
+[integrations.bigquery]
+connection_types = ["bigquery"]
+imports = ["googleapiclient", "google_auth_httplib2"]
+
+[integrations.gcp-dataform]
+connection_types = ["gcp-dataform"]
+imports = ["google.cloud.dataform_v1"]
+
+[integrations.databricks]
+connection_types = ["databricks", "databricks-rest"]
+imports = ["databricks.sql", "databricks.sdk"]
+
+[integrations.postgres]
+# Redshift connects with the Postgres driver.
+connection_types = ["postgres", "redshift"]
+imports = ["psycopg2"]
+
+[integrations.sql-server]
+connection_types = [
+    "sql-server",
+    "azure-sql-database",
+    "azure-dedicated-sql-pool",
+    "microsoft-fabric",
+]
+imports = ["pyodbc"]
+system_packages = ["msodbcsql17", "kerberos"]
+
+[integrations.oracle]
+connection_types = ["oracle"]
+imports = ["oracledb"]
+system_packages = ["oracle-instant-client", "oracle-pki"]
+
+[integrations.db2]
+connection_types = ["db2"]
+imports = ["ibm_db", "ibm_db_dbi"]
+system_packages = ["libcrypt"]
+
+[integrations.teradata]
+connection_types = ["teradata"]
+imports = ["teradatasql"]
+
+[integrations.sap-hana]
+connection_types = ["sap-hana"]
+imports = ["hdbcli.dbapi"]
+
+[integrations.motherduck]
+connection_types = ["motherduck"]
+imports = ["duckdb"]
+
+[integrations.mysql]
+connection_types = ["mysql"]
+imports = ["pymysql"]
+
+[integrations.clickhouse]
+connection_types = ["clickhouse"]
+imports = ["clickhouse_connect.dbapi"]
+
+[integrations.hive]
+connection_types = ["hive"]
+imports = ["impala.dbapi"]
+
+[integrations.trino]
+# Both Starburst products connect with the Trino driver.
+connection_types = ["starburst-galaxy", "starburst-enterprise"]
+imports = ["trino.dbapi"]
+
+[integrations.presto]
+connection_types = ["presto"]
+imports = ["prestodb"]
+
+[integrations.dremio]
+connection_types = ["dremio"]
+imports = ["pyarrow.flight"]
+
+[integrations.salesforce-crm]
+connection_types = ["salesforce-crm"]
+imports = ["simple_salesforce"]
+
+[integrations.salesforce-data-cloud]
+connection_types = ["salesforce-data-cloud"]
+imports = ["salesforcecdpconnector.connection"]
+
+[integrations.aws-services]
+# S3, Glue, Athena and MSK use boto3, which is core.
+connection_types = ["s3", "glue", "athena", "msk-connect", "msk-kafka"]
+imports = []
+
+[integrations.looker]
+connection_types = ["looker"]
+imports = ["looker_sdk"]
+
+[integrations.looker-git]
+# Git clones of Looker projects, for Looker view collection: select it together with looker.
+connection_types = ["git"]
+imports = ["git"]
+system_packages = ["openssh-client"]
+
+[integrations.tableau]
+connection_types = ["tableau"]
+imports = ["tableauserverclient"]
+
+[integrations.power-bi]
+# Authenticates with msal (requirements/power-bi.in), whatever cloud the agent runs on.
+connection_types = ["power-bi"]
+imports = []
+
+[integrations.azure-data-factory]
+# Authenticates with msal, like power-bi.
+connection_types = ["azure-data-factory"]
+imports = []
+
+[integrations.informatica]
+connection_types = ["informatica", "informatica-v2"]
+imports = []
+
+[integrations.mulesoft]
+connection_types = ["mulesoft"]
+imports = []
+
+[integrations.fivetran]
+connection_types = ["fivetran"]
+imports = []
+
+[integrations.mcp]
+connection_types = ["mcp"]
+imports = ["mcp"]
+
+# Clouds: the cloud an agent runs on. Its credential backends, storage and their SDKs belong to
+# it, not to core: a custom image (a MCD_INTEGRATIONS selection) ships only the SDKs of the
+# cloud it was built for, and refuses the other clouds' credential backends and storage types
+# with the same "This agent image was built without ..." error as a left-out integration. A
+# full image ships every cloud and refuses nothing. The cloud follows the Dockerfile target
+# (lambda and aws_proxied: aws; cloudrun: gcp; azure: azure); the proxied target takes the
+# MCD_CLOUD build argument (a cloud name below, or `none` for no cloud). See
+# docs/custom-images.md.
+#
+# [clouds.<name>]
+#   credentials  `self_hosted_credentials_type` values (apollo/credentials/factory.py) it serves
+#   storage      `MCD_STORAGE` storage types (apollo/integrations/storage/factory.py) it serves
+#   imports      modules of its SDKs, from requirements/cloud-<name>.in (the extra
+#                mcd-agent[cloud-<name>]). Empty, and no requirements file, when the cloud runs
+#                on core packages (aws: boto3). An image of another cloud must not have them,
+#                unless a selected integration's own packages install them.
+#
+# Credential backends and storage types not listed here (env_var, file, S3_COMPATIBLE) belong to
+# no cloud and are always served.
+
+[clouds.aws]
+credentials = ["aws_secrets_manager"]
+storage = ["S3"]
+imports = []
+
+[clouds.gcp]
+credentials = ["gcp_secret_manager"]
+storage = ["GCS"]
+imports = ["google.cloud.secretmanager_v1", "google.cloud.storage"]
+
+[clouds.azure]
+credentials = ["azure_key_vault"]
+storage = ["AZURE_BLOB"]
+imports = ["azure.identity", "azure.keyvault.secrets", "azure.storage.blob", "azure.mgmt.storage"]
+
+# System packages: what the image installs outside Python, one entry per logical piece, named by
+# the system_packages lists above (core's pieces are in every image). The Dockerfile installs a
+# piece only when the image's MCD_INTEGRATIONS selects an owner of it (`grep -qx <name>
+# /tmp/build/system-packages` around each install step; scripts/select_integrations.py writes
+# that file), so this table and the Dockerfile must agree: a test fails
+# when the Dockerfile installs a package no entry lists, or an entry lists one it never installs
+# (tests/test_image_checks_system_packages.py).
+#
+# [system_packages.<name>]
+#   apt    Debian/Ubuntu packages (system-base, azure) the image installs for it, including
+#          build-only tools the Dockerfile removes again
+#   dnf    Amazon Linux packages (lambda) the image installs for it
+#   paths  files that are there exactly when the piece is: the image checks require them when an
+#          owner is selected, and require them to be absent otherwise
+#   core_brings_on  package managers (apt, dnf) whose images have the paths whatever the
+#          selection, because a core package depends on the piece: the image checks don't require
+#          them to be absent there
+#
+# Pieces without packages (oracle-pki) are copied from a build stage. Base images may already
+# ship some libraries a piece pulls in (the Lambda base has the Kerberos libraries, the Azure
+# Functions base has ODBC Driver 18 and unixODBC); leaving a piece out removes only what the
+# Dockerfile adds. See docs/custom-images.md.
+
+[system_packages.git]
+# Builds: the agent-base requirement is a git URL. At run time: git clones for Looker views.
+apt = ["git"]
+dnf = ["git"]
+
+[system_packages.curl]
+# The Oracle and Microsoft downloads at build time; operators call health endpoints with it.
+apt = ["curl"]
+
+[system_packages.msodbcsql17]
+# Microsoft ODBC Driver 17 for SQL Server and unixODBC, which pyodbc loads. GnuPG and
+# apt-transport-https set up Microsoft's apt repository and are removed again (system-base).
+# Installing it accepts Microsoft's licence terms (ACCEPT_EULA=Y); nothing else does.
+apt = [
+    "gnupg",
+    "gnupg2",
+    "gnupg1",
+    "apt-transport-https",
+    "msodbcsql17",
+    "unixodbc",
+    "unixodbc-dev",
+]
+dnf = ["unixODBC", "msodbcsql17"]
+paths = ["/opt/microsoft/msodbcsql17"]
+
+[system_packages.kerberos]
+# kinit, which SQL Server Windows authentication runs for the password credential form. The
+# Kerberos (GSSAPI) libraries themselves come with the ODBC driver.
+apt = ["krb5-user"]
+dnf = ["krb5-workstation"]
+paths = ["/usr/bin/kinit"]
+
+[system_packages.oracle-instant-client]
+# Oracle Instant Client Basic, for oracledb thick mode, and libaio, which it links. unzip
+# extracts it.
+apt = ["unzip", "libaio1t64", "libaio1"]
+dnf = ["libaio", "unzip"]
+paths = ["/opt/oracle/instantclient"]
+
+[system_packages.oracle-pki]
+# Oracle's orapki wallet tool and the minimal Java runtime it runs on (stage oracle-pki-builder),
+# for thick-mode TLS wallets.
+paths = ["/opt/oracle-pki/jre/bin/java", "/opt/oracle-pki/lib/oraclepki.jar"]
+
+[system_packages.libcrypt]
+# libcrypt.so.1 for the IBM Db2 driver (ibm_db). The Debian and Ubuntu bases already have it;
+# on Amazon Linux it is installed where the Lambda image's Python packages are built.
+apt = ["libcrypt1"]
+dnf = ["libxcrypt-compat"]
+
+[system_packages.openssh-client]
+# ssh, which git runs for SSH clones of Looker projects. On Amazon Linux git-core (core) requires
+# openssh-clients, so the Lambda image has ssh whatever the selection.
+apt = ["openssh-client"]
+paths = ["/usr/bin/ssh"]
+core_brings_on = ["dnf"]

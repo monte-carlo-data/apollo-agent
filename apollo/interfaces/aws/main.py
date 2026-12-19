@@ -1,7 +1,7 @@
 import logging
 import os
 import sys
-from typing import Tuple, Dict, Optional, cast, Callable, Union
+from typing import Any, Tuple, Dict, Optional, cast, Callable, Union
 
 from flask import request
 
@@ -12,6 +12,11 @@ from apollo.interfaces.generic import main
 from apollo.interfaces.aws.platform import (
     AwsPlatformProvider,
     AwsGenericPlatformProvider,
+)
+from apollo.interfaces.lambda_function.log_sources import (
+    LogSourceNotAllowedError,
+    UnknownLogSourceError,
+    validate_log_source,
 )
 from apollo.interfaces.lambda_function.json_log_formatter import (
     JsonLogFormatter,
@@ -90,10 +95,35 @@ def _perform_aws_operation(
     try:
         result = method(aws, **params)
         response = AgentUtils.agent_ok_response(result, trace_id=trace_id)
+    except LogSourceNotAllowedError as exc:
+        # The agent's owner hasn't enabled this source: a client error, not an agent failure.
+        logger.warning(f"{operation} rejected: {exc}", extra={"mcd_trace_id": trace_id})
+        response = AgentUtils.agent_response_for_error(
+            str(exc), status_code=403, trace_id=trace_id
+        )
     except Exception:
         response = AgentUtils.agent_response_for_last_exception(trace_id=trace_id)
 
     return response
+
+
+def _read_log_source(
+    request_dict: dict[str, Any], trace_id: str | None
+) -> tuple[str | None, AgentResponse | None]:
+    """
+    Returns the validated "source" request parameter (default "agent"), or a 400 response
+    if it is not an allow-listed source.
+    """
+    try:
+        return validate_log_source(request_dict.get("source")), None
+    except UnknownLogSourceError as exc:
+        logger.warning(
+            "Rejected AWS logs request with invalid source",
+            extra={"source": request_dict.get("source"), "mcd_trace_id": trace_id},
+        )
+        return None, AgentUtils.agent_response_for_error(
+            str(exc), status_code=400, trace_id=trace_id
+        )
 
 
 # AWS specific endpoints
@@ -111,8 +141,12 @@ def aws_logs_filter() -> Tuple[Dict, int]:
     - pattern: optional filter pattern, for syntax see:
         https://docs.aws.amazon.com/AmazonCloudWatch/latest/logs/FilterAndPatternSyntax.html
     - limit: number of log events to return, defaults to 1,000
+    - source: the logs to read, "agent" (default, the agent's own logs) or "sfdc-run-events"
+        (the Monte Carlo Salesforce Data Cloud run events collector deployed next to the agent).
+        Any other value returns a 400 error. A source other than "agent" returns a 403 error unless
+        its log group is listed in the agent's MCD_ALLOWED_LOG_GROUPS environment variable.
     :return: a dictionary with an "events" attribute containing the events returned by CloudWatch, containing
-        for example "message" and "timestamp" attributes.
+        for example "message" and "timestamp" attributes, and a "source" attribute echoing the source read.
     """
     request_dict: Dict = request.json if request.method == "POST" else request.args  # type: ignore
     trace_id: Optional[str] = request_dict.get("trace_id")
@@ -120,6 +154,9 @@ def aws_logs_filter() -> Tuple[Dict, int]:
     end_time_str: Optional[str] = request_dict.get("end_time")
     pattern: Optional[str] = request_dict.get("pattern")
     limit_str = request_dict.get("limit")
+    source, error_response = _read_log_source(request_dict, trace_id)
+    if error_response:
+        return error_response.result, error_response.status_code
 
     response = _perform_aws_operation(
         "/aws/logs/filter",
@@ -130,6 +167,7 @@ def aws_logs_filter() -> Tuple[Dict, int]:
             start_time_str=start_time_str,
             end_time_str=end_time_str,
             limit=int(limit_str) if limit_str else _DEFAULT_LOGS_LIMIT,
+            source=source,
         ),
     )
     return response.result, response.status_code
@@ -148,7 +186,12 @@ def aws_logs_start_query() -> Tuple[Dict, int]:
     - start_time (iso format), defaults to now - 10 minutes
     - end_time (iso format), defaults to now
     - limit: number of log events to return, defaults to 1,000
-    :return: a dictionary with a "query_id" attribute that can be used to call aws/logs/query_results.
+    - source: the logs to read, "agent" (default, the agent's own logs) or "sfdc-run-events"
+        (the Monte Carlo Salesforce Data Cloud run events collector deployed next to the agent).
+        Any other value returns a 400 error. A source other than "agent" returns a 403 error unless
+        its log group is listed in the agent's MCD_ALLOWED_LOG_GROUPS environment variable.
+    :return: a dictionary with a "query_id" attribute that can be used to call aws/logs/query_results,
+        and a "source" attribute echoing the source queried.
     """
     request_dict: Dict = request.json if request.method == "POST" else request.args  # type: ignore
     trace_id: Optional[str] = request_dict.get("trace_id")
@@ -158,6 +201,9 @@ def aws_logs_start_query() -> Tuple[Dict, int]:
     limit_str = request_dict.get("limit")
     if not query:
         raise ValueError("query is a required parameter")
+    source, error_response = _read_log_source(request_dict, trace_id)
+    if error_response:
+        return error_response.result, error_response.status_code
 
     response = _perform_aws_operation(
         "/aws/logs/start_query",
@@ -168,6 +214,7 @@ def aws_logs_start_query() -> Tuple[Dict, int]:
             start_time_str=start_time_str,
             end_time_str=end_time_str,
             limit=int(limit_str) if limit_str else _DEFAULT_LOGS_LIMIT,
+            source=source,
         ),
     )
     return response.result, response.status_code

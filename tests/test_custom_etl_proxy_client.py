@@ -55,7 +55,7 @@ def _create_mock_etl_connector_dir(
     with open(os.path.join(connector_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f)
 
-    # connector.py — mock Connector class mimicking BaseEtlConnector interface
+    # connector.py — mock standalone Connector class implementing the connector contract
     connector_code = """
 class Connector:
     credentials = {}

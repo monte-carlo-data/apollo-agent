@@ -66,13 +66,11 @@ deployment options.
 #### Local execution using Docker
 You can also execute the agent building and running a Docker image:
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 docker run --rm --name local_agent -p8081:8081 -ePORT=8081 -it local_agent
 ```
-Or running the latest dev image from DockerHub:
-```shell
-docker run --rm --name dev_agent -p8081:8081 -ePORT=8081 -it montecarlodata/pre-release-agent:latest-generic
-```
+To build an image with only the integrations you use (for example `--build-arg MCD_INTEGRATIONS=snowflake`),
+see [docs/custom-images.md](docs/custom-images.md).
 
 And you can run the unit tests in Docker:
 ```shell
@@ -301,6 +299,28 @@ variables allow operators to tune this behaviour:
   `MCD_ADDITIONAL_ENV_VARS`. Example:
   `MCD_MCP_ALLOWED_HOSTS=mcp.example.com,*.mcp.corp.internal`
 
+### Additional CloudWatch log groups (AWS)
+
+The AWS log endpoints (`/api/v1/aws/logs/filter`, `/api/v1/aws/logs/start_query`) read the agent's
+own log group (`MCD_LOG_GROUP_ID`) by default. A caller can ask for another Monte Carlo component's
+logs with an optional `source` parameter, but never by log group name: each source maps to one fixed
+log group in the agent's own account and region.
+
+- **`MCD_ALLOWED_LOG_GROUPS`** — comma-separated log group names the agent may read in addition to
+  its own. Unset or empty (the default): only the agent's own logs. Entries are trimmed and matched
+  exactly (no wildcards or prefixes). Set it through `MCD_ADDITIONAL_ENV_VARS`. The agent role also
+  needs read access to the group, which the component's own stack grants. Example:
+  `MCD_ALLOWED_LOG_GROUPS=/montecarlo/sfdc-run-events`
+
+| `source` | Log group |
+|---|---|
+| `agent` (default) | the agent's own (`MCD_LOG_GROUP_ID`) |
+| `sfdc-run-events` | `/montecarlo/sfdc-run-events` (Salesforce Data Cloud run events collector) |
+
+A source whose group is not in `MCD_ALLOWED_LOG_GROUPS` returns HTTP 403, without calling
+CloudWatch: `<source> logs are not enabled on this agent: add <log group> to MCD_ALLOWED_LOG_GROUPS`.
+An unknown `source` returns HTTP 400.
+
 ### MCP servers
 
 The `mcp` connection type is a generic client for remote MCP servers (streamable HTTP only; no
@@ -390,7 +410,7 @@ You can build the Docker image for the Lambda agent using:
 ```shell
 docker build -t lambda_agent -f Dockerfile --target lambda --build-arg code_version=<version> --build-arg build_number=<build_number> --platform=linux/amd64 .
 ```
-With version being a semantic version like `0.0.2` and build_number just an integer number like `110`.
+With version being a semantic version like `0.0.2` and build_number the build number of that release, which Monte Carlo uses to decide which features the agent supports: a value too low makes connections fail with an "agent needs to be upgraded" error, and one too high makes Monte Carlo use features the agent does not have. The build checks only the values' shape, not that they are the release's. Both are required for a custom image; see [docs/custom-images.md](docs/custom-images.md#before-you-build) for how to get them.
 
 If you have your own ECR repo used for testing you'll need to login first:
 ```shell
@@ -412,10 +432,10 @@ aws lambda invoke --profile <aws_profile> --function-name <lambda_arn> --cli-bin
 ## Fixing Vulnerabilities and Verifying Library Upgrades
 
 ### 1. Updating Vulnerable Dependencies
-If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package in `requirements.in` to the latest secure version. For example, to update `teradatasql`:
+If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package to the latest secure version in the file under `requirements/` that lists it: `requirements/core.in`, the file of the cloud (`requirements/cloud-gcp.in`, `requirements/cloud-azure.in`) or the file of the integration that needs it (`requirements.in` only includes them; see [docs/requirements.md](docs/requirements.md)). For example, to update `teradatasql`:
 
 ```shell
-# Edit requirements.in and set the desired version, e.g.:
+# Edit requirements/teradata.in and set the desired version, e.g.:
 teradatasql==20.0.0.30
 
 # Recompile the locks, requirements.txt first (the others are constrained by it).
@@ -435,7 +455,7 @@ docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src python:3.13 sh -c 
 After updating dependencies, rebuild the Docker image to ensure the new versions are installed:
 
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 ```
 
 ### 3. Verifying Library Versions in the Image

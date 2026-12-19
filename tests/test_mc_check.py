@@ -1090,5 +1090,174 @@ def test_checked_in_expected_warnings_are_well_formed():
 def test_checked_in_expected_warnings_content():
     expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
     assert set(expected) == {"databricks-metastore-sql-warehouse", "bigquery"}
-    assert len(expected["databricks-metastore-sql-warehouse"]) == 8
+    assert (
+        set(expected["databricks-metastore-sql-warehouse"])
+        == DATABRICKS_SYSTEM_TABLE_CHECKS
+    )
     assert list(expected["bigquery"]) == ["validate_external_table_access"]
+
+
+# The Databricks validations that read system tables: the test identity has no access to
+# them on purpose, so each warns on every run.
+DATABRICKS_SYSTEM_TABLE_CHECKS = {
+    "validate_query_log_table_access",
+    "validate_query_log_table_statement_text",
+    "validate_uc_direct_lineage_table_access",
+    "validate_uc_direct_lineage_column_access",
+    "validate_lakeflow_job_table_access",
+    "validate_lakeflow_job_task_table_access",
+    "validate_lakeflow_job_run_table_access",
+    "validate_lakeflow_job_task_run_table_access",
+    "validate_billing_usage_table_access",
+    "validate_billing_list_prices_table_access",
+    "validate_compute_warehouses_table_access",
+    "validate_compute_warehouse_events_table_access",
+    "validate_compute_clusters_table_access",
+    "validate_compute_node_timeline_table_access",
+    "validate_storage_table_metrics_history_table_access",
+    "validate_storage_predictive_optimization_operations_history_table_access",
+    "validate_lakeflow_pipelines_table_access",
+    "validate_lakeflow_pipeline_update_timeline_table_access",
+    "validate_lakeflow_pipeline_events_preview_table_access",
+}
+
+
+def databricks_warn_result(names):
+    failed = [{"name": name, "outcome": mc.WARN} for name in names]
+    return mc.Result("databricks-metastore-sql-warehouse", "conn-db", mc.WARN, failed)
+
+
+def test_checked_in_list_makes_databricks_system_table_warnings_expected():
+    expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
+    result = databricks_warn_result(sorted(DATABRICKS_SYSTEM_TABLE_CHECKS))
+    mc.mark_expected(result, expected["databricks-metastore-sql-warehouse"])
+    assert result.outcome == mc.EXPECTED
+    assert all(f["outcome"] == mc.EXPECTED for f in result.failed_validations)
+
+
+@pytest.mark.parametrize(
+    "new_warning",
+    [
+        "validate_list_tables",
+        # Close to a listed name, but not listed: matching is by exact name.
+        "validate_billing_usage_table_access_v2",
+        "validate_compute_table_access",
+    ],
+)
+def test_checked_in_list_keeps_other_databricks_warnings_warn(new_warning):
+    expected = mc.load_expected_warnings(mc.DEFAULT_EXPECTED_WARNINGS)
+    result = databricks_warn_result(
+        [*sorted(DATABRICKS_SYSTEM_TABLE_CHECKS), new_warning]
+    )
+    mc.mark_expected(result, expected["databricks-metastore-sql-warehouse"])
+    assert result.outcome == mc.WARN
+    assert result.failed_validations[0] == {"name": new_warning, "outcome": mc.WARN}
+
+
+def test_run_validation_default_posts_no_body(fake, clock):
+    fake.add("POST", "/api/v2/connections/conn-pg/validate", (202, run_payload()))
+    api = mc.Api(BASE, "key-id", SECRET)
+    assert mc.run_validation(api, "conn-pg", 100)["status"] == "completed"
+    (call,) = fake.calls
+    assert call[3] is None
+    assert "Content-Type" not in call[2]
+
+
+def test_run_validation_with_path_and_payload(fake, clock):
+    # Shared with the customer harness (scripts/harness/validate_with_monte_carlo.py).
+    fake.add("POST", "/api/v2/credentials/postgres/validate", (202, run_payload()))
+    api = mc.Api(BASE, "key-id", SECRET)
+    run = mc.run_validation(
+        api, "", 100, "credentials/postgres/validate", {"deployment_id": "d"}
+    )
+    assert run["status"] == "completed"
+    (call,) = fake.calls
+    assert json.loads(call[3]) == {"deployment_id": "d"}
+    assert call[2]["Content-Type"] == "application/json"
+
+
+class _ProblemError(urllib.error.HTTPError):
+    def __init__(self, body):
+        super().__init__("https://x", 409, "Conflict", {}, None)
+        self._body = body
+
+    def read(self, *args):
+        return self._body
+
+
+@pytest.mark.parametrize(
+    "body, code",
+    [
+        (
+            b'{"code": "deployment_limit_reached", "detail": "x"}',
+            "deployment_limit_reached",
+        ),
+        (b'{"code": "Not A Code"}', None),
+        (b"<html>", None),
+        (b"", None),
+        (b"[]", None),
+    ],
+)
+def test_problem_code(body, code):
+    assert mc.problem_code(_ProblemError(body)) == code
+
+
+def test_problem_code_without_a_body():
+    error = urllib.error.HTTPError("https://x", 500, "Server Error", {}, None)
+    error.fp = None
+    assert mc.problem_code(error) is None
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_http_refuses_redirects_so_the_key_stays_home(method):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def _handle(self):
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        do_GET = do_POST = _handle
+
+        def log_message(self, *args):
+            pass
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Redirect(BaseHTTPRequestHandler):
+        def _handle(self):
+            self.send_response(302)
+            self.send_header(
+                "Location", f"http://127.0.0.1:{other.server_address[1]}/elsewhere"
+            )
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _handle
+
+        def log_message(self, *args):
+            pass
+
+    first = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    for server in (first, other):
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
+    try:
+        with pytest.raises(mc.HttpError) as raised:
+            mc.http(
+                method,
+                f"http://127.0.0.1:{first.server_address[1]}/api/v2/x",
+                {"Authorization": "Bearer fake-id:fake-secret"},
+                b"{}" if method == "POST" else None,
+            )
+    finally:
+        first.shutdown()
+        other.shutdown()
+    assert raised.value.status == 302
+    assert seen == []

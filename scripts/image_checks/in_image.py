@@ -11,11 +11,14 @@ else on stdout (log lines from imported modules) is ignored by the caller.
 import concurrent.futures
 import glob
 import importlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import types
@@ -24,6 +27,11 @@ import urllib.request
 from typing import Any, Callable
 
 RESULT_MARKER = "@@IMAGE-CHECK-RESULT@@"
+# Relative to the image's working directory, which check_image.py sets to the app root.
+MANIFEST_PATH = os.path.join("apollo", "integrations", "integrations.toml")
+MARKER_PATH = os.path.join("apollo", "agent", "custom_build")
+CLOUD_MARKER_PATH = os.path.join("apollo", "agent", "custom_build_cloud")
+SELECTION_ENV = "MCD_INTEGRATIONS"
 
 
 def _error_text(exc: BaseException) -> str:
@@ -57,26 +65,181 @@ def _probe_odbc_driver() -> None:
 
     drivers = pyodbc.drivers()
     # tsql_base_db_proxy_client uses whichever of these is installed.
-    if not any(d in drivers for d in SQL_SERVER_ODBC_DRIVERS):
+    found = [d for d in SQL_SERVER_ODBC_DRIVERS if d in drivers]
+    if not found:
         raise RuntimeError(
             f"no SQL Server ODBC driver (17 or 18) registered; found {drivers}"
+        )
+    # Connecting loads the driver library and everything it links (unixODBC, the Kerberos
+    # libraries). Nothing listens on port 1 and the container has no network, so the driver
+    # itself must answer; a library that can't load answers "Can't open lib" instead.
+    try:
+        pyodbc.connect(
+            f"DRIVER={{{found[0]}}};SERVER=127.0.0.1,1;UID=image-check;PWD=image-check",
+            timeout=2,
+        )
+    except pyodbc.Error as exc:
+        if "[Microsoft][ODBC Driver" not in str(exc):
+            raise RuntimeError(f"{found[0]} did not load: {exc}") from exc
+    else:
+        raise RuntimeError(f"{found[0]} connected to a port nothing listens on")
+
+
+def _run_tool(command: list[str]) -> subprocess.CompletedProcess:
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    output = proc.stdout + proc.stderr
+    if proc.returncode == 127 or "error while loading shared libraries" in output:
+        raise RuntimeError(
+            f"{command[0]} cannot run (exit {proc.returncode}): {output.strip()}"
+        )
+    return proc
+
+
+def _probe_kinit() -> None:
+    # SQL Server Windows authentication runs kinit for the password form
+    # (apollo/integrations/db/sql_server_kerberos_env.py). Its usage text shows it loads.
+    kinit = shutil.which("kinit")
+    if not kinit:
+        raise RuntimeError("kinit is not on PATH")
+    proc = _run_tool([kinit, "-?"])
+    if "Usage" not in proc.stdout + proc.stderr:
+        raise RuntimeError(
+            f"unexpected kinit output: {(proc.stdout + proc.stderr).strip()}"
+        )
+
+
+ORACLE_PKI_HOME = "/opt/oracle-pki"
+MICROSOFT_DIR = "/opt/microsoft"
+OPT_DIR = "/opt"
+
+
+def _probe_orapki() -> None:
+    # Thick-mode TLS builds its wallet with orapki on the bundled Java runtime
+    # (apollo/integrations/db/oracle_client_config.py): create one.
+    with tempfile.TemporaryDirectory() as wallet:
+        proc = _run_tool(
+            [
+                os.path.join(ORACLE_PKI_HOME, "jre", "bin", "java"),
+                "-cp",
+                os.path.join(ORACLE_PKI_HOME, "lib", "*"),
+                "oracle.security.pki.textui.OraclePKITextUI",
+                "wallet",
+                "create",
+                "-wallet",
+                wallet,
+                "-auto_login_only",
+            ]
+        )
+        if proc.returncode != 0 or not os.path.exists(
+            os.path.join(wallet, "cwallet.sso")
+        ):
+            raise RuntimeError(
+                f"orapki wallet create failed (exit {proc.returncode}):"
+                f" {(proc.stdout + proc.stderr).strip()}"
+            )
+
+
+def _probe_ssh() -> None:
+    # git runs ssh for SSH clones of Looker projects (looker-git).
+    ssh = shutil.which("ssh")
+    if not ssh:
+        raise RuntimeError("ssh is not on PATH")
+    proc = _run_tool([ssh, "-V"])
+    if "OpenSSH" not in proc.stdout + proc.stderr:
+        raise RuntimeError(
+            f"unexpected ssh -V output: {(proc.stdout + proc.stderr).strip()}"
         )
 
 
 PROBES: dict[str, Callable[[], None]] = {
     "oracledb thick mode": _probe_oracle_thick,
     "SQL Server ODBC driver": _probe_odbc_driver,
+    "Kerberos kinit": _probe_kinit,
+    "Oracle orapki wallet": _probe_orapki,
+    "OpenSSH client": _probe_ssh,
 }
 
 
+def _locate(module: str) -> tuple[Any, str | None]:
+    """(spec, None) when ``module`` exists; (None, None) when it or one of its parent
+    packages doesn't; (None, error) when a parent exists but fails to import, e.g. because a
+    dependency of it is missing. find_spec imports the parents of a dotted name."""
+    try:
+        return importlib.util.find_spec(module), None
+    except ModuleNotFoundError as exc:
+        parts = module.split(".")
+        if exc.name in {".".join(parts[:i]) for i in range(1, len(parts) + 1)}:
+            return None, None
+        return None, _error_text(exc)
+    except BaseException as exc:
+        return None, _error_text(exc)
+
+
+_FILE_OWNERS: dict[str, set[str]] | None = None
+
+
+def _file_owners() -> dict[str, set[str]]:
+    """Installed file (real path) -> the distributions that list it; built once per probe."""
+    global _FILE_OWNERS
+    if _FILE_OWNERS is None:
+        owners: dict[str, set[str]] = {}
+        for dist in importlib.metadata.distributions():
+            name = dist.metadata["Name"]
+            if not name:  # broken metadata: it can't be matched against the lock anyway
+                continue
+            for file in dist.files or ():
+                path = os.path.realpath(str(dist.locate_file(file)))
+                owners.setdefault(path, set()).add(name)
+        _FILE_OWNERS = owners
+    return _FILE_OWNERS
+
+
+def _providers(spec: Any) -> list[str]:
+    """The distributions whose installed files include ``spec``'s module file."""
+    if not spec.origin or not os.path.exists(spec.origin):
+        return []
+    return sorted(_file_owners().get(os.path.realpath(spec.origin), ()))
+
+
+def _import(module: str) -> dict[str, Any]:
+    try:
+        importlib.import_module(module)
+        return {"name": module, "ok": True}
+    except BaseException as exc:  # SystemExit from an entry module counts too
+        return {"name": module, "ok": False, "error": _error_text(exc)}
+
+
 def run_imports(request: dict[str, Any]) -> dict[str, Any]:
-    results = []
-    for module in request["modules"]:
-        try:
-            importlib.import_module(module)
-            results.append({"name": module, "ok": True})
-        except BaseException as exc:  # SystemExit from an entry module counts too
-            results.append({"name": module, "ok": False, "error": _error_text(exc)})
+    """Import ``modules``; ``if_installed`` only when present; ``absent`` must not exist."""
+    results = [_import(module) for module in request["modules"]]
+    for module in request.get("if_installed", []):
+        spec, error = _locate(module)
+        if spec is not None:
+            results.append(_import(module))
+        elif error:
+            results.append({"name": module, "ok": False, "error": error})
+        else:
+            results.append({"name": module, "ok": True, "skipped": True})
+    absent = []
+    for module in request.get("absent", []):
+        spec, error = _locate(module)
+        if error:
+            absent.append({"name": module, "ok": False, "error": error})
+        elif spec is None:
+            absent.append({"name": module, "ok": True})
+        else:
+            # Present. The caller decides whether a selected integration's package ships it
+            # (pyarrow.flight with pyarrow); then it must also import.
+            item = {
+                "name": module,
+                "ok": False,
+                "error": f"installed at {spec.origin}",
+                "providers": _providers(spec),
+            }
+            imported = _import(module)
+            if not imported["ok"]:
+                item["import_error"] = imported["error"]
+            absent.append(item)
     probes = []
     for name in request.get("probes", []):
         try:
@@ -84,7 +247,81 @@ def run_imports(request: dict[str, Any]) -> dict[str, Any]:
             probes.append({"name": name, "ok": True})
         except BaseException as exc:
             probes.append({"name": name, "ok": False, "error": _error_text(exc)})
-    return {"imports": results, "probes": probes}
+    return {"imports": results, "probes": probes, "absent": absent}
+
+
+def run_build_info(request: dict[str, Any]) -> dict[str, Any]:
+    """The image's integration selection, its manifest (integrations, clouds, system packages)
+    and its custom build markers (integrations and cloud)."""
+    info: dict[str, Any] = {"selection": os.environ.get(SELECTION_ENV)}
+    if os.path.exists(MANIFEST_PATH):
+        import tomllib  # the image's Python (3.13+), not the CI host's
+
+        with open(MANIFEST_PATH, "rb") as f:
+            raw = tomllib.load(f)
+        info["integrations"] = {
+            name: list(entry.get("imports", []))
+            for name, entry in raw.get("integrations", {}).items()
+        }
+        if "clouds" in raw:  # absent: an image from before the cloud split
+            info["clouds"] = {
+                name: list(entry.get("imports", []))
+                for name, entry in raw["clouds"].items()
+            }
+        pieces = raw.get("system_packages")
+        if pieces is not None:  # None: an image from before system packages followed it
+            info["system"] = {
+                "core": list(raw.get("core", {}).get("system_packages", [])),
+                "owners": {
+                    name: list(entry.get("system_packages", []))
+                    for name, entry in raw.get("integrations", {}).items()
+                },
+                "paths": {
+                    piece: {
+                        path: os.path.lexists(path) for path in entry.get("paths", [])
+                    }
+                    for piece, entry in pieces.items()
+                },
+                "core_brings_on": {
+                    piece: list(entry["core_brings_on"])
+                    for piece, entry in pieces.items()
+                    if "core_brings_on" in entry
+                },
+                # Licence terms: whether the image's environment accepts Microsoft's, and which
+                # Microsoft ODBC drivers it has (ours or its base image's).
+                "accept_eula": os.environ.get("ACCEPT_EULA"),
+                "microsoft_odbc": sorted(
+                    name
+                    for name in (
+                        os.listdir(MICROSOFT_DIR)
+                        if os.path.isdir(MICROSOFT_DIR)
+                        else []
+                    )
+                    if name.startswith("msodbcsql")
+                ),
+                # Microsoft's SQL Server command-line tools (sqlcmd, bcp): mssql-tools18 etc.
+                "microsoft_tools": sorted(
+                    name
+                    for name in (os.listdir(OPT_DIR) if os.path.isdir(OPT_DIR) else [])
+                    if name.startswith("mssql-tools")
+                ),
+            }
+    else:
+        info["integrations"] = None  # an image from before the manifest existed
+    info["marker"] = _read_marker(MARKER_PATH)
+    info["cloud_marker"] = _read_marker(CLOUD_MARKER_PATH)
+    return info
+
+
+def _read_marker(path: str) -> dict[str, Any]:
+    marker: dict[str, Any] = {"exists": os.path.lexists(path)}
+    if marker["exists"]:
+        try:
+            with open(path, encoding="utf-8") as f:
+                marker["content"] = f.read()
+        except Exception as exc:  # the agent's user must be able to read it
+            marker["error"] = _error_text(exc)
+    return marker
 
 
 def _is_shared_object(name: str) -> bool:
@@ -199,6 +436,7 @@ def run_lambda_health(request: dict[str, Any]) -> dict[str, Any]:
 
 MODES: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "imports": run_imports,
+    "build-info": run_build_info,
     "ldd": run_ldd,
     "http-health": run_http_health,
     "lambda-health": run_lambda_health,

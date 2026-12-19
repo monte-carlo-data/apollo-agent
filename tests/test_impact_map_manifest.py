@@ -30,14 +30,16 @@ _spec.loader.exec_module(impact_map)
 
 MANIFEST = impact_map.Manifest.load(MANIFEST_PATH)
 SHIPPED_STAGES = impact_map.ALL_TARGETS
-IN_FILES = sorted(ROOT.glob("requirements*.in"))
+IN_FILES = sorted(ROOT.glob("requirements*.in")) + sorted(
+    ROOT.glob("requirements/*.in")
+)
 
 
 def _in_packages(path: Path) -> set[str]:
     return set(impact_map.parse_requirements_in(path.read_text()))
 
 
-@pytest.mark.parametrize("in_file", IN_FILES, ids=lambda p: p.name)
+@pytest.mark.parametrize("in_file", IN_FILES, ids=lambda p: str(p.relative_to(ROOT)))
 def test_every_in_package_is_in_the_manifest(in_file: Path):
     missing = sorted(_in_packages(in_file) - MANIFEST.packages.keys())
     assert not missing, _missing_entries_message(in_file, missing)
@@ -134,11 +136,17 @@ def test_every_requirements_txt_is_mapped():
     on_disk = {p.name for p in ROOT.glob("requirements*.txt")}
     assert on_disk == set(MANIFEST.requirements_files)
     for in_file in IN_FILES:
-        assert in_file.with_suffix(".txt").name in MANIFEST.requirements_files
+        compiled = impact_map.ImpactMap._compiled_file(str(in_file.relative_to(ROOT)))
+        assert compiled in MANIFEST.requirements_files
 
 
 def test_fail_open_paths_are_packaging_paths():
-    for path in ("Dockerfile", "resources/lambda/openssl"):
+    for path in (
+        "Dockerfile",
+        "resources/lambda/openssl",
+        "scripts/select_integrations.py",
+        "scripts/select_requirements.py",
+    ):
         assert impact_map.ImpactMap._matches(path, MANIFEST.fail_open_paths), path
         assert impact_map.ImpactMap._matches(path, MANIFEST.packaging_paths), path
 
@@ -183,8 +191,8 @@ def test_requirements_files_match_dockerfile():
     stages = _dockerfile_requirements()
     for target in SHIPPED_STAGES:
         assert target in stages, f"Dockerfile has no `{target}` stage"
-    # aws_proxied is generic with a different CMD: it must install exactly the same files
-    assert stages.get("aws_proxied") == stages["generic"]
+    # aws_proxied is proxied with a different CMD: it must install exactly the same files
+    assert stages.get("aws_proxied") == stages["proxied"]
     from_dockerfile = {
         name: sorted(t for t in SHIPPED_STAGES if name in stages[t])
         for name in MANIFEST.requirements_files

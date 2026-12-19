@@ -10,7 +10,7 @@ this build needs:
   every image they build inside their build jobs.
 * other branches that change the checks (check_image.py, in_image.py): all four.
 * other branches with no packaging change (requirements*, Dockerfile, .dockerignore,
-  resources/): none, so code-only PRs build no images.
+  resources/, the build's scripts/select_*.py): none, so code-only PRs build no images.
 * other branches with a packaging change: the ``image_targets`` reported by
   ``scripts/impact_map.py`` (contract C1 of YET-3659). Fail-open: when the script is
   missing, exits non-zero or prints something unexpected, all four targets.
@@ -36,11 +36,25 @@ jobs are: Layer 3 blocks a merge there and nowhere else. ``--parameters-out`` wr
 the continuation's pipeline parameters ``layer3_platforms`` and
 ``layer3_connection_types`` (csv; ``all`` = every type the agent has a test connection
 for).
+
+Slim builds (YET-4029, docs/slim-builds-ci.md): ``slim-core`` runs on every build and has no
+marker. The ``slim-extras`` matrix (core plus one extra at a time) and the slim image check are
+kept on a feature branch that changes a file slim installs depend on (SLIM_PATTERNS: packaging,
+setup.py, the integration manifest, the slim checks, the CI config; both when the diff fails).
+A feature branch that changes only integration client code or tests gets ``slim-extras`` for
+the integrations they belong to (``slim_check.py affected``; every one for shared code). On
+``main`` and in the merge queue ``slim-extras`` checks every integration. The pipeline
+parameters ``slim_extras_integrations`` (csv, empty = all) and ``slim_extras_parallelism`` say
+which, and on how many nodes. Markers, per job:
+    # slim:begin <job>   ... lines ...   # slim:end <job>
+    <a single line>  # slim:<job>
+with <job> in SLIM_JOBS.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
@@ -50,13 +64,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-TARGETS: tuple[str, ...] = ("generic", "cloudrun", "lambda", "azure")
+TARGETS: tuple[str, ...] = ("proxied", "cloudrun", "lambda", "azure")
 DEFAULT_IMPACT_MAP = "scripts/impact_map.py"
 MAIN_BRANCH = "main"
 UNCHECKED_BRANCHES = ("dev", "main")
 QUEUE_PREFIX = "gh-readonly-queue/"
 PACKAGING_PATTERNS = (
     re.compile(r"^requirements[^/]*$"),
+    re.compile(r"^requirements/"),
+    # The build runs these to pick each image's requirements (Dockerfile MCD_INTEGRATIONS).
+    re.compile(r"^scripts/select_(integrations|requirements)\.py$"),
     re.compile(r"^Dockerfile$"),
     re.compile(r"^\.dockerignore$"),
     re.compile(r"^resources/"),
@@ -66,6 +83,23 @@ CHECK_FILES = (
     "scripts/image_checks/check_image.py",
     "scripts/image_checks/in_image.py",
 )
+# A change to any of these can break a slim install or a slim image in a way slim-core (which
+# always runs) does not see: what an extra or a selection installs, which modules each
+# integration owns, the slim checks themselves, or the jobs that run them.
+SLIM_PATTERNS = PACKAGING_PATTERNS + (
+    re.compile(r"^setup\.py$"),
+    re.compile(r"^apollo/integrations/integrations\.toml$"),
+    re.compile(r"^scripts/slim_checks/"),
+    re.compile(r"^scripts/image_checks/(check_image|in_image|pipeline_setup)\.py$"),
+    re.compile(r"^\.circleci/"),
+    re.compile(r"^tests/test_(slim_check|image_checks_slim)\.py$"),
+)
+SLIM_JOBS: tuple[str, ...] = ("extras", "image")
+SLIM_CHECK = (
+    Path(__file__).resolve().parents[2] / "scripts" / "slim_checks" / "slim_check.py"
+)
+# Nodes of slim-extras: at most this many, and no more than the integrations it checks.
+SLIM_EXTRAS_NODES = 4
 IMPACT_MAP_TIMEOUT = 300
 PLATFORMS: tuple[str, ...] = ("aws", "gcp", "azure")
 ALL_CONNECTION_TYPES = "all"
@@ -82,11 +116,16 @@ UNTRUSTED_BRANCH_PREFIXES: tuple[str, ...] = (
 )
 _CONNECTION_TYPE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
-IMAGE_CHECK, LAYER3, LAYER3_REQUIRED = "image-check", "layer3", "layer3-required"
+IMAGE_CHECK, LAYER3, LAYER3_REQUIRED, SLIM = (
+    "image-check",
+    "layer3",
+    "layer3-required",
+    "slim",
+)
 BRANCH, QUEUE = "branch", "queue"
-_BEGIN = re.compile(r"^\s*# (image-check|layer3):begin (\S+)\s*$")
-_END = re.compile(r"^\s*# (image-check|layer3):end (\S+)\s*$")
-_LINE = re.compile(r"#\s*(image-check|layer3-required|layer3):(\S+)\s*$")
+_BEGIN = re.compile(r"^\s*# (image-check|layer3|slim):begin (\S+)\s*$")
+_END = re.compile(r"^\s*# (image-check|layer3|slim):end (\S+)\s*$")
+_LINE = re.compile(r"#\s*(image-check|layer3-required|layer3|slim):(\S+)\s*$")
 
 
 def log(message: str) -> None:
@@ -101,10 +140,102 @@ class Selection:
     packaging_files: list[str] = field(default_factory=list)
     # The changed files could not be listed, so a packaging change can't be ruled out.
     changes_unknown: bool = False
+    # Files changed since the merge base with main; None when unknown (not a branch build, or
+    # the diff failed).
+    changed_files: list[str] | None = None
 
 
 def is_packaging_file(path: str) -> bool:
     return any(p.search(path) for p in PACKAGING_PATTERNS)
+
+
+def is_slim_file(path: str) -> bool:
+    return any(p.search(path) for p in SLIM_PATTERNS)
+
+
+@dataclass
+class Slim:
+    jobs: list[str]
+    reason: str
+    # The integrations slim-extras checks; None for every one in the manifest.
+    integrations: list[str] | None = None
+
+    def parameters(self) -> dict[str, str | int]:
+        """Only when slim-extras checks a subset: the continuation's defaults (every
+        integration, SLIM_EXTRAS_NODES nodes) cover the rest."""
+        if not self.integrations:
+            return {}
+        return {
+            "slim_extras_integrations": ",".join(self.integrations),
+            "slim_extras_parallelism": min(SLIM_EXTRAS_NODES, len(self.integrations)),
+        }
+
+
+# changed files -> the integrations whose extra they can break, None for all of them.
+Affected = Callable[[list[str]], "set[str] | None"]
+
+
+def _shown(files: list[str]) -> str:
+    return ", ".join(files[:5]) + (" ..." if len(files) > 5 else "")
+
+
+def select_slim(
+    kind: str,
+    branch: str | None,
+    changed_files: list[str] | None,
+    affected: Affected | None = None,
+) -> Slim:
+    """Which of SLIM_JOBS run, and for which integrations slim-extras does (slim-core always
+    runs and is not selected here)."""
+    if kind == "protected" and branch == MAIN_BRANCH:
+        return Slim(["extras"], "main: every merge runs the extras matrix")
+    if kind == "protected" and branch and branch.startswith(QUEUE_PREFIX):
+        return Slim(["extras"], "merge queue: every entry runs the extras matrix")
+    if kind != "branch":
+        return Slim([], f"{kind} build")
+    if changed_files is None:
+        return Slim(list(SLIM_JOBS), "could not list the changed files (fail-open)")
+    slim_files = [f for f in changed_files if is_slim_file(f)]
+    if slim_files:
+        return Slim(list(SLIM_JOBS), f"changed: {_shown(slim_files)}")
+    code = [f for f in changed_files if f.startswith(("apollo/", "tests/"))]
+    if not code:
+        return Slim([], "nothing slim installs depend on changed")
+    try:
+        names = (affected or affected_integrations)(code)
+    except Exception as exc:  # the setup must not fail; check them all instead
+        return Slim(
+            ["extras"],
+            f"could not map {_shown(code)} to integrations ({exc}); all (fail-open)",
+        )
+    if names is None:
+        return Slim(
+            ["extras"], f"changed shared integration code or tests: {_shown(code)}"
+        )
+    if not names:
+        return Slim([], "nothing slim installs depend on changed")
+    ordered = sorted(names)
+    return Slim(
+        ["extras"], f"changed client code or tests of: {', '.join(ordered)}", ordered
+    )
+
+
+def affected_integrations(changed: list[str]) -> set[str] | None:
+    """scripts/slim_checks/slim_check.py's ``affected``: what the slim-extras job itself runs,
+    so the setup and the job agree on which test files belong to which integration."""
+    spec = importlib.util.spec_from_file_location(
+        "pipeline_setup_slim_check", SLIM_CHECK
+    )
+    if not spec or not spec.loader:
+        raise ImportError(f"cannot load {SLIM_CHECK}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    integrations = module.load_manifest()
+    own = module.ownership(
+        integrations, module.client_modules(), module.core_connection_types()
+    )
+    return module.affected(changed, own)
 
 
 def pipeline_kind(branch: str | None, tag: str | None) -> str:
@@ -194,17 +325,21 @@ def render(
     template: str,
     targets: list[str],
     layer3_platforms: list[str] | None = None,
+    slim_jobs: list[str] | None = None,
+    *,
     layer3_required: list[str] | None = None,
 ) -> str:
-    """Drop the blocks and lines of image targets not in ``targets`` and of Layer 3
-    platforms not in ``layer3_platforms``; ``layer3-required`` lines are kept for the
-    platforms in both ``layer3_platforms`` and ``layer3_required`` (a ``requires`` on a
-    removed job would break the workflow). Raises ValueError on bad markers."""
+    """Drop the blocks and lines of image targets not in ``targets``, of Layer 3
+    platforms not in ``layer3_platforms`` and of slim jobs not in ``slim_jobs``;
+    ``layer3-required`` lines are kept for the platforms in both ``layer3_platforms`` and
+    ``layer3_required`` (a ``requires`` on a removed job would break the workflow). Raises
+    ValueError on bad markers."""
     layer3 = set(layer3_platforms or [])
     selected = {
         IMAGE_CHECK: set(targets),
         LAYER3: layer3,
         LAYER3_REQUIRED: layer3 & set(layer3_required or []),
+        SLIM: set(slim_jobs or []),
     }
     seen: set[tuple[str, str]] = set()
     out: list[str] = []
@@ -260,6 +395,8 @@ def _known(family: str, name: str, number: int) -> None:
         raise ValueError(f"line {number}: unknown target {name!r}")
     if family in (LAYER3, LAYER3_REQUIRED) and name not in PLATFORMS:
         raise ValueError(f"line {number}: unknown Layer 3 platform {name!r}")
+    if family == SLIM and name not in SLIM_JOBS:
+        raise ValueError(f"line {number}: unknown slim job {name!r}")
 
 
 @dataclass
@@ -480,9 +617,31 @@ def main(argv: list[str] | None = None) -> int:
         + ("; required by build-ok" if layer3.required else "")
     )
     required = layer3.platforms if layer3.required else []
-    args.out.write_text(render(template, selection.targets, layer3.platforms, required))
+    slim = select_slim(kind, os.environ.get("CIRCLE_BRANCH"), selection.changed_files)
+    log(
+        f"slim jobs: slim-core, {', '.join(slim.jobs) or 'nothing else'} ({slim.reason})"
+    )
+    if "extras" in slim.jobs:
+        log(
+            "slim-extras: "
+            + (
+                ", ".join(slim.integrations)
+                if slim.integrations
+                else "every integration"
+            )
+        )
+    args.out.write_text(
+        render(
+            template,
+            selection.targets,
+            layer3.platforms,
+            slim.jobs,
+            layer3_required=required,
+        )
+    )
     if args.parameters_out:
-        args.parameters_out.write_text(json.dumps(layer3.parameters()) + "\n")
+        parameters = {**layer3.parameters(), **slim.parameters()}
+        args.parameters_out.write_text(json.dumps(parameters) + "\n")
     return 0
 
 
@@ -508,6 +667,7 @@ def queue_packaging(args: argparse.Namespace) -> Selection:
 def select_branch(args: argparse.Namespace, checklist: Path | None) -> Selection:
     base, changed = changed_files_against_main()
     selection = select_targets(changed, impact_map_runner(args.impact_map, base))
+    selection.changed_files = changed
     if checklist and selection.impact is not None:
         write_checklist(args.impact_map, base, checklist)
     elif checklist and changed is not None and not selection.packaging_files:

@@ -1,0 +1,31 @@
+{
+  "validations": [
+    {
+      "name": "warehouse-from-secrets-manager",
+      "credentials_type": "self-hosted/aws",
+      "body": {
+        "connection_type": "postgres",
+        "aws_secret": "monte-carlo/warehouse",
+        "aws_region": "us-east-1"
+      }
+    },
+    {
+      "name": "warehouse-from-env-var",
+      "credentials_type": "self-hosted/env-var",
+      "body": {
+        "connection_type": "mysql",
+        "env_var_name": "MCD_MYSQL_CREDENTIALS"
+      }
+    },
+    {
+      "name": "left-out-on-purpose",
+      "credentials_type": "self-hosted/aws",
+      "expect_refused": true,
+      "body": {
+        "connection_type": "snowflake",
+        "aws_secret": "monte-carlo/snowflake",
+        "aws_region": "us-east-1"
+      }
+    }
+  ]
+}
