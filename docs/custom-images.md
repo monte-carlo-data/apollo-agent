@@ -83,6 +83,12 @@ Some names cover more than one connection type, and some products have two names
   the project's Git repository.
 - `salesforce-crm` (Salesforce CRM) and `salesforce-data-cloud` (Salesforce Data Cloud) are
   separate integrations with separate packages; select the ones you connect.
+- `fivetran` is needed only when the Fivetran API credentials are self-hosted (kept in your
+  environment and read by the agent). With credentials stored in Monte Carlo, Fivetran
+  connections are served by the agent's core connection types and work on any image, with or
+  without `fivetran`.
+- `azure-data-factory` is always needed for Azure Data Factory connections: its connection
+  type is the only one that serves them.
 
 The default, `all`, builds the full image: the same packages and files as without the
 argument. Its environment sets `MCD_INTEGRATIONS=all`, which the agent treats like an unset
