@@ -359,7 +359,7 @@ an OIDC token the roles trust (see [Roles](#roles)).
 
 Layer 3 runs in the merge queue, so both have to admit merge-queue branches
 (`gh-readonly-queue/*`) as well as feature branches: the context's restriction, or the jobs
-there fail on their check of the context, and the roles' trust, or they fail when they
+there fail without the context's variables, and the roles' trust, or they fail when they
 assume the role. Either way the run job is required in the queue, so every queued change
 that [triggers Layer 3](#what-runs-when) would fail there until both admit those branches.
 

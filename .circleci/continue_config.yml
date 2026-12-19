@@ -719,10 +719,10 @@ jobs:
           # Two different limits. --wait 1200 (20 minutes) is how long the script waits
           # for a busy agent before it gives up with its own message and exit 3; 20 and not
           # more because the merge queue drops an entry whose checks take over 60 minutes.
-          # no_output_timeout is CircleCI's limit on the step and is longer on purpose: at
-          # 20m or less CircleCI could kill the step first, and the log would show a
-          # timeout with no word about the busy agent. Keep it above --wait (a test
-          # checks it).
+          # no_output_timeout is CircleCI's limit on silence, not on the step. The script
+          # logs a line on every poll, so it should not fire during a wait; it is kept
+          # above --wait so that even a silent wait ends with the script's own message
+          # and exit 3 (a test checks it).
           no_output_timeout: 25m
           command: |
             "$L3_PY" scripts/layer3/agent_lease.py acquire --table "$L3_LEASE_TABLE" --agent-id "$L3_AGENT_ID" \

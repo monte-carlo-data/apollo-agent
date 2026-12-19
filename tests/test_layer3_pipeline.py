@@ -1360,8 +1360,8 @@ def test_lease_wait_fits_the_merge_queue_check_timeout():
         # Both stated in the step: neither left to a default.
         assert len(wait) == 1 and len(timeout) == 1, name
         wait_s, timeout_s = int(wait[0]), int(timeout[0]) * 60
-        # acquire prints nothing while it waits past a poll; CircleCI must not kill the
-        # step before the script gives up with its own message (exit 3).
+        # CircleCI must not end the step for silence before the script gives up with its
+        # own message (exit 3), even if a wait printed nothing.
         assert 0 < wait_s < timeout_s, name
         assert timeout_s < QUEUE_CHECK_TIMEOUT_S, name
         # The script's own default is the same wait, for a run outside CI.

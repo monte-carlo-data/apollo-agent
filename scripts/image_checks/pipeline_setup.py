@@ -150,8 +150,8 @@ class Selection:
     # The diff against main was tried and failed, so a packaging change can't be ruled out.
     # Not the same as ``changed_files is None``, which is also the case when the diff was
     # never taken (dev, main, tags, a queue build with Layer 3 off, --targets): there
-    # nothing is unknown, the changes are just not looked at. Only this flag makes a
-    # merge-queue build run Layer 3 in full. It is never set together with a list.
+    # nothing is unknown, the changes are just not looked at. Of the two, only this flag
+    # makes a merge-queue build run Layer 3 in full. It is never set together with a list.
     changes_unknown: bool = False
     # Files changed since the merge base with main; None when there is no list (the diff
     # failed, see ``changes_unknown``, or was not taken).
