@@ -136,13 +136,20 @@ def test_unknown_diff_fails_open():
 
 
 def test_main_runs_the_extras_matrix_on_every_merge():
-    slim = setup.select_slim("protected", "main", None)
+    slim = setup.select_slim(setup.pipeline_kind("main", None), "main", None)
     assert slim.jobs == ["extras"] and slim.integrations is None
 
 
-def test_merge_queue_runs_every_extra():
-    slim = setup.select_slim("protected", "gh-readonly-queue/main/pr-1-abc", None)
+@pytest.mark.parametrize("changed", [None, [], ["app.py"], ["requirements.txt"]])
+def test_merge_queue_runs_every_extra(changed):
+    # The kind the setup itself computes for a queue branch, whatever the queue's diff is
+    # (the setup lists a queue build's changed files only for Layer 3).
+    branch = "gh-readonly-queue/main/pr-1-abc"
+    kind = setup.pipeline_kind(branch, None)
+    assert kind == "queue"
+    slim = setup.select_slim(kind, branch, changed)
     assert slim.jobs == ["extras"] and slim.integrations is None
+    assert "merge queue" in slim.reason
 
 
 @pytest.mark.parametrize(
