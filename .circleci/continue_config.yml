@@ -516,8 +516,9 @@ jobs:
 
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
   # its connections through Monte Carlo. Only on org feature branches and merge-queue
-  # branches with a packaging change, and only while the setup's layer3_enabled parameter is
-  # true (its default). build-ok requires the run job in the merge queue only.
+  # branches with a packaging change or a change to scripts/layer3/, and only while the
+  # setup's layer3_enabled parameter is true (its default). build-ok requires the run job in
+  # the merge queue only.
   # No Terraform: the run job points the test agent's Lambda function at the release image
   # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
   # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
@@ -1262,8 +1263,9 @@ workflows:
                 - /^gh-readonly-queue\/.*/
       # image-check:end azure
       # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
-      # layer3_enabled is true (its default) and the impact map selects the platform on a
-      # feature branch or a merge-queue branch (gh-readonly-queue/*).
+      # layer3_enabled is true (its default) and the impact map selects the platform, or
+      # scripts/layer3/ changed, on a feature branch or a merge-queue branch
+      # (gh-readonly-queue/*).
       # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
       # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
       # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in

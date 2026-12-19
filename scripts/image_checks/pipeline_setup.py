@@ -26,7 +26,8 @@ an org feature branch or a merge-queue branch (not tags, ``dev``, ``main``, a fo
 a branch under UNTRUSTED_BRANCH_PREFIXES: Dependabot and the AI agents' branches, which
 the Layer 3 roles don't trust; Layers 1 and 2 still run there), with a packaging change,
 for the impact map's ``platforms`` (all of them, with every connection type, when the
-impact map is missing or fails). Markers, per platform:
+impact map is missing or fails), or with a change to Layer 3's own code (LAYER3_PATTERNS:
+``scripts/layer3/``), for every platform and connection type. Markers, per platform:
     # layer3:begin <platform>   ... lines ...   # layer3:end <platform>
     <a single line>  # layer3:<platform>
     <a single line>  # layer3-required:<platform>
@@ -94,6 +95,13 @@ SLIM_PATTERNS = PACKAGING_PATTERNS + (
     re.compile(r"^\.circleci/"),
     re.compile(r"^tests/test_(slim_check|image_checks_slim)\.py$"),
 )
+# Layer 3's own code: what its jobs run on the test agent (the scripts, the expected-warning
+# lists). A change here runs Layer 3 in full, so a break shows on the pull request that makes
+# it and not on the next packaging change in the merge queue. It is not a packaging change:
+# no image check, no impact map, no slim job. .circleci/ is deliberately not here, although
+# the jobs are defined there: a pull request that only changes it is how Layer 3 is switched
+# off for the merge queue (docs/layer3.md, "Switching it off"), so it must not need Layer 3.
+LAYER3_PATTERNS = (re.compile(r"^scripts/layer3/(?!.*\.md$)"),)
 SLIM_JOBS: tuple[str, ...] = ("extras", "image")
 SLIM_CHECK = (
     Path(__file__).resolve().parents[2] / "scripts" / "slim_checks" / "slim_check.py"
@@ -143,10 +151,16 @@ class Selection:
     # Files changed since the merge base with main; None when unknown (not a branch build, or
     # the diff failed).
     changed_files: list[str] | None = None
+    # Changed files that are Layer 3's own code (LAYER3_PATTERNS). Not a packaging change.
+    layer3_files: list[str] = field(default_factory=list)
 
 
 def is_packaging_file(path: str) -> bool:
     return any(p.search(path) for p in PACKAGING_PATTERNS)
+
+
+def is_layer3_file(path: str) -> bool:
+    return any(p.search(path) for p in LAYER3_PATTERNS)
 
 
 def is_slim_file(path: str) -> bool:
@@ -435,15 +449,19 @@ def select_layer3(
 
     Checked in this order: the switch, then who the build is for (kind, fork, a branch
     prefix the roles don't trust),
-    then what it changes. A merge-queue build follows the same rules as a branch, and
-    its run is required. So it must not be skipped by accident: when the changed files of
-    a merge-queue build are unknown, every wired platform runs with every connection type
-    (on a branch, where nothing waits for Layer 3, unknown changes mean no run)."""
+    then what it changes: packaging, or Layer 3's own code (``selection.layer3_files``),
+    which runs every wired platform with every connection type. A merge-queue build
+    follows the same rules as a branch, and its run is required. So it must not be skipped
+    by accident: when the changed files of a merge-queue build are unknown, or the impact
+    map has a platform or connection type the setup cannot use, every wired platform runs
+    with every connection type (on a branch, where nothing waits for Layer 3, unknown
+    changes mean no run and unusable values are dropped). ``fork`` is ignored for a
+    merge-queue build: GitHub creates those branches in this repository."""
     if not enabled:
         return Layer3([], [], "layer3_enabled is false")
     if kind not in (BRANCH, QUEUE):
         return Layer3([], [], f"{kind} build")
-    if fork:
+    if fork and kind != QUEUE:
         return Layer3([], [], "fork pull request (no access to the Layer 3 context)")
     if untrusted_prefix:
         return Layer3(
@@ -452,7 +470,8 @@ def select_layer3(
             f"{untrusted_prefix}* branch (excluded from the Layer 3 roles' trust)",
         )
     unknown = kind == QUEUE and selection is not None and selection.changes_unknown
-    if not unknown and (selection is None or not selection.packaging_files):
+    own = selection.layer3_files if selection else []
+    if not (unknown or own) and (selection is None or not selection.packaging_files):
         return Layer3([], [], "no packaging change")
     impact = (selection.impact if selection else None) or {}
     raw_platforms, raw_types = impact.get("platforms"), impact.get("connection_types")
@@ -462,18 +481,36 @@ def select_layer3(
             "the changed files of this merge-queue build are unknown; "
             "every platform and connection type (a required check is not skipped)"
         )
+    elif own:
+        # Whatever else changed: the map's selection is about packages, not this code.
+        platforms, types = list(PLATFORMS), [ALL_CONNECTION_TYPES]
+        reason = (
+            f"Layer 3's own code changed ({_shown(own)}); "
+            "every platform and connection type"
+        )
     elif not isinstance(raw_platforms, list) or not isinstance(raw_types, list):
         platforms, types = list(PLATFORMS), [ALL_CONNECTION_TYPES]
         reason = "no usable impact map; every platform and connection type (fail-open)"
     else:
         platforms = [p for p in PLATFORMS if p in raw_platforms]
         # Only plain type names: the value ends up in a job's shell command.
-        types = [
-            t
-            for t in dict.fromkeys(raw_types)
-            if isinstance(t, str) and _CONNECTION_TYPE.match(t)
+        usable = [
+            t for t in raw_types if isinstance(t, str) and _CONNECTION_TYPE.match(t)
         ]
+        types = list(dict.fromkeys(usable))
         reason = "impact map selection"
+        dropped = len([p for p in raw_platforms if p not in PLATFORMS]) + (
+            len(raw_types) - len(usable)
+        )
+        if dropped and kind == QUEUE:
+            # A value that is dropped stood for something the change affects. On a branch
+            # the rest of the selection still runs; here the run is required.
+            platforms, types = list(PLATFORMS), [ALL_CONNECTION_TYPES]
+            reason = (
+                f"the impact map has {dropped} platform or connection type values the "
+                "setup cannot use; every platform and connection type "
+                "(a required check is not skipped)"
+            )
     unwired = [p for p in platforms if p not in wired]
     if unwired:
         reason += f"; not wired yet: {', '.join(unwired)}"
@@ -596,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
             selection.impact = queue.impact
             selection.packaging_files = queue.packaging_files
             selection.changes_unknown = queue.changes_unknown
+            selection.layer3_files = queue.layer3_files
     log(f"image checks: {', '.join(selection.targets) or 'none'} ({selection.reason})")
     template = args.template.read_text()
     branch = os.environ.get("CIRCLE_BRANCH") or ""
@@ -646,7 +684,8 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def queue_packaging(args: argparse.Namespace) -> Selection:
-    """Merge queue: the impact map result and the packaging files changed, for Layer 3 only.
+    """Merge queue: the impact map result, the packaging files and the Layer 3 files
+    changed, for Layer 3 only.
 
     The diff is the same as on a branch: HEAD against its merge base with main. HEAD is
     main plus the queued pull request and the ones ahead of it in the queue, so the diff
@@ -668,6 +707,7 @@ def select_branch(args: argparse.Namespace, checklist: Path | None) -> Selection
     base, changed = changed_files_against_main()
     selection = select_targets(changed, impact_map_runner(args.impact_map, base))
     selection.changed_files = changed
+    selection.layer3_files = [f for f in changed or [] if is_layer3_file(f)]
     if checklist and selection.impact is not None:
         write_checklist(args.impact_map, base, checklist)
     elif checklist and changed is not None and not selection.packaging_files:
@@ -676,6 +716,8 @@ def select_branch(args: argparse.Namespace, checklist: Path | None) -> Selection
         checklist.write_text("")
     if selection.packaging_files:
         log(f"packaging files changed: {', '.join(selection.packaging_files)}")
+    if selection.layer3_files:
+        log(f"Layer 3 files changed: {', '.join(selection.layer3_files)}")
     log_impact(selection.impact)
     return selection
 

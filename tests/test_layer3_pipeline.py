@@ -38,8 +38,10 @@ def _impact(platforms, types, **extra):
     }
 
 
-def _selection(impact=None, packaging=("requirements.txt",)):
-    return setup.Selection(["lambda"], "test", impact, list(packaging))
+def _selection(impact=None, packaging=("requirements.txt",), layer3_files=()):
+    return setup.Selection(
+        ["lambda"], "test", impact, list(packaging), layer3_files=list(layer3_files)
+    )
 
 
 # -- selection -------------------------------------------------------------------------
@@ -238,6 +240,168 @@ def test_connection_types_are_sanitized_and_deduplicated():
     )
     layer3 = setup.select_layer3(True, "branch", False, _selection(impact), ["aws"])
     assert layer3.connection_types == ["postgres", "sql-server"]
+
+
+# -- Layer 3's own code ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path,own",
+    [
+        ("scripts/layer3/ci_steps.py", True),
+        ("scripts/layer3/agent_lease.py", True),
+        ("scripts/layer3/mc_check.py", True),
+        ("scripts/layer3/expected_warnings.toml", True),
+        ("scripts/layer3/new/helper.py", True),
+        ("scripts/layer3/README.md", False),
+        ("scripts/layer3x/ci_steps.py", False),
+        ("other/scripts/layer3/ci_steps.py", False),
+        ("tests/test_layer3_pipeline.py", False),
+        ("docs/layer3.md", False),
+        # Not a trigger: a .circleci-only change is how Layer 3 is switched off for the
+        # queue (docs/layer3.md, "Switching it off").
+        (".circleci/config.yml", False),
+        (".circleci/continue_config.yml", False),
+        ("scripts/image_checks/pipeline_setup.py", False),
+        ("requirements.txt", False),
+    ],
+)
+def test_layer3_files(path, own):
+    assert setup.is_layer3_file(path) == own
+    # Never a packaging change because of it: the image checks and the impact map don't
+    # run for Layer 3's own code.
+    if own:
+        assert not setup.is_packaging_file(path) and not setup.is_slim_file(path)
+
+
+OWN = ("scripts/layer3/ci_steps.py",)
+
+
+@pytest.mark.parametrize("kind", ["branch", "queue"])
+@pytest.mark.parametrize(
+    "impact,packaging",
+    [
+        (None, ()),
+        # With a packaging change too: the map's narrower selection does not apply.
+        (_impact(["gcp"], ["bigquery"]), ("requirements.txt",)),
+        (_impact(["aws"], ["postgres"]), ("requirements.txt",)),
+        (_impact(["aws"], []), ("requirements.txt",)),
+    ],
+)
+def test_own_code_change_runs_everything_wired(kind, impact, packaging):
+    selection = _selection(impact, packaging, OWN)
+    layer3 = setup.select_layer3(True, kind, False, selection, ["aws"])
+    assert layer3.platforms == ["aws"] and layer3.connection_types == ["all"]
+    assert layer3.required == (kind == "queue")
+    assert "Layer 3's own code changed (scripts/layer3/ci_steps.py)" in layer3.reason
+
+
+@pytest.mark.parametrize(
+    "enabled,kind,fork,prefix,reason",
+    [
+        (False, "queue", False, None, "layer3_enabled is false"),
+        (False, "branch", False, None, "layer3_enabled is false"),
+        (True, "protected", False, None, "protected build"),
+        (True, "tag", False, None, "tag build"),
+        (True, "branch", True, None, "fork pull request"),
+        (True, "branch", False, "tank/", "tank/* branch"),
+    ],
+)
+def test_own_code_change_does_not_widen_who_runs_layer3(
+    enabled, kind, fork, prefix, reason
+):
+    layer3 = setup.select_layer3(
+        enabled,
+        kind,
+        fork,
+        _selection(None, (), OWN),
+        ["aws"],
+        untrusted_prefix=prefix,
+    )
+    assert layer3.platforms == [] and not layer3.required
+    assert reason in layer3.reason
+
+
+def test_own_code_change_with_no_wired_platform_requires_nothing():
+    layer3 = setup.select_layer3(True, "queue", False, _selection(None, (), OWN), [])
+    assert layer3.platforms == [] and not layer3.required
+
+
+# -- the merge queue: values of the impact map that can't be used ----------------------
+
+
+@pytest.mark.parametrize(
+    "platforms,types",
+    [
+        (["AWS"], ["postgres"]),
+        (["aws"], ["sql_server", "Postgres"]),
+        (["AWS"], ["sql_server"]),
+        # One value dropped is enough: what it stood for would not be validated.
+        (["aws"], ["postgres", "sql_server"]),
+        (["aws", "Azure"], ["postgres"]),
+        (["aws"], ["postgres", 3]),
+        (["aws", None], ["postgres"]),
+    ],
+)
+def test_queue_runs_everything_when_the_map_has_values_it_cannot_use(platforms, types):
+    selection = _selection(_impact(platforms, types))
+    layer3 = setup.select_layer3(True, "queue", False, selection, ["aws"])
+    assert layer3.platforms == ["aws"] and layer3.connection_types == ["all"]
+    assert layer3.required
+    assert "values the setup cannot use" in layer3.reason
+    assert "a required check is not skipped" in layer3.reason
+
+
+@pytest.mark.parametrize(
+    "platforms,types,expected",
+    [
+        (["AWS"], ["postgres"], ([], [])),
+        (["aws"], ["sql_server", "Postgres"], ([], [])),
+        (["aws"], ["postgres", "sql_server"], (["aws"], ["postgres"])),
+    ],
+)
+def test_branch_keeps_dropping_values_it_cannot_use(platforms, types, expected):
+    # Unchanged on a branch, where nothing waits for Layer 3.
+    selection = _selection(_impact(platforms, types))
+    layer3 = setup.select_layer3(True, "branch", False, selection, ["aws"])
+    assert (layer3.platforms, layer3.connection_types) == expected
+    assert not layer3.required
+
+
+@pytest.mark.parametrize(
+    "platforms,types,reason",
+    [
+        # What the map itself says is still believed in the queue.
+        ([], ["postgres"], "no wired platform"),
+        (["gcp"], ["bigquery"], "no wired platform"),
+        (["aws"], [], "no connection type"),
+    ],
+)
+def test_queue_still_believes_a_usable_map(platforms, types, reason):
+    selection = _selection(_impact(platforms, types))
+    layer3 = setup.select_layer3(True, "queue", False, selection, ["aws"])
+    assert layer3.platforms == [] and not layer3.required
+    assert reason in layer3.reason
+    assert "cannot use" not in layer3.reason
+
+
+def test_queue_duplicates_in_the_map_are_not_unusable_values():
+    selection = _selection(_impact(["aws", "aws"], ["postgres", "postgres"]))
+    layer3 = setup.select_layer3(True, "queue", False, selection, ["aws"])
+    assert layer3.connection_types == ["postgres"]
+    assert layer3.reason == "impact map selection"
+
+
+# -- the merge queue is never a fork ---------------------------------------------------
+
+
+def test_fork_flag_does_not_switch_layer3_off_in_the_queue():
+    # A gh-readonly-queue/* branch is created by GitHub in this repository.
+    selection = _selection(_impact(["aws"], ["postgres"]))
+    queue = setup.select_layer3(True, "queue", True, selection, ["aws"])
+    assert queue.platforms == ["aws"] and queue.required
+    branch = setup.select_layer3(True, "branch", True, selection, ["aws"])
+    assert branch.platforms == [] and "fork pull request" in branch.reason
 
 
 # -- rendering -------------------------------------------------------------------------
@@ -885,6 +1049,138 @@ REQUIRED_GATE = [
 ]
 
 
+def _change(repo, path, text="x = 1\n"):
+    (repo / path).parent.mkdir(parents=True, exist_ok=True)
+    (repo / path).write_text(text)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", f"change {path}")
+
+
+def _stub_impact_map(platforms, types):
+    return STUB_IMPACT_MAP.replace('["aws", "gcp"]', json.dumps(platforms)).replace(
+        '["sql-server"]', json.dumps(types)
+    )
+
+
+def test_e2e_queue_with_pr_reponame_set_is_still_required(repo):
+    _change_packaging(repo)
+    env = {**QUEUE, "CIRCLE_PR_REPONAME": "apollo-agent"}
+    out, params, log = _run(repo, "true", env)
+    assert params == ON and _gate(out) == REQUIRED_GATE
+    assert "fork pull request" not in log
+    # Outside the queue the same variable still means a fork.
+    env = {"CIRCLE_BRANCH": "feature", "CIRCLE_PR_REPONAME": "apollo-agent"}
+    out, params, log = _run(repo, "true", env)
+    assert params == OFF and "layer 3: none (fork pull request" in log
+
+
+@pytest.mark.parametrize(
+    "platforms,types",
+    [(["AWS"], ["sql-server"]), (["aws"], ["sql_server", "Postgres"])],
+)
+def test_e2e_queue_map_with_unusable_values_runs_everything(repo, platforms, types):
+    _change(repo, "scripts/impact_map.py", _stub_impact_map(platforms, types))
+    _change_packaging(repo)
+    out, params, log = _run(repo, "true", QUEUE)
+    assert params == EVERYTHING and _gate(out) == REQUIRED_GATE
+    assert "values the setup cannot use" in log and "required by build-ok" in log
+    # A branch still gets nothing for the same map, and nothing waits for it.
+    out, params, _ = _run(repo, "true", {"CIRCLE_BRANCH": "feature"})
+    assert params == OFF and _gate(out) == REQUIRED_GATE[:1]
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["scripts/layer3/ci_steps.py", "scripts/layer3/agent_lease.py"],
+)
+def test_e2e_own_code_change_runs_layer3_in_full(repo, path):
+    _change(repo, path)
+    out, params, log = _run(repo, "true", QUEUE)
+    assert params == EVERYTHING and _gate(out) == REQUIRED_GATE
+    assert f"layer 3: aws (Layer 3's own code changed ({path})" in log
+    assert "connection types: all; required by build-ok" in log
+    out, params, log = _run(
+        repo, "true", {"CIRCLE_BRANCH": "feature"}, "--checklist", "checklist.md"
+    )
+    assert params == EVERYTHING and "layer3-build-push-aws" in out
+    assert _gate(out) == REQUIRED_GATE[:1]
+    # Not a packaging change: no image check, no impact map, an empty checklist.
+    assert "image checks: none (no packaging change; no image is built)" in log
+    assert "packaging files changed" not in log
+    assert "image-check-lambda" not in out
+    assert (repo / "checklist.md").read_text() == ""
+
+
+@pytest.mark.parametrize("branch,prefix", UNTRUSTED_BRANCHES)
+def test_e2e_own_code_change_on_an_untrusted_branch_is_off(repo, branch, prefix):
+    _change(repo, "scripts/layer3/ci_steps.py")
+    out, params, log = _run(repo, "true", {"CIRCLE_BRANCH": branch})
+    assert "layer3" not in out and params == OFF
+    assert f"layer 3: none ({prefix}* branch" in log
+
+
+@pytest.mark.parametrize("enabled", ["true", "false"])
+def test_e2e_own_code_change_follows_the_switch(repo, enabled):
+    _change(repo, "scripts/layer3/ci_steps.py")
+    out, params, _ = _run(repo, enabled, QUEUE)
+    assert params == (EVERYTHING if enabled == "true" else OFF)
+    assert _gate(out) == (REQUIRED_GATE if enabled == "true" else REQUIRED_GATE[:1])
+
+
+@pytest.mark.parametrize("env", [QUEUE, {"CIRCLE_BRANCH": "feature"}])
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".circleci/config.yml",
+        ".circleci/continue_config.yml",
+        "scripts/layer3/README.md",
+        "tests/test_layer3_pipeline.py",
+        "docs/layer3.md",
+    ],
+)
+def test_e2e_changes_that_are_not_a_layer3_trigger(repo, env, path):
+    # .circleci above all: a pull request that only changes it is how Layer 3 is switched
+    # off for the queue, so it must get through the queue without Layer 3.
+    _change(repo, path)
+    out, params, log = _run(repo, "true", env)
+    assert "layer3" not in out and params == OFF
+    assert _gate(out) == REQUIRED_GATE[:1]
+    assert "layer 3: none (no packaging change)" in log
+
+
+@pytest.mark.parametrize("env", [QUEUE, {"CIRCLE_BRANCH": "feature"}])
+def test_e2e_real_config_own_code_change_only_adds_layer3(repo, env):
+    # Against a code-only change: the same workflow plus the Layer 3 jobs (and, in the
+    # queue, build-ok's line for the run job). No image check, no slim job, no parameter
+    # other than Layer 3's changes.
+    (repo / "template.yml").write_text(CONTINUE.read_text())
+    _change_code(repo)
+    code, code_params, _ = _run(repo, "true", env)
+    _change(repo, "scripts/layer3/mc_check.py")
+    own, own_params, _ = _run(repo, "true", env)
+    assert code_params == OFF and own_params == EVERYTHING
+    added = {"layer3-build-push-aws", "layer3-run-aws"}
+    assert set(_entries(own)) - set(_entries(code)) == added
+    assert set(_entries(code)) <= set(_entries(own))
+    code_gate, own_gate = _requires(code)["build-ok"], _requires(own)["build-ok"]
+    if env is QUEUE:
+        assert [name for name in own_gate if name != "layer3-run-aws"] == code_gate
+        assert "layer3-run-aws" in own_gate
+    else:
+        assert own_gate == code_gate
+
+    def body(entry):
+        # Without comments: the one before the Layer 3 jobs ends the entry ahead of them.
+        return [
+            line for line in entry.splitlines() if not line.lstrip().startswith("#")
+        ]
+
+    for name, entry in _entries(code).items():
+        if name != "build-ok":
+            assert body(_entries(own)[name]) == body(entry), name
+    _assert_requires_exist(own)
+
+
 def _break_the_diff(repo):
     _git(repo, "remote", "set-url", "origin", str(repo.parent / "missing"))
 
@@ -992,11 +1288,58 @@ def test_unknown_changes_only_count_in_the_queue():
 
 def test_lease_wait_fits_the_merge_queue_check_timeout():
     # GitHub drops a queue entry whose checks take over 60 minutes (docs/layer3.md).
-    acquire = _step(
-        _job(CONTINUE.read_text(), "layer3-run"), "Acquire the test agent lease"
-    )
-    assert "--wait 1200 " in acquire
-    assert "no_output_timeout: 25m\n" in acquire
+    config = CONTINUE.read_text()
+    jobs = config[config.index("\njobs:\n") : config.index("\nworkflows:\n")]
+    acquiring = []
+    for name in re.findall(r"(?m)^  ([a-z0-9-]+):$", jobs):
+        for step in (
+            _steps(_job(config, name)) if "\n    steps:\n" in _job(config, name) else []
+        ):
+            if "agent_lease.py acquire" in step:
+                acquiring.append((name, step))
+    assert [name for name, _ in acquiring] == ["layer3-run"]
+    # And nowhere else (a command, another workflow's job).
+    assert config.count("agent_lease.py acquire") == len(acquiring)
+    for name, step in acquiring:
+        wait = re.findall(r"--wait (\d+)\b", step)
+        timeout = re.findall(r"(?m)^\s+no_output_timeout: (\d+)m$", step)
+        # Both stated in the step: neither left to a default.
+        assert len(wait) == 1 and len(timeout) == 1, name
+        wait_s, timeout_s = int(wait[0]), int(timeout[0]) * 60
+        # acquire prints nothing while it waits past a poll; CircleCI must not kill the
+        # step before the script gives up with its own message (exit 3).
+        assert 0 < wait_s < timeout_s, name
+        assert timeout_s < QUEUE_CHECK_TIMEOUT_S, name
+        # The script's own default is the same wait, for a run outside CI.
+        assert wait_s == _lease_wait_default(), name
+
+
+QUEUE_CHECK_TIMEOUT_S = 60 * 60
+
+
+def _lease_wait_default():
+    source = (ROOT / "scripts" / "layer3" / "agent_lease.py").read_text()
+    acquire = source[source.index('"acquire"') : source.index('"hold"')]
+    default = re.search(r'"--wait",\s*type=int,\s*default=(\d+)', acquire)
+    assert default, "agent_lease.py acquire has no --wait default"
+    return int(default.group(1))
+
+
+def test_docs_state_the_lease_wait_and_the_queue_timeout():
+    docs = (ROOT / "docs" / "layer3.md").read_text()
+    wait = _lease_wait_default()
+    assert f"`--wait {wait}`" in docs and f"up to {wait // 60} minutes" in docs
+    assert f"{QUEUE_CHECK_TIMEOUT_S // 60} minutes" in docs
+
+
+def test_build_ok_runs_in_the_merge_queue():
+    # build-ok is the check the queue waits for: its filter must keep queue branches.
+    entry = _entries(CONTINUE.read_text())["build-ok"]
+    filters = entry[entry.index("          filters:") :]
+    assert "only:" not in filters and "tags:" not in filters
+    ignored = re.findall(r"(?m)^                - (\S+)$", filters)
+    assert ignored == list(setup.UNCHECKED_BRANCHES)
+    assert not any("gh-readonly-queue" in line for line in filters.splitlines())
 
 
 REAL_CASES = [
