@@ -1273,6 +1273,60 @@ def test_queue_selection_error_runs_everything(tmp_path, monkeypatch):
     assert _gate(out.read_text()) == REQUIRED_GATE[:1]
 
 
+def test_queue_selection_carries_every_field_of_the_diff(tmp_path, monkeypatch):
+    # main() takes the queue's selection whole, so a field added to Selection later is
+    # not left behind; only the image-check targets and their reason are the queue's own.
+    (tmp_path / "t.yml").write_text(TEMPLATE)
+    monkeypatch.setenv("CIRCLE_BRANCH", QUEUE["CIRCLE_BRANCH"])
+    monkeypatch.delenv("CIRCLE_TAG", raising=False)
+    monkeypatch.delenv("CIRCLE_PR_REPONAME", raising=False)
+    diff = setup.Selection(
+        ["lambda"],
+        "from the diff",
+        _impact(["aws"], ["postgres"]),
+        ["requirements.txt"],
+        changed_files=["requirements.txt", "scripts/layer3/ci_steps.py"],
+        layer3_files=["scripts/layer3/ci_steps.py"],
+    )
+    names = {f.name for f in setup.dataclasses.fields(setup.Selection)}
+    assert names == {
+        "targets",
+        "reason",
+        "impact",
+        "packaging_files",
+        "changes_unknown",
+        "changed_files",
+        "layer3_files",
+    }, "a new Selection field: give it a value in `diff` above"
+    monkeypatch.setattr(setup, "select_branch", lambda args, checklist: diff)
+    seen = {}
+    real = setup.select_layer3
+
+    def spy(enabled, kind, fork, selection, wired, **kwargs):
+        seen["selection"] = selection
+        return real(enabled, kind, fork, selection, wired, **kwargs)
+
+    monkeypatch.setattr(setup, "select_layer3", spy)
+    out = tmp_path / "out.yml"
+    argv = ["--template", str(tmp_path / "t.yml"), "--out", str(out)]
+    assert setup.main([*argv, "--layer3-enabled", "true"]) == 0
+    used = seen["selection"]
+    assert used.targets == [] and "queue build" in used.reason
+    for name in names - {"targets", "reason"}:
+        assert getattr(used, name) == getattr(diff, name), name
+    # The queue's build jobs check every image: no image-check job from the diff.
+    assert "image-check-lambda" not in out.read_text()
+
+
+def test_unknown_changes_cannot_come_with_a_list_of_changes():
+    # changes_unknown says the diff was tried and failed; changed_files is then None.
+    # (None alone does not say that: a build whose diff was never taken has it too.)
+    with pytest.raises(ValueError, match="changes_unknown"):
+        setup.Selection([], "test", changes_unknown=True, changed_files=[])
+    not_listed = setup.Selection([], "test")
+    assert not_listed.changed_files is None and not not_listed.changes_unknown
+
+
 def test_unknown_changes_only_count_in_the_queue():
     unknown = setup.Selection([], "test", changes_unknown=True)
     queue = setup.select_layer3(True, "queue", False, unknown, ["aws"])

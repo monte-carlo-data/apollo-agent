@@ -120,8 +120,13 @@ required check off.
 
 Branches the roles don't trust (Dependabot, the AI agents) never run Layer 3 themselves,
 but their pull requests go through the queue like any other once a person has approved
-them, and a packaging change gets Layer 3 there: the queue branch is created by GitHub in
-this repository, under `gh-readonly-queue/`.
+them, and a change that [triggers Layer 3](#what-runs-when) gets it there: the queue
+branch is created by GitHub in this repository, under `gh-readonly-queue/`. So through
+the merge queue, code from pull requests opened by Dependabot and by automated agents does
+run under the Layer 3 roles, after a person approved the pull request and queued it. An
+approval is not dismissed by a later push to the pull request, so the code that is queued
+can be newer than the code that was approved. This is an accepted limit; what the roles
+can reach is in [Roles](#roles).
 
 Other things to know about a queue run:
 
@@ -351,6 +356,12 @@ Restrict the context to this project and to org branches so fork pull requests n
 its secrets. That restriction only decides who can read these variables. It does not decide
 who can assume the roles: the role ARNs are not secret, and any job of an org branch can get
 an OIDC token the roles trust (see [Roles](#roles)).
+
+Layer 3 runs in the merge queue, so both have to admit merge-queue branches
+(`gh-readonly-queue/*`) as well as feature branches: the context's restriction, or the jobs
+there fail on their check of the context, and the roles' trust, or they fail when they
+assume the role. Either way the run job is required in the queue, so every queued change
+that [triggers Layer 3](#what-runs-when) would fail there until both admit those branches.
 
 | variable | used by | what |
 |---|---|---|

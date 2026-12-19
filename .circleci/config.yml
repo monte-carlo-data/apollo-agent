@@ -11,17 +11,18 @@
 # Layer 3 (docs/layer3.md) is on: layer3_enabled defaults to true. The setup keeps the AWS
 # jobs on an org feature branch or a merge-queue branch whose packaging change the impact
 # map ties to AWS and to at least one connection type (to everything if the map is missing
-# or fails), or that changes Layer 3's own code (scripts/layer3/: everything runs). In the
-# merge queue build-ok requires the run job; on a feature branch it does not. Trigger a
-# pipeline with layer3_enabled=false to skip it once. Setting the default back to false
-# makes it opt-in again, not impossible: a pipeline triggered with layer3_enabled=true
-# still runs it, and a branch keeps the old default until it has that change.
+# or fails), or that changes Layer 3's own code (scripts/layer3/: everything runs). Where
+# build-ok waits for the run job is said in one place: build-ok's requires in
+# continue_config.yml. Trigger a pipeline with layer3_enabled=false to skip it once.
+# Setting the default back to false makes it opt-in again, not impossible: a pipeline
+# triggered with layer3_enabled=true still runs it, and a branch keeps the old default
+# until it has that change.
 version: 2.1
 setup: true
 
 parameters:
   layer3_enabled:
-    description: Keep the Layer 3 jobs (feature and merge-queue branches with a packaging change only)
+    description: Keep the Layer 3 jobs (feature and merge-queue branches that change packaging or scripts/layer3/ only)
     type: boolean
     default: true
   slim_nightly:

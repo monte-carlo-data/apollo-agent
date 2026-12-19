@@ -517,8 +517,8 @@ jobs:
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
   # its connections through Monte Carlo. Only on org feature branches and merge-queue
   # branches with a packaging change or a change to scripts/layer3/, and only while the
-  # setup's layer3_enabled parameter is true (its default). build-ok requires the run job in
-  # the merge queue only.
+  # setup's layer3_enabled parameter is true (its default). Where build-ok waits for the
+  # run job: see build-ok's requires in the build-and-deploy workflow.
   # No Terraform: the run job points the test agent's Lambda function at the release image
   # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
   # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
@@ -716,8 +716,13 @@ jobs:
                     --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
       - run:
           name: Acquire the test agent lease
-          # 20 minutes: the merge queue drops an entry whose checks take over 60 minutes,
-          # and the rest of this job needs room after the wait.
+          # Two different limits. --wait 1200 (20 minutes) is how long the script waits
+          # for a busy agent before it gives up with its own message and exit 3; 20 and not
+          # more because the merge queue drops an entry whose checks take over 60 minutes.
+          # no_output_timeout is CircleCI's limit on the step and is longer on purpose: at
+          # 20m or less CircleCI could kill the step first, and the log would show a
+          # timeout with no word about the busy agent. Keep it above --wait (a test
+          # checks it).
           no_output_timeout: 25m
           command: |
             "$L3_PY" scripts/layer3/agent_lease.py acquire --table "$L3_LEASE_TABLE" --agent-id "$L3_AGENT_ID" \
@@ -1272,7 +1277,7 @@ workflows:
       # scripts/image_checks/pipeline_setup.py, on both jobs.
       # These jobs build their own image and wait only for run-linter: nothing here depends
       # on the queue's image builds or golden-agent jobs, and those don't wait for these.
-      # build-ok requires layer3-run-aws in the merge queue only (its layer3-required line).
+      # Where build-ok waits for layer3-run-aws: see its requires (the layer3-required line).
       # layer3:begin aws
       - layer3-build-push:
           name: layer3-build-push-aws

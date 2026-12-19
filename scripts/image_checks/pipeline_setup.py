@@ -55,6 +55,7 @@ with <job> in SLIM_JOBS.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import importlib.util
 import json
 import os
@@ -146,13 +147,21 @@ class Selection:
     reason: str
     impact: dict[str, Any] | None = None
     packaging_files: list[str] = field(default_factory=list)
-    # The changed files could not be listed, so a packaging change can't be ruled out.
+    # The diff against main was tried and failed, so a packaging change can't be ruled out.
+    # Not the same as ``changed_files is None``, which is also the case when the diff was
+    # never taken (dev, main, tags, a queue build with Layer 3 off, --targets): there
+    # nothing is unknown, the changes are just not looked at. Only this flag makes a
+    # merge-queue build run Layer 3 in full. It is never set together with a list.
     changes_unknown: bool = False
-    # Files changed since the merge base with main; None when unknown (not a branch build, or
-    # the diff failed).
+    # Files changed since the merge base with main; None when there is no list (the diff
+    # failed, see ``changes_unknown``, or was not taken).
     changed_files: list[str] | None = None
     # Changed files that are Layer 3's own code (LAYER3_PATTERNS). Not a packaging change.
     layer3_files: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if self.changes_unknown and self.changed_files is not None:
+            raise ValueError("changes_unknown with a list of changed files")
 
 
 def is_packaging_file(path: str) -> bool:
@@ -629,11 +638,10 @@ def main(argv: list[str] | None = None) -> int:
             [], f"{kind} build: its build jobs check every image they build"
         )
         if kind == QUEUE and args.layer3_enabled == "true":
-            queue = queue_packaging(args)
-            selection.impact = queue.impact
-            selection.packaging_files = queue.packaging_files
-            selection.changes_unknown = queue.changes_unknown
-            selection.layer3_files = queue.layer3_files
+            # Everything the diff found, for Layer 3; the image-check targets stay empty.
+            selection = dataclasses.replace(
+                queue_packaging(args), targets=[], reason=selection.reason
+            )
     log(f"image checks: {', '.join(selection.targets) or 'none'} ({selection.reason})")
     template = args.template.read_text()
     branch = os.environ.get("CIRCLE_BRANCH") or ""
