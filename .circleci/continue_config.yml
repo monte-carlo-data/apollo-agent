@@ -716,8 +716,9 @@ jobs:
                     --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
       - run:
           name: Acquire the test agent lease
-          # --wait 1200: the script waits 20 minutes for a busy agent, then exits 3 with its
-          # own message; no longer, because the merge queue drops an entry after 60 minutes.
+          # --wait 1200: the script waits up to 20 minutes for a busy agent, then exits 3 with
+          # its own message; no longer, because the merge queue drops an entry whose checks
+          # take over 60 minutes.
           # no_output_timeout limits silence, not the step, and stays above --wait so the
           # script's message is what ends a wait (a test checks it).
           no_output_timeout: 25m
