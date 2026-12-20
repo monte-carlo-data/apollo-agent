@@ -1,5 +1,6 @@
 """Layer 3 selection in scripts/image_checks/pipeline_setup.py and the Layer 3 CI config."""
 
+import dataclasses
 import importlib.util
 import json
 import os
@@ -1288,7 +1289,7 @@ def test_queue_selection_carries_every_field_of_the_diff(tmp_path, monkeypatch):
         changed_files=["requirements.txt", "scripts/layer3/ci_steps.py"],
         layer3_files=["scripts/layer3/ci_steps.py"],
     )
-    names = {f.name for f in setup.dataclasses.fields(setup.Selection)}
+    names = {f.name for f in dataclasses.fields(setup.Selection)}
     assert names == {
         "targets",
         "reason",
@@ -1325,6 +1326,81 @@ def test_unknown_changes_cannot_come_with_a_list_of_changes():
         setup.Selection([], "test", changes_unknown=True, changed_files=[])
     not_listed = setup.Selection([], "test")
     assert not_listed.changed_files is None and not not_listed.changes_unknown
+
+
+def test_a_selection_cannot_be_changed_after_it_is_checked():
+    # The check runs when a Selection is built; frozen, so it holds for as long as the
+    # object lives. A changed copy (dataclasses.replace) is checked again.
+    selection = setup.Selection([], "test", changes_unknown=True)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        selection.changed_files = ["requirements.txt"]
+    with pytest.raises(ValueError, match="changes_unknown"):
+        dataclasses.replace(selection, changed_files=["requirements.txt"])
+
+
+def _main_args(tmp_path, monkeypatch, branch):
+    (tmp_path / "t.yml").write_text(TEMPLATE)
+    monkeypatch.setenv("CIRCLE_BRANCH", branch)
+    monkeypatch.delenv("CIRCLE_TAG", raising=False)
+    monkeypatch.delenv("CIRCLE_PR_REPONAME", raising=False)
+    out, params = tmp_path / "out.yml", tmp_path / "params.json"
+    argv = ["--template", str(tmp_path / "t.yml"), "--out", str(out)]
+    argv += ["--parameters-out", str(params), "--layer3-enabled", "true"]
+    return argv, out, params
+
+
+def _contradictory_selection(monkeypatch):
+    """The real select_branch, fed a diff that works and a selection that says it failed."""
+    monkeypatch.setattr(
+        setup, "changed_files_against_main", lambda: ("base", ["requirements.txt"])
+    )
+    monkeypatch.setattr(
+        setup,
+        "select_targets",
+        lambda changed, run: setup.Selection([], "test", changes_unknown=True),
+    )
+
+
+def test_queue_with_a_contradictory_selection_runs_everything(
+    tmp_path, monkeypatch, capsys
+):
+    # A selection error like any other in the queue: Layer 3 in full, required.
+    argv, out, params = _main_args(tmp_path, monkeypatch, QUEUE["CIRCLE_BRANCH"])
+    _contradictory_selection(monkeypatch)
+    assert setup.main(argv) == 0
+    log = capsys.readouterr().err
+    assert "queue selection failed (ValueError: changes_unknown with a list" in log
+    assert json.loads(params.read_text()) == EVERYTHING
+    assert _gate(out.read_text()) == REQUIRED_GATE
+    assert "image-check-lambda" not in out.read_text()
+
+
+def test_branch_with_a_contradictory_selection_fails_open(
+    tmp_path, monkeypatch, capsys
+):
+    # A selection error like any other on a branch: every image check, no Layer 3.
+    argv, out, params = _main_args(tmp_path, monkeypatch, "feature")
+    _contradictory_selection(monkeypatch)
+    assert setup.main(argv) == 0
+    log = capsys.readouterr().err
+    assert "selection failed (ValueError: changes_unknown with a list" in log
+    assert "checking every target (fail-open)" in log
+    assert json.loads(params.read_text()) == OFF
+    assert _gate(out.read_text()) == REQUIRED_GATE[:1]
+    assert "image-check-lambda" in out.read_text()
+
+
+def test_queue_whose_selection_cannot_be_used_at_all_runs_everything(
+    tmp_path, monkeypatch, capsys
+):
+    # Nothing between the diff and the Layer 3 selection is outside the queue's
+    # fail-closed handling, taking the selection over included.
+    argv, out, params = _main_args(tmp_path, monkeypatch, QUEUE["CIRCLE_BRANCH"])
+    monkeypatch.setattr(setup, "select_branch", lambda args, checklist: object())
+    assert setup.main(argv) == 0
+    assert "queue selection failed (TypeError" in capsys.readouterr().err
+    assert json.loads(params.read_text()) == EVERYTHING
+    assert _gate(out.read_text()) == REQUIRED_GATE
 
 
 def test_unknown_changes_only_count_in_the_queue():

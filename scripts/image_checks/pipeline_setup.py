@@ -141,7 +141,9 @@ def log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-@dataclass
+# Frozen: the check in __post_init__ then holds for as long as a Selection lives. To change
+# one, make a copy with dataclasses.replace, which runs the check again.
+@dataclass(frozen=True)
 class Selection:
     targets: list[str]
     reason: str
@@ -337,9 +339,10 @@ def select_targets(
     checks = [f for f in changed_files or [] if f in CHECK_FILES]
     if checks and selection.targets != list(TARGETS):
         # Keep the impact map result: the checklist still applies to the packaging change.
-        selection.targets = list(TARGETS)
-        selection.reason = (
-            f"the image checks changed ({', '.join(checks)}); checking every target"
+        selection = dataclasses.replace(
+            selection,
+            targets=list(TARGETS),
+            reason=f"the image checks changed ({', '.join(checks)}); checking every target",
         )
     return selection
 
@@ -634,14 +637,11 @@ def main(argv: list[str] | None = None) -> int:
                 f"selection failed ({type(exc).__name__}: {exc}); checking every target (fail-open)",
             )
     else:
-        selection = Selection(
-            [], f"{kind} build: its build jobs check every image they build"
-        )
+        reason = f"{kind} build: its build jobs check every image they build"
         if kind == QUEUE and args.layer3_enabled == "true":
-            # Everything the diff found, for Layer 3; the image-check targets stay empty.
-            selection = dataclasses.replace(
-                queue_packaging(args), targets=[], reason=selection.reason
-            )
+            selection = queue_packaging(args, reason)
+        else:
+            selection = Selection([], reason)
     log(f"image checks: {', '.join(selection.targets) or 'none'} ({selection.reason})")
     template = args.template.read_text()
     branch = os.environ.get("CIRCLE_BRANCH") or ""
@@ -691,9 +691,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def queue_packaging(args: argparse.Namespace) -> Selection:
+def queue_packaging(args: argparse.Namespace, reason: str) -> Selection:
     """Merge queue: the impact map result, the packaging files and the Layer 3 files
-    changed, for Layer 3 only.
+    changed, for Layer 3 only: everything the diff found, with no image-check target
+    and ``reason`` for why.
 
     The diff is the same as on a branch: HEAD against its merge base with main. HEAD is
     main plus the queued pull request and the ones ahead of it in the queue, so the diff
@@ -702,10 +703,12 @@ def queue_packaging(args: argparse.Namespace) -> Selection:
     written. Layer 3 is required here, so a failure never reads as "no packaging change":
     it is reported as unknown changes, and select_layer3 then runs everything."""
     try:
-        selection = select_branch(args, None)
+        selection = dataclasses.replace(
+            select_branch(args, None), targets=[], reason=reason
+        )
     except Exception as exc:  # a setup failure would stop the whole pipeline
         log(f"queue selection failed ({type(exc).__name__}: {exc})")
-        return Selection([], "selection failed", changes_unknown=True)
+        return Selection([], reason, changes_unknown=True)
     if selection.changes_unknown:
         log("merge queue: the changed files are unknown, so Layer 3 runs in full")
     return selection
@@ -713,9 +716,12 @@ def queue_packaging(args: argparse.Namespace) -> Selection:
 
 def select_branch(args: argparse.Namespace, checklist: Path | None) -> Selection:
     base, changed = changed_files_against_main()
-    selection = select_targets(changed, impact_map_runner(args.impact_map, base))
-    selection.changed_files = changed
-    selection.layer3_files = [f for f in changed or [] if is_layer3_file(f)]
+    # A copy, so the Selection's own check sees the list it is given.
+    selection = dataclasses.replace(
+        select_targets(changed, impact_map_runner(args.impact_map, base)),
+        changed_files=changed,
+        layer3_files=[f for f in changed or [] if is_layer3_file(f)],
+    )
     if checklist and selection.impact is not None:
         write_checklist(args.impact_map, base, checklist)
     elif checklist and changed is not None and not selection.packaging_files:
