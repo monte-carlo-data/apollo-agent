@@ -127,12 +127,17 @@ def _read_key(name: str, env_var: str, file_env_var: str) -> str:
                 f"S3-compatible storage {name}: set {env_var} or {file_env_var}, not both"
             )
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 key = f.read().strip()
         except OSError as exc:
             raise AgentConfigurationError(
                 f"S3-compatible storage {name} file from {file_env_var} could not be read: {exc}"
             ) from exc
+        except UnicodeDecodeError:
+            # The exception text quotes file bytes, so leave it out.
+            raise AgentConfigurationError(
+                f"S3-compatible storage {name} file from {file_env_var} is not valid UTF-8"
+            ) from None
         if not key:
             raise AgentConfigurationError(
                 f"S3-compatible storage {name} file from {file_env_var} is empty"
