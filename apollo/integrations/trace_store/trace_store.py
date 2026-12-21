@@ -63,6 +63,7 @@ _TOOL_OUTPUT_KEYS = [
 
 _sessions: Dict[str, "Session"] = {}
 _container_calls = 0
+_boto_session: Any = None
 
 
 def _paths(keys: List[str]) -> str:
@@ -166,7 +167,10 @@ class Storage:
 
 def _aws_credentials() -> Any:
     """The process's AWS credentials: the Lambda role's, or a local profile's."""
-    return boto3.Session().get_credentials().get_frozen_credentials()
+    global _boto_session
+    if _boto_session is None:
+        _boto_session = boto3.Session()
+    return _boto_session.get_credentials().get_frozen_credentials()
 
 
 def _create_s3_secret(con: Any, name: str) -> str:
