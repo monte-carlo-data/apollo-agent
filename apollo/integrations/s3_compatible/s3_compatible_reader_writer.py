@@ -24,7 +24,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
     The implementation of S3-compatible storage client used in the agent. This class
     supports any S3-compatible storage backend (MinIO, Ceph, DigitalOcean Spaces, etc.)
     by extending S3BaseReaderWriter and configuring boto3 clients with a custom endpoint
-    URL and credentials from environment variables.
+    URL and credentials from environment variables or the files they name (see `_read_key`).
     """
 
     def __init__(self, prefix: Optional[str] = None):
@@ -57,7 +57,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
     def s3_client(self):
         """
         Creates a new S3-compatible client configured with the custom endpoint URL
-        and credentials from environment variables.
+        and the storage keys.
         """
         return boto3.client(
             "s3",
@@ -85,7 +85,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
     def s3_resource(self):
         """
         Creates a new S3-compatible resource configured with the custom endpoint URL
-        and credentials from environment variables.
+        and the storage keys.
         """
         return boto3.resource(
             "s3",
@@ -117,8 +117,8 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
 
 def _read_key(name: str, env_var: str, file_env_var: str) -> str:
     """
-    Returns the key from the file named by `file_env_var` if set, otherwise from
-    `env_var`. Setting both is an error.
+    Key from the file named by file_env_var (whitespace stripped), else from env_var.
+    Setting both is an error.
     """
     path = os.getenv(file_env_var)
     if path:
