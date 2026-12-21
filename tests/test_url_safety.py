@@ -1046,11 +1046,11 @@ class TestSharedChecks(TestCase):
 
 
 class TestUnspecifiedAndIpv4CompatibleBlocked(TestCase):
-    """YET-4203: on Linux a connect to 0.0.0.0 (or ::) reaches the local host,
-    so the default tier must block 0.0.0.0/8 and the unspecified IPv6
-    address. ::/96 also covers the deprecated IPv4-compatible form
-    (::a.b.c.d), which _embedded_ipv4 does not map and which a kernel with
-    the sit module routes to the IPv4 target."""
+    """On Linux a connect to 0.0.0.0 (or ::) reaches the local host, so the
+    default tier must block 0.0.0.0/8 and the unspecified IPv6 address.
+    ::/96 also covers the deprecated IPv4-compatible form (::a.b.c.d),
+    which _embedded_ipv4 does not map and which a kernel with the sit
+    module routes to the IPv4 target."""
 
     BLOCKED = (
         "0.0.0.0",
