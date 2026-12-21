@@ -284,9 +284,10 @@ cosign verify --key cosign.pub 590183797493.dkr.ecr.<region>.amazonaws.com/mcd-a
 
 ### SSRF protection
 
-The agent's HTTP integrations include a built-in SSRF guard that blocks requests to link-local and
-loopback addresses (including cloud metadata endpoints such as `169.254.169.254`). Two environment
-variables allow operators to tune this behaviour:
+The agent's HTTP integrations include a built-in SSRF guard that blocks requests to link-local,
+loopback and unspecified addresses (including cloud metadata endpoints such as `169.254.169.254`,
+and `0.0.0.0`, which reaches the local host on Linux). These environment variables allow
+operators to tune this behaviour:
 
 - **`MCD_HTTP_BLOCKED_CIDRS`** — comma-separated list of additional CIDRs (IPv4 or IPv6) the agent
   should refuse to connect to, extending the default block list. Invalid entries are logged and

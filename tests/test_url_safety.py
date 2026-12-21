@@ -1043,3 +1043,70 @@ class TestSharedChecks(TestCase):
             with self.assertRaises(OSError):
                 _safe_create_connection(("example.com", 443), timeout=1)
         called.assert_not_called()
+
+
+class TestUnspecifiedAndIpv4CompatibleBlocked(TestCase):
+    """YET-4203: on Linux a connect to 0.0.0.0 (or ::) reaches the local host,
+    so the default tier must block 0.0.0.0/8 and the unspecified IPv6
+    address. ::/96 also covers the deprecated IPv4-compatible form
+    (::a.b.c.d), which _embedded_ipv4 does not map and which a kernel with
+    the sit module routes to the IPv4 target."""
+
+    BLOCKED = (
+        "0.0.0.0",
+        "0.1.2.3",
+        "0.255.255.255",  # top of 0.0.0.0/8
+        "::",
+        "::ffff:0.0.0.0",  # IPv4-mapped
+        "2002::",  # 6to4 of 0.0.0.0
+        "64:ff9b::",  # NAT64 well-known prefix of 0.0.0.0
+        "::127.0.0.1",  # IPv4-compatible loopback
+        "::169.254.169.254",  # IPv4-compatible metadata
+        "::8.8.8.8",  # IPv4-compatible public: ::/96 blocks the whole form
+    )
+
+    def tearDown(self):
+        _policy.active = False
+        _policy.strict_ip_policy = False
+
+    def test_is_blocked_ip_default_tier(self):
+        for raw in self.BLOCKED:
+            with self.subTest(ip=raw):
+                self.assertTrue(is_blocked_ip(ipaddress.ip_address(raw)))
+
+    def test_is_blocked_ip_neighbours_still_allowed(self):
+        for raw in ("1.0.0.1", "10.0.0.5", "::ffff:10.0.0.5", "2606:4700::1111"):
+            with self.subTest(ip=raw):
+                self.assertFalse(is_blocked_ip(ipaddress.ip_address(raw)))
+
+    def test_hook_refuses_unspecified_at_connect(self):
+        _policy.active = True
+        _policy.strict_ip_policy = False
+        for host in ("0.0.0.0", "::", "::127.0.0.1"):
+            with self.subTest(host=host):
+                with patch.object(url_safety, "_original_create_connection") as called:
+                    with self.assertRaises(HttpClientError):
+                        _safe_create_connection((host, 9001), timeout=1)
+                called.assert_not_called()
+
+    @patch("apollo.integrations.http.url_safety.socket.getaddrinfo")
+    def test_hook_refuses_hostname_resolving_to_unspecified(self, mock_gai):
+        mock_gai.return_value = [_addrinfo("0.0.0.0", port=9001)]
+        _policy.active = True
+        _policy.strict_ip_policy = False
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                _safe_create_connection(("attacker.example.com", 9001), timeout=1)
+        called.assert_not_called()
+
+    def test_safe_request_refuses_unspecified_url(self):
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                safe_request("GET", "http://0.0.0.0:9001/", timeout=1)
+        called.assert_not_called()
+
+    def test_destination_refuses_unspecified(self):
+        for host in ("0.0.0.0", "[::]", "[::127.0.0.1]"):
+            with self.subTest(host=host):
+                with self.assertRaises(HttpClientError):
+                    assert_safe_destination(host, 9001)

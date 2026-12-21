@@ -18,9 +18,10 @@ Two policy tiers share one implementation:
 
   * **Default policy** (used by ``do_request`` and similar integrations
     where the agent talks to customer-configured services): rejects
-    cloud metadata services and loopback, but allows RFC1918 so the
-    agent can reach databases and services in the customer's VPC/VNet
-    via private IP. Operator-extensible via ``MCD_HTTP_BLOCKED_CIDRS``.
+    cloud metadata services, loopback and unspecified addresses, but
+    allows RFC1918 so the agent can reach databases and services in the
+    customer's VPC/VNet via private IP. Operator-extensible via
+    ``MCD_HTTP_BLOCKED_CIDRS``.
 
   * **Strict policy** (used by streaming download endpoints whose URLs
     originate further upstream — e.g. pre-signed S3/GCS/Azure Blob URLs
@@ -38,6 +39,10 @@ addresses the agent never has a legitimate reason to reach:
   - 127.0.0.0/8     IPv4 loopback
   - ::1/128         IPv6 loopback
   - fd00:ec2::/64   AWS IMDSv2 IPv6 endpoint (fd00:ec2::254)
+  - 0.0.0.0/8       IPv4 "this network" (a connect to 0.0.0.0 reaches the local host on Linux)
+  - ::/96           IPv6 unspecified (::) and deprecated IPv4-compatible
+                    addresses (::a.b.c.d), which a kernel with sit loaded
+                    routes to the embedded IPv4 address
 
 IPv6 encodings of an IPv4 address (IPv4-mapped, 6to4, NAT64 well-known
 prefix) are judged as that IPv4 address under both tiers; the prefixes
@@ -124,6 +129,8 @@ _DEFAULT_BLOCKED_CIDRS: Tuple[str, ...] = (
     "127.0.0.0/8",  # IPv4 loopback
     "::1/128",  # IPv6 loopback
     "fd00:ec2::/64",  # AWS IMDSv2 IPv6 endpoint (fd00:ec2::254)
+    "0.0.0.0/8",  # "this network"; a connect to 0.0.0.0 reaches the local host on Linux
+    "::/96",  # IPv6 unspecified (::) and deprecated IPv4-compatible (::a.b.c.d)
 )
 
 # RFC 6052 well-known NAT64 prefix: the low 32 bits carry an IPv4 address.

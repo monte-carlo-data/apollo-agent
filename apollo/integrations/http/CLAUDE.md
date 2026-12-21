@@ -55,7 +55,7 @@ the connection.
 
 | Tier | Activated by | What it allows |
 |---|---|---|
-| **Default** | `safe_request(method, url, **kwargs)` | RFC 1918 allowed; metadata service ranges and loopback blocked. HTTP allowed by default; set `MCD_HTTP_REQUIRE_HTTPS=true` to require HTTPS. |
+| **Default** | `safe_request(method, url, **kwargs)` | RFC 1918 allowed; metadata service ranges, loopback and unspecified (`0.0.0.0/8`, `::/96`) blocked. HTTP allowed by default; set `MCD_HTTP_REQUIRE_HTTPS=true` to require HTTPS. |
 | **Strict** | `safety_policy(url, strict_ip_policy=True, https_only=True)` | Public IPs only + HTTPS required; used for pre-signed URL downloads |
 
 ### httpx clients
