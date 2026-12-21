@@ -278,7 +278,7 @@ class S3CompatibleKeysFromFilesTests(TestCase):
         )
 
     @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer.boto3.client")
-    def test_rotated_file_read_by_next_client(self, mock_boto_client):
+    def test_new_reader_reads_current_file(self, mock_boto_client):
         with patch.dict(os.environ, self._env_without_key_vars(), clear=True):
             S3CompatibleReaderWriter().s3_client
             self._write(self._secret_key_file, "rotated-secret-key")
@@ -301,6 +301,15 @@ class S3CompatibleKeysFromFilesTests(TestCase):
             with self.assertRaises(AgentConfigurationError) as context:
                 S3CompatibleReaderWriter()
         self.assertIn(STORAGE_ACCESS_KEY_FILE_ENV_VAR, str(context.exception))
+
+    def test_file_not_utf8(self):
+        with open(self._secret_key_file, "wb") as f:
+            f.write(b"\xff\xfe\x00not-utf8")
+        with patch.dict(os.environ, self._env_without_key_vars(), clear=True):
+            with self.assertRaises(AgentConfigurationError) as context:
+                S3CompatibleReaderWriter()
+        self.assertIn(STORAGE_SECRET_KEY_FILE_ENV_VAR, str(context.exception))
+        self.assertNotIn("not-utf8", str(context.exception))
 
     def test_file_and_env_var_both_set(self):
         env = self._env_without_key_vars()
