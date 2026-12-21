@@ -36,7 +36,8 @@ class StorageProxyClient(BaseProxyClient):
 
     Credentials for the underlying backend are derived from the environment:
     boto3 conventions for S3, ADC for GCS, MCD_STORAGE_ENDPOINT_URL /
-    MCD_STORAGE_ACCESS_KEY / MCD_STORAGE_SECRET_KEY for S3-compatible.
+    MCD_STORAGE_ACCESS_KEY / MCD_STORAGE_SECRET_KEY (or their `_FILE` variants)
+    for S3-compatible.
 
     Raises (on construction):
         AgentConfigurationError: storage backend is not configured
