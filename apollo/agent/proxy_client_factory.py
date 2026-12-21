@@ -203,6 +203,16 @@ def _get_proxy_client_motherduck(
     return MotherDuckProxyClient(credentials=credentials, platform=platform)
 
 
+def _get_proxy_client_trace_store(
+    credentials: Optional[Dict], platform: str, **kwargs  # type: ignore
+) -> BaseProxyClient:
+    from apollo.integrations.trace_store.trace_store_proxy_client import (
+        TraceStoreProxyClient,
+    )
+
+    return TraceStoreProxyClient()
+
+
 def _get_proxy_client_tableau(
     credentials: Optional[Dict], platform: str, **kwargs  # type: ignore
 ) -> BaseProxyClient:
@@ -476,6 +486,7 @@ _CLIENT_FACTORY_MAPPING = {
     "tableau": _get_proxy_client_tableau,
     "sap-hana": _get_proxy_client_sap_hana,
     "motherduck": _get_proxy_client_motherduck,
+    "trace_store": _get_proxy_client_trace_store,
     "power-bi": _get_proxy_client_power_bi,
     "azure-data-factory": _get_proxy_client_azure_data_factory,
     "glue": _get_proxy_client_glue,

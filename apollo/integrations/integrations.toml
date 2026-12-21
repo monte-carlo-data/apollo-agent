@@ -78,7 +78,7 @@ connection_types = ["sap-hana"]
 imports = ["hdbcli.dbapi"]
 
 [integrations.motherduck]
-connection_types = ["motherduck"]
+connection_types = ["motherduck", "trace_store"]
 imports = ["duckdb"]
 
 [integrations.mysql]

@@ -556,6 +556,19 @@ CMD [ "apollo.interfaces.lambda_function.handler.lambda_handler" ]
 # 3.14 (GA, end-of-support October 2030). This is the only apollo stage not on
 # python:3.13-slim; the deps that needed cp314 wheels for it are floored in
 # requirements/*.in.
+# Benchmark only: the lambda stage's Python payload on the Lambda base image, without the
+# x64-only ODBC and Oracle installs, so it builds for arm64. DuckDB's httpfs extension is
+# installed at build time, because the trace store never installs extensions at run time.
+FROM public.ecr.aws/lambda/python:3.13 AS lambda-trace-store
+# hadolint ignore=DL3022
+COPY --from=lambda-builder "${LAMBDA_TASK_ROOT}" "${LAMBDA_TASK_ROOT}"
+COPY apollo "${LAMBDA_TASK_ROOT}/apollo"
+COPY resources/lambda/openssl "${LAMBDA_TASK_ROOT}"
+RUN echo local,0 > "${LAMBDA_TASK_ROOT}/apollo/agent/version" \
+    && python -c "import duckdb; duckdb.connect(config={'extension_directory': '/opt/duckdb_extensions'}).execute('INSTALL httpfs')" \
+    && chmod -R a+rX /opt/duckdb_extensions
+CMD [ "apollo.interfaces.lambda_function.handler.lambda_handler" ]
+
 FROM mcr.microsoft.com/azure-functions/python:4-python3.14 AS azure
 
 ENV AzureWebJobsScriptRoot=/home/site/wwwroot \
