@@ -176,6 +176,8 @@ class TestSafeNetworkBackend(TestCase):
             "::1",
             "[::1]",
             "fe80::1%eth0",
+            "0.0.0.0",
+            "[::]",
             "::ffff:169.254.169.254",  # IPv4-mapped
             "2002:a9fe:a9fe::1",  # 6to4
             "64:ff9b::169.254.169.254",  # NAT64

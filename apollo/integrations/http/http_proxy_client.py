@@ -164,7 +164,7 @@ class HttpProxyClient(BaseProxyClient):
 
         URL validation: the destination URL is validated against the SSRF block
         list in ``apollo.integrations.http.url_safety`` (default-blocks cloud
-        metadata services and loopback; operator-extensible via
+        metadata services, loopback and unspecified addresses; operator-extensible via
         ``MCD_HTTP_BLOCKED_CIDRS``) and the underlying TCP connect is pinned to
         the validated IP to close DNS-rebinding. RFC1918 is intentionally
         allowed — VPC/Private-Link traffic is in scope for this client.
