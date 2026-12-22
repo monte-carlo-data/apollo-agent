@@ -468,8 +468,9 @@ sortedcontainers==2.4.0
     # via snowflake-connector-python
 sse-starlette==3.5.0
     # via mcp
-starlette==1.7.0
+starlette==1.11.2
     # via
+    #   -r requirements/mcp.in
     #   mcp
     #   sse-starlette
 tableauserverclient==0.38 ; python_version >= "3.10"
