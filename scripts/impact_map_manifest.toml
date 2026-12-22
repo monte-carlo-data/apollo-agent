@@ -243,6 +243,7 @@ retry2 = { scope = "direct", imports = ["retry"] }
 salesforce-cdp-connector = { scope = "direct", imports = ["salesforcecdpconnector"], connection_types = ["salesforce-data-cloud"], areas = ["metadata_collection", "monitors"] }
 simple-salesforce = { scope = "direct", connection_types = ["salesforce-crm"], areas = ["metadata_collection", "monitors"] }
 snowflake-connector-python = { scope = "direct", imports = ["snowflake.connector"], connection_types = ["snowflake"], areas = ["metadata_collection", "query_logs", "monitors"] }
+starlette = { scope = "transitive" }
 tableauserverclient = { scope = "direct", connection_types = ["tableau"], areas = ["metadata_collection"] }
 urllib3 = { scope = "direct" }
 typing-extensions = { scope = "transitive" }
