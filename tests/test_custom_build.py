@@ -65,7 +65,10 @@ class _UpdaterPlatformProvider(TestPlatformProvider):
 
 
 class _MarkerTestCase(TestCase):
-    """Points the marker path at a temporary directory; `_write_marker` creates the marker."""
+    """
+    Points the marker path at a temporary directory; `_write_marker` creates the marker. Unsets
+    MCD_INTEGRATIONS (an image sets it, `all` in the test image), so the marker is the selection.
+    """
 
     def setUp(self) -> None:
         self._dir = tempfile.TemporaryDirectory()
@@ -74,6 +77,10 @@ class _MarkerTestCase(TestCase):
         marker_patch = patch(_MARKER_PATH, self.marker)
         marker_patch.start()
         self.addCleanup(marker_patch.stop)
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop(MCD_INTEGRATIONS_ENV_VAR, None)
 
     def _write_marker(self, content: str) -> None:
         self.marker.write_text(content, encoding="utf-8")
@@ -284,13 +291,6 @@ class TestMarkerSelection(_MarkerTestCase):
     an image built by a builder that writes the marker but does not set the variable must still
     refuse what it was built without.
     """
-
-    def setUp(self) -> None:
-        super().setUp()
-        env_patch = patch.dict(os.environ)
-        env_patch.start()
-        self.addCleanup(env_patch.stop)
-        os.environ.pop(MCD_INTEGRATIONS_ENV_VAR, None)
 
     def _assert_refused(self, connection_type: str, integration: str) -> None:
         with self.assertRaises(IntegrationNotAvailableError) as raised:
