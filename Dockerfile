@@ -534,6 +534,21 @@ RUN dnf remove -y jq || true
 
 RUN dnf clean all && rm -rf /var/cache/yum
 
+# Offer the hybrid post-quantum group X25519MLKEM768 first in TLS 1.3, keeping the AL2023
+# DEFAULT crypto policy's classical groups as fallback. The policy's OpenSSL back-end is a
+# symlink into /usr/share/crypto-policies; replace it with a copy that differs only in its
+# Groups line (the image has no update-crypto-policies to apply a subpolicy). The build fails
+# if the Groups line is not the one expected, so a policy change gets looked at. Everything
+# linked against the system OpenSSL reads this policy, including Python's ssl module (so
+# urllib3, boto3 and requests). The opt-in TLS 1.0 policy (OPENSSL_CONF=/var/task/
+# openssl_tls1.cnf, see resources/lambda/openssl) has its own Groups line.
+RUN backend=/etc/crypto-policies/back-ends/opensslcnf.config \
+    && test "$(grep -c '^Groups = ' "$backend")" = 1 \
+    && grep -q '^Groups = \*X25519:' "$backend" \
+    && sed 's/^Groups = /Groups = *X25519MLKEM768:/' "$backend" > "$backend.pq" \
+    && mv -f "$backend.pq" "$backend" \
+    && grep -q '^Groups = \*X25519MLKEM768:\*X25519:' "$backend"
+
 COPY --chown=mcdagent:mcdagent apollo "${LAMBDA_TASK_ROOT}/apollo"
 COPY --chown=mcdagent:mcdagent resources/lambda/openssl ${LAMBDA_TASK_ROOT}
 # Custom build marker and selection, see the base stage, and the cloud marker (aws).

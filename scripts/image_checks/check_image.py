@@ -3,7 +3,7 @@
 
 Usage:
     python3 scripts/image_checks/check_image.py --target lambda --image apollo-check:lambda \\
-        [--expected-version 1.2.3,456] [--checks version,selection,imports,ldd,health]
+        [--expected-version 1.2.3,456] [--checks version,selection,imports,ldd,health,tls]
 
 Runs on the CI host (stdlib only, Python >= 3.11: it reads the lock with
 scripts/select_requirements.py, which needs tomllib) and drives ``docker``. Each check
@@ -223,6 +223,10 @@ class Target:
     # The cloud (manifest `[clouds]`) a custom image of this target is built for; None for
     # proxied, which takes it from the MCD_CLOUD build argument (read from its cloud marker).
     cloud: str | None = None
+    # Why the image cannot offer post-quantum key exchange (the tls check is skipped), or None.
+    no_post_quantum: str | None = None
+    # OPENSSL_CONF values customers may set, checked besides the image's default config.
+    openssl_confs: tuple[str, ...] = ()
 
 
 VENV_PYTHON = "/app/.venv/bin/python"
@@ -271,6 +275,8 @@ TARGETS: dict[str, Target] = {
         lambda_handler=True,
         package_manager="dnf",
         cloud="aws",
+        # The opt-in TLS 1.0 policy, see resources/lambda/openssl.
+        openssl_confs=("/var/task/openssl_tls1.cnf",),
     ),
     "azure": Target(
         python="python",
@@ -281,6 +287,10 @@ TARGETS: dict[str, Target] = {
         base_microsoft_odbc=("msodbcsql18",),
         base_microsoft_tools=("mssql-tools18",),
         cloud="azure",
+        no_post_quantum=(
+            "the Azure Functions Python base image (Ubuntu 24.04) links OpenSSL 3.0,"
+            " which has no ML-KEM"
+        ),
     ),
 }
 
@@ -294,7 +304,7 @@ def canonical_target(name: str) -> str:
     return TARGET_ALIASES.get(name, name)
 
 
-ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
+ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health", "tls")
 
 
 @dataclass
@@ -971,6 +981,43 @@ class Checker:
         if not problems:
             self.report.ok(
                 f"ldd: {result['scanned']} shared objects resolve ({result['tool']})"
+            )
+
+    def check_tls(self) -> None:
+        """The default SSL contexts complete a TLS 1.3 handshake with a server that accepts
+        only the hybrid post-quantum group X25519MLKEM768 (classical groups stay as fallback:
+        the image's policy only puts the hybrid group first)."""
+        if self.target.no_post_quantum:
+            print(f"  skip: tls ({self.target.no_post_quantum})")
+            return
+        confs = ["", *self.target.openssl_confs]
+        result, output = self.probe({"mode": "tls", "client_confs": confs}, timeout=300)
+        if result is None or "fatal" in result:
+            self.report.fail(
+                "tls check could not run", (result or {}).get("fatal") or tail(output)
+            )
+            return
+        if any(value == "ok" for value in result["control"].values()):
+            self.report.fail(
+                "tls check is not valid: a client limited to classical groups completed a"
+                " handshake with the X25519MLKEM768-only test server",
+                json.dumps(result["control"], indent=2),
+            )
+            return
+        failed = False
+        for conf, handshakes in result["clients"].items():
+            label = f"OPENSSL_CONF={conf}" if conf else "the default OpenSSL config"
+            for client, outcome in handshakes.items():
+                if outcome != "ok":
+                    failed = True
+                    self.report.fail(
+                        f"{client} with {label} fails the X25519MLKEM768-only handshake",
+                        f"{result['openssl']}: {outcome}",
+                    )
+        if not failed:
+            self.report.ok(
+                f"tls: X25519MLKEM768 handshake ok for {len(confs)} OpenSSL config(s)"
+                f" ({result['openssl']})"
             )
 
     def check_health(self) -> None:
