@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import ssl
 import sys
 import threading
 import urllib.error
@@ -1261,3 +1262,34 @@ def test_http_refuses_redirects_so_the_key_stays_home(method):
         other.shutdown()
     assert raised.value.status == 302
     assert seen == []
+
+
+def _certificate_failure() -> urllib.error.URLError:
+    # What urllib raises when Python has no CA certificates (python.org Python on macOS).
+    return urllib.error.URLError(
+        ssl.SSLCertVerificationError(1, "certificate verify failed: fake")
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [_certificate_failure(), ssl.SSLCertVerificationError(1, "fake")],
+)
+def test_certificate_failure_is_not_retried(fake, clock, error):
+    fake.add("GET", "/api/v2/deployments", error)
+    with pytest.raises(mc.CertificateError) as raised:
+        mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
+    assert isinstance(
+        raised.value, mc.BackendError
+    )  # callers that know BackendError only
+    assert "certificate" in str(raised.value)
+    assert len(fake.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_other_network_errors_are_still_retried(fake, clock):
+    fake.add("GET", "/api/v2/deployments", urllib.error.URLError("reset"))
+    with pytest.raises(mc.BackendError) as raised:
+        mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
+    assert not isinstance(raised.value, mc.CertificateError)
+    assert len(fake.calls) == 4

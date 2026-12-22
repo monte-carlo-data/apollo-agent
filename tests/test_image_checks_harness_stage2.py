@@ -8,9 +8,11 @@ import importlib.util
 import io
 import json
 import re
+import ssl
 import sys
 import tarfile
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -2462,3 +2464,62 @@ def test_a_listed_entry_skipped_fails_validate_credentials(api, docker, tmp_path
     assert "PASS=1" in out and "SKIP=1" in out
     assert code == 1
     assert "not validated" in err
+
+
+# -- certificate verification failures ------------------------------------------------------------
+
+
+def _certificate_failure(*args, **kwargs):
+    # What urllib raises when Python has no CA certificates (python.org Python on macOS).
+    raise urllib.error.URLError(
+        ssl.SSLCertVerificationError(1, "certificate verify failed: fake")
+    )
+
+
+def _says_how_to_fix_certificates(err):
+    assert "could not verify the TLS certificate" in err
+    assert "Install Certificates.command" in err
+    assert "SSL_CERT_FILE" in err
+    assert "after 3 retries" not in err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        lambda tmp_path: connections_args(
+            "--connection-id", CONN_SF, "--no-live-check"
+        ),
+        lambda tmp_path: agent_args(tmp_path, "--yes"),
+    ],
+    ids=["validate-connections", "test-agent"],
+)
+def test_certificate_failure_says_so_and_is_not_retried(
+    api, docker, tmp_path, monkeypatch, argv
+):
+    calls = []
+
+    def failing(*args, **kwargs):
+        calls.append(args)
+        _certificate_failure()
+
+    monkeypatch.setattr(mc, "http", failing)
+    monkeypatch.setattr(mc, "sleep", lambda seconds: pytest.fail("retried"))
+    code, _, err = run_harness(api, argv(tmp_path))
+    assert code == 1
+    _says_how_to_fix_certificates(err)
+    assert (
+        len(calls) == 1
+    )  # stops at the first call: every other one would fail the same
+
+
+def test_certificate_failure_during_a_validation_says_so(
+    api, docker, tmp_path, monkeypatch
+):
+    def failing(*args, **kwargs):
+        raise mc.CertificateError("TLS certificate verification failed")
+
+    monkeypatch.setattr(mc, "run_validation", failing)
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    _says_how_to_fix_certificates(err)
+    assert paths(api, "DELETE") == TEARDOWN_DELETES

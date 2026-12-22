@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import tomllib
@@ -90,6 +91,19 @@ class HttpError(Exception):
 
 class BackendError(Exception):
     """The API did not answer usably after the retries (rate limit, 5xx, network, deadline)."""
+
+
+class CertificateError(BackendError):
+    """Python could not verify the API's TLS certificate. Not retried: it fails the same way
+    every time until the local CA certificates are fixed."""
+
+
+def is_certificate_error(error: BaseException) -> bool:
+    """A TLS certificate verification failure, raw or wrapped in a urllib URLError."""
+    reason = getattr(error, "reason", None)
+    return isinstance(error, ssl.SSLCertVerificationError) or isinstance(
+        reason, ssl.SSLCertVerificationError
+    )
 
 
 @dataclass
@@ -191,11 +205,14 @@ def request_with_retry(
     timeout: float = REQUEST_TIMEOUT,
 ) -> Response:
     """Retry 429/5xx/network errors RETRIES times (honoring Retry-After), then raise
-    BackendError. Other HTTP errors raise HttpError at once."""
+    BackendError. Other HTTP errors raise HttpError at once, a certificate verification
+    failure CertificateError."""
     for attempt in range(RETRIES + 1):
         try:
             return http(method, url, headers, body, timeout)
         except Exception as error:  # noqa: BLE001 - classified right below
+            if is_certificate_error(error):
+                raise CertificateError("TLS certificate verification failed") from None
             if not is_transient(error):
                 raise
             if attempt == RETRIES:

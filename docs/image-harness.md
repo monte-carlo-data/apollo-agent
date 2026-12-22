@@ -672,6 +672,13 @@ read-only pre-check stopped the run before anything was created; 130 interrupted
   A validation that fails for network reasons says nothing about the image.
 - **One agent per deployment**, which is why `test-agent` always creates its own deployment
   and never touches yours.
+- **CA certificates for Python.** The harness calls Monte Carlo over HTTPS with the Python
+  that runs it, which must be able to verify the API's certificate. Python from python.org on
+  macOS ships without CA certificates until you run `Install Certificates.command` in its
+  folder under `/Applications` (for example `/Applications/Python 3.12/`). Without them, the
+  first call fails certificate verification: the harness says so, stops, and is not retried.
+  Run that command, or set `SSL_CERT_FILE` to a CA bundle file (behind a TLS-inspecting proxy,
+  one that includes the proxy's CA), or use another Python such as Homebrew's.
 
 What a PASS proves: Monte Carlo's connection validations for those credentials succeeded
 through an agent running the image, the same path production uses. What it does not prove:

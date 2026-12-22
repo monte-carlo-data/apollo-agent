@@ -138,6 +138,20 @@ class SetupError(Exception):
     """Monte Carlo or Docker refused a step of the test agent's setup (exit 1)."""
 
 
+class CertificateError(SetupError):
+    """Python could not verify Monte Carlo's TLS certificate: every call would fail the same
+    way, so the run stops at the first one (exit 1)."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            f"{what}: Python could not verify the TLS certificate of Monte Carlo's API, usually"
+            " because this Python has no CA certificates. Python from python.org on macOS"
+            ' ships without them: run "Install Certificates.command" in its folder under'
+            " /Applications. Otherwise set SSL_CERT_FILE to a CA bundle file (behind a"
+            " TLS-inspecting proxy, one that includes the proxy's CA), then run again"
+        )
+
+
 # What redaction leaves alone: outcomes, the test's name and the ids the harness itself knows
 # (the ones it created or was given) are its own facts, and a short secret must not turn them
 # into something the user cannot act on. Any other id-shaped text is redacted as usual.
@@ -342,9 +356,13 @@ class Client:
             raise ApiError(
                 what, error.status, error.code, retry_after=error.retry_after
             ) from None
+        except mc.CertificateError:
+            raise CertificateError(what) from None
         except mc.BackendError as error:
             raise ApiError(what, None, reason=f" ({error})") from None
         except (urllib.error.URLError, OSError) as error:
+            if mc.is_certificate_error(error):
+                raise CertificateError(what) from None
             cause = getattr(error, "reason", error)
             raise ApiError(what, None, reason=f" ({type(cause).__name__})") from None
         except http.client.HTTPException as error:
@@ -774,6 +792,8 @@ def run_one(
 ) -> Outcome:
     try:
         run = mc.run_validation(api, "", mc.now() + timeout, path, payload)
+    except mc.CertificateError:
+        raise CertificateError(f"validate {name}") from None
     except mc.BackendError as error:
         return classify(name, kind, None, f"backend: {error}", expect_refused)
     except mc.HttpError as error:
