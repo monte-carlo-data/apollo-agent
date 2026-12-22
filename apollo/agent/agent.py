@@ -637,7 +637,8 @@ class Agent:
            check would run without exercising the secret fetch.
         2. **Integration check** — a custom image built without the
            connection type's integration refuses it (``IntegrationNotAvailableError``,
-           HTTP 400) before reading the secret, as ``execute_operation`` does.
+           HTTP 400) before reading the secret, with the error ``execute_operation``
+           returns for it.
         3. **Fetch + decode** — exercise the same ``CredentialsFactory``
            path ``execute_operation`` uses. Failures (permission denied,
            secret not found, JSON parse, KMS decrypt, env var missing,
