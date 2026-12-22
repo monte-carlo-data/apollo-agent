@@ -1264,27 +1264,43 @@ def test_http_refuses_redirects_so_the_key_stays_home(method):
     assert seen == []
 
 
-def _certificate_failure() -> urllib.error.URLError:
-    # What urllib raises when Python has no CA certificates (python.org Python on macOS).
-    return urllib.error.URLError(
-        ssl.SSLCertVerificationError(1, "certificate verify failed: fake")
+def _verification_error(reason: str) -> ssl.SSLCertVerificationError:
+    error = ssl.SSLCertVerificationError(1, f"certificate verify failed: {reason}")
+    error.verify_message = reason  # set by the ssl module on a real failure
+    return error
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["URLError", "raw"])
+def test_certificate_failure_is_not_retried(fake, clock, wrapped):
+    error = _verification_error("unable to get local issuer certificate")
+    fake.add(
+        "GET",
+        "/api/v2/deployments",
+        urllib.error.URLError(error) if wrapped else error,
     )
-
-
-@pytest.mark.parametrize(
-    "error",
-    [_certificate_failure(), ssl.SSLCertVerificationError(1, "fake")],
-)
-def test_certificate_failure_is_not_retried(fake, clock, error):
-    fake.add("GET", "/api/v2/deployments", error)
     with pytest.raises(mc.CertificateError) as raised:
         mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
     assert isinstance(
         raised.value, mc.BackendError
     )  # callers that know BackendError only
-    assert "certificate" in str(raised.value)
+    assert str(raised.value) == (
+        "TLS certificate verification failed (unable to get local issuer certificate)"
+    )
+    assert raised.value.reason == "unable to get local issuer certificate"
     assert len(fake.calls) == 1
     assert clock.sleeps == []
+
+
+def test_certificate_failure_without_a_reason(fake, clock):
+    fake.add(
+        "GET",
+        "/api/v2/deployments",
+        urllib.error.URLError(ssl.SSLCertVerificationError(1, "fake")),
+    )
+    with pytest.raises(mc.CertificateError) as raised:
+        mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
+    assert str(raised.value) == "TLS certificate verification failed"
+    assert raised.value.reason == ""
 
 
 def test_other_network_errors_are_still_retried(fake, clock):

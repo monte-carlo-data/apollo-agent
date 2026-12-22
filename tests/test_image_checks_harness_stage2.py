@@ -2468,18 +2468,21 @@ def test_a_listed_entry_skipped_fails_validate_credentials(api, docker, tmp_path
 
 # -- certificate verification failures ------------------------------------------------------------
 
-
-def _certificate_failure(*args, **kwargs):
-    # What urllib raises when Python has no CA certificates (python.org Python on macOS).
-    raise urllib.error.URLError(
-        ssl.SSLCertVerificationError(1, "certificate verify failed: fake")
-    )
+NO_CA = "unable to get local issuer certificate"
 
 
-def _says_how_to_fix_certificates(err):
+def _verification_error(reason: str = NO_CA) -> ssl.SSLCertVerificationError:
+    error = ssl.SSLCertVerificationError(1, f"certificate verify failed: {reason}")
+    error.verify_message = reason  # set by the ssl module on a real failure
+    return error
+
+
+def _says_how_to_fix_certificates(err, reason=NO_CA):
     assert "could not verify the TLS certificate" in err
+    assert f"({reason})" in err
     assert "Install Certificates.command" in err
     assert "SSL_CERT_FILE" in err
+    assert "--api-url" in err and "clock" in err
     assert "after 3 retries" not in err
 
 
@@ -2500,11 +2503,12 @@ def test_certificate_failure_says_so_and_is_not_retried(
 
     def failing(*args, **kwargs):
         calls.append(args)
-        _certificate_failure()
+        raise urllib.error.URLError(_verification_error())
 
     monkeypatch.setattr(mc, "http", failing)
     monkeypatch.setattr(mc, "sleep", lambda seconds: pytest.fail("retried"))
     code, _, err = run_harness(api, argv(tmp_path))
+    # Exit 1, as documented: the error can also come after something was created.
     assert code == 1
     _says_how_to_fix_certificates(err)
     assert (
@@ -2512,11 +2516,50 @@ def test_certificate_failure_says_so_and_is_not_retried(
     )  # stops at the first call: every other one would fail the same
 
 
+def test_certificate_failure_names_its_reason(api, docker, tmp_path, monkeypatch):
+    # Not every verification failure is a missing CA bundle: the reason is shown as is.
+    reason = "Hostname mismatch, certificate is not valid for 'api.example.test'."
+
+    def failing(*args, **kwargs):
+        raise urllib.error.URLError(_verification_error(reason))
+
+    monkeypatch.setattr(mc, "http", failing)
+    code, _, err = run_harness(
+        api, connections_args("--connection-id", CONN_SF, "--no-live-check")
+    )
+    assert code == 1
+    _says_how_to_fix_certificates(err, reason)
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["URLError", "raw"])
+def test_certificate_failure_on_a_create_says_so(
+    api, docker, tmp_path, monkeypatch, wrapped
+):
+    # The creates are sent once, without mc_check's retries (Client._call, retry=False).
+    real_http = mc.http
+    creates = []
+
+    def http(method, url, *args, **kwargs):
+        if method == "POST" and url.endswith("/api/v2/deployments"):
+            creates.append(url)
+            error = _verification_error()
+            raise urllib.error.URLError(error) if wrapped else error
+        return real_http(method, url, *args, **kwargs)
+
+    monkeypatch.setattr(mc, "http", http)
+    monkeypatch.setattr(mc, "sleep", lambda seconds: None)  # the harness's own waits
+    code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 1
+    _says_how_to_fix_certificates(err)
+    assert len(creates) == 1  # not retried
+    assert "create deployment:" in err
+
+
 def test_certificate_failure_during_a_validation_says_so(
     api, docker, tmp_path, monkeypatch
 ):
     def failing(*args, **kwargs):
-        raise mc.CertificateError("TLS certificate verification failed")
+        raise mc.CertificateError(NO_CA)
 
     monkeypatch.setattr(mc, "run_validation", failing)
     code, _, err = run_harness(api, agent_args(tmp_path, "--yes"))

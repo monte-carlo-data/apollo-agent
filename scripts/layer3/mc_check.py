@@ -95,15 +95,32 @@ class BackendError(Exception):
 
 class CertificateError(BackendError):
     """Python could not verify the API's TLS certificate. Not retried: it fails the same way
-    every time until the local CA certificates are fixed."""
+    every time until the cause is fixed. ``reason`` is OpenSSL's, possibly empty."""
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(
+            "TLS certificate verification failed" + (f" ({reason})" if reason else "")
+        )
+        self.reason = reason
+
+
+def _verification_error(error: BaseException) -> ssl.SSLCertVerificationError | None:
+    for candidate in (error, getattr(error, "reason", None)):
+        if isinstance(candidate, ssl.SSLCertVerificationError):
+            return candidate
+    return None
 
 
 def is_certificate_error(error: BaseException) -> bool:
     """A TLS certificate verification failure, raw or wrapped in a urllib URLError."""
-    reason = getattr(error, "reason", None)
-    return isinstance(error, ssl.SSLCertVerificationError) or isinstance(
-        reason, ssl.SSLCertVerificationError
-    )
+    return _verification_error(error) is not None
+
+
+def certificate_error(error: BaseException) -> CertificateError:
+    """The CertificateError for a verification failure, with OpenSSL's reason (a missing
+    issuer certificate, a hostname mismatch, an expired certificate, ...)."""
+    found = _verification_error(error)
+    return CertificateError(str(getattr(found, "verify_message", None) or ""))
 
 
 @dataclass
@@ -212,7 +229,7 @@ def request_with_retry(
             return http(method, url, headers, body, timeout)
         except Exception as error:  # noqa: BLE001 - classified right below
             if is_certificate_error(error):
-                raise CertificateError("TLS certificate verification failed") from None
+                raise certificate_error(error) from None
             if not is_transient(error):
                 raise
             if attempt == RETRIES:
