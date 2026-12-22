@@ -346,7 +346,8 @@ class Publisher:
             for table, partition, keys, append in self.changes:
                 files = manifest["tables"].setdefault(table, {"files": {}})["files"]
                 if append:
-                    files.setdefault(partition, []).extend(keys)
+                    current = files.setdefault(partition, [])
+                    current.extend(key for key in keys if key not in current)
                     continue
                 replaced += [
                     key for key in files.get(partition, []) if key not in (keys or [])
@@ -468,6 +469,8 @@ class TraceStoreClient:
 
         def work(session: Session, stats: Dict[str, Any]) -> Dict[str, Any]:
             con = session.con
+            if "span_rows" in session.manifest["tables"]:
+                return _read_conversation_by_run(session, stats, conversation_id)
             started = time.perf_counter()
             turns = _rows(
                 con.execute(
@@ -553,9 +556,13 @@ class TraceStoreClient:
         source_where: str,
         replace: bool = False,
         sort: bool = True,
+        extract: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Write one run's new span rows as a new raw file. Existing files are not touched.
+
+        With `extract`, the run's small span rows and its text are also written, each as one new
+        file, so that `rebuild` never has to read the raw text.
 
         In production the rows come from the hourly read of Snowflake. Here they come from a slice
         of a simulated store's file, read on a separate connection because it is outside the store.
@@ -598,6 +605,10 @@ class TraceStoreClient:
             source.close()
             publisher = Publisher(session)
             publisher.set_files("raw", f"day={day}", [key], append=not replace)
+            if extract:
+                started = time.perf_counter()
+                _extract_run(session, publisher, key, day, run, replace)
+                stats["extract_ms"] = round((time.perf_counter() - started) * 1000, 1)
             publisher.publish()
             return {"rows": rows, "file": key}
 
@@ -681,6 +692,8 @@ class TraceStoreClient:
         def work(session: Session, stats: Dict[str, Any]) -> Dict[str, Any]:
             con = session.con
             publisher = Publisher(session)
+            if publisher.files("span_rows", f"day={day}"):
+                return _rebuild_from_span_rows(session, publisher, stats, day)
             files = list(publisher.files("raw", f"day={day}"))
             suffix = uuid.uuid4().hex[:8]
             out: Dict[str, int] = {}
@@ -862,6 +875,235 @@ class TraceStoreClient:
             return {"files_deleted": publisher.publish()}
 
         return self._run("drop_partitions", store_uri, work, kwargs)
+
+
+_ANCHOR = "span_name = 'AgentV2RequestResponseInfo'"
+_ANCHOR_KEYS = [
+    f"{SNOW}object.version.name",
+    "ai.observability.record_root.input",
+    "ai.observability.record_root.output",
+]
+_THINKING_KEYS = [
+    f"{SNOW}agent.planning.thinking_response",
+    f"{SNOW}agent.planning.query",
+]
+_TOOL_INPUT = "coalesce(i[1], i[2], i[3], i[4])"
+_TOOL_OUTPUT = "coalesce(o[1], o[2], o[3])"
+
+
+def _extract_run(
+    session: Session,
+    publisher: Publisher,
+    raw_key: str,
+    day: str,
+    run: str,
+    replace: bool,
+) -> None:
+    """From one run's raw file, write the run's small span rows and its text, one file each.
+
+    Only this run's rows are in hand, so the work is small whatever the day's size. The text
+    files are final: nothing rewrites them. A span that two runs both read is in both runs' text
+    files, and the tables that `rebuild` writes say which run's copy to read.
+    """
+    con = session.con
+    source = f"read_parquet('{session.uri}/{raw_key}')"
+
+    def write(table: str, select: str, row_group: int) -> None:
+        key = f"hourly/{table}/day={day}/run={run}/part.parquet"
+        con.execute(
+            f"COPY ({select}) TO '{session.storage.target(key)}'"
+            f" (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {row_group})"
+        )
+        publisher.set_files(table, f"day={day}", [key], append=not replace)
+
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE run_turns AS SELECT trace_id, span_id, start_time,"
+        f" json_extract_string(span_attributes, {_paths(_ANCHOR_KEYS)}) AS a FROM {source} WHERE {_ANCHOR}"
+    )
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE run_tools AS SELECT trace_id, span_id, start_time,"
+        f" {_TOOL_INPUT} AS input, {_TOOL_OUTPUT} AS output FROM (SELECT trace_id, span_id, start_time,"
+        f" json_extract_string(span_attributes, {_paths(_TOOL_INPUT_KEYS)}) AS i,"
+        f" json_extract_string(span_attributes, {_paths(_TOOL_OUTPUT_KEYS)}) AS o FROM {source} WHERE is_tool_call)"
+    )
+    write(
+        "span_rows",
+        f"SELECT r.*, t.a[1] AS agent_version, length(c.input) AS tool_input_chars,"
+        f" length(c.output) AS tool_output_chars, md5(c.input) AS tool_input_hash"
+        f" FROM (SELECT {NARROW_RAW_COLUMNS} FROM {source}) r"
+        " LEFT JOIN run_turns t ON t.trace_id = r.trace_id AND t.span_id = r.span_id AND r.span_name = 'AgentV2RequestResponseInfo'"
+        " LEFT JOIN run_tools c ON c.trace_id = r.trace_id AND c.span_id = r.span_id AND r.is_tool_call"
+        " ORDER BY r.start_time, r.trace_id",
+        NARROW_ROW_GROUP,
+    )
+    write(
+        "turn_text",
+        "SELECT trace_id, start_time, a[2] AS user_input, a[3] AS agent_response FROM run_turns ORDER BY start_time, trace_id",
+        TEXT_ROW_GROUP,
+    )
+    write(
+        "tool_call_text",
+        "SELECT trace_id, span_id, start_time, input, output FROM run_tools ORDER BY start_time, trace_id",
+        TEXT_ROW_GROUP,
+    )
+    write(
+        "step_messages",
+        _step_messages_select(f"{source} WHERE is_llm_call"),
+        TEXT_ROW_GROUP,
+    )
+    con.execute("DROP TABLE run_turns; DROP TABLE run_tools")
+
+
+def _step_messages_select(llm_spans: str) -> str:
+    """A model step's prompts replay the whole conversation, so only its completions and its
+    thinking text are kept."""
+    return (
+        "SELECT trace_id, span_id, start_time, m.position, m.role, m.message AS content FROM (SELECT trace_id, span_id, start_time,"
+        " unnest(list_concat(completions, [{'message': t[1], 'position': 100::USMALLINT, 'role': 'thinking', 'tool_calls': NULL},"
+        " {'message': t[2], 'position': 101::USMALLINT, 'role': 'query', 'tool_calls': NULL}])) AS m"
+        f" FROM (SELECT trace_id, span_id, start_time, completions, json_extract_string(span_attributes, {_paths(_THINKING_KEYS)}) AS t"
+        f" FROM {llm_spans}))"
+        " WHERE m.message IS NOT NULL"
+    )
+
+
+def _rebuild_from_span_rows(
+    session: Session, publisher: Publisher, stats: Dict[str, Any], day: str
+) -> Dict[str, Any]:
+    """Build the day's turns, steps and tool calls from the runs' small span rows. No text is read."""
+    con = session.con
+    files = [
+        f"{session.uri}/{key}" for key in publisher.files("span_rows", f"day={day}")
+    ]
+    suffix = uuid.uuid4().hex[:8]
+    out: Dict[str, int] = {}
+    started = time.perf_counter()
+    # A span that two runs both read is kept once, from the later run.
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE day_spans AS SELECT * EXCLUDE (day) FROM"
+        f" read_parquet({_sql_list(files)}, hive_partitioning = true)"
+        " QUALIFY row_number() OVER (PARTITION BY trace_id, span_id, span_name ORDER BY ingested_at DESC, run DESC) = 1"
+    )
+    stats["narrow_read_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+    def write(table: str, select: str) -> None:
+        started = time.perf_counter()
+        key = f"export/{table}/day={day}/part-{suffix}.parquet"
+        out[table] = con.execute(
+            f"COPY ({select}) TO '{session.storage.target(key)}'"
+            f" (FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {NARROW_ROW_GROUP})"
+        ).fetchall()[0][0]
+        publisher.set_files(table, f"day={day}", [key])
+        stats[f"{table}_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+    write(
+        "turns",
+        "SELECT t.conversation_id, t.trace_id, t.start_time, epoch(t.end_time - t.start_time) AS duration_seconds,"
+        " t.agent_version, r.tokens, r.errors_count, r.spans, now() AS exported_at, t.run"
+        f" FROM (SELECT * FROM day_spans WHERE {_ANCHOR}) t LEFT JOIN (SELECT trace_id, sum(total_tokens) AS tokens,"
+        " count(*) FILTER (status_code = 2) AS errors_count, count(*) AS spans FROM day_spans GROUP BY 1) r USING (trace_id)"
+        " ORDER BY t.start_time, t.conversation_id",
+    )
+    write(
+        "steps",
+        "SELECT trace_id, span_id, parent_span_id, span_name, start_time, end_time, prompt_tokens, completion_tokens,"
+        " total_tokens, cache_read_tokens, model, status_code, run FROM day_spans WHERE is_llm_call ORDER BY start_time, trace_id",
+    )
+    write(
+        "tool_calls",
+        "SELECT trace_id, span_id, parent_span_id, span_name AS name, start_time, end_time, status_code,"
+        " tool_input_chars AS input_chars, tool_output_chars AS output_chars, tool_input_hash AS input_hash, run"
+        " FROM day_spans WHERE is_tool_call ORDER BY start_time, trace_id",
+    )
+    con.execute("DROP TABLE day_spans")
+    publisher.publish()
+    return {"rows": out, "run_files": len(files)}
+
+
+def _read_conversation_by_run(
+    session: Session, stats: Dict[str, Any], conversation_id: str
+) -> Dict[str, Any]:
+    """One conversation from a store whose text is in one file per run.
+
+    The turns, steps and tool calls are read first. Each row names the run that holds its text,
+    so only those runs' text files are opened.
+    """
+    con = session.con
+    started = time.perf_counter()
+    turns = _rows(
+        con.execute(
+            "SELECT * FROM turns WHERE conversation_id = ? ORDER BY start_time",
+            [conversation_id],
+        )
+    )
+    if not turns["rows"]:
+        return {"turns": turns, "steps": None, "tool_calls": None}
+    names = turns["columns"]
+    day, trace, start, seconds = (
+        names.index(c) for c in ("day", "trace_id", "start_time", "duration_seconds")
+    )
+    days = _sql_list(sorted({str(row[day]) for row in turns["rows"]}))[1:-1]
+    traces = _sql_list([row[trace] for row in turns["rows"]])[1:-1]
+    low = min(row[start] for row in turns["rows"])
+    high = max(row[start] for row in turns["rows"])
+    high_seconds = int(max(row[seconds] or 0 for row in turns["rows"]) + 60)
+    where = (
+        f" WHERE s.day IN ({days})"
+        f" AND s.start_time BETWEEN TIMESTAMPTZ '{low}' AND TIMESTAMPTZ '{high}' + INTERVAL {high_seconds} SECOND"
+        f" AND s.trace_id IN ({traces})"
+    )
+    steps = _rows(con.execute(f"SELECT s.* FROM steps s{where} ORDER BY s.start_time"))
+    calls = _rows(
+        con.execute(f"SELECT s.* FROM tool_calls s{where} ORDER BY s.start_time")
+    )
+    stats["narrow_ms"] = round((time.perf_counter() - started) * 1000, 1)
+
+    def add_text(
+        part: Dict[str, Any], key: str, select: str, added: List[str], tail: str = ""
+    ) -> None:
+        columns = part["columns"]
+        position, run = columns.index(key), columns.index("run")
+        runs = ", ".join(sorted({repr(row[run]) for row in part["rows"]}))
+        found = {}
+        if runs:
+            for row in con.execute(
+                f"{select}{where} AND s.run IN ({runs}){tail}"
+            ).fetchall():
+                found[(row[0], row[1])] = list(row[2:])
+        part["columns"] = columns + added
+        for row in part["rows"]:
+            row.extend(found.get((row[position], row[run]), [None] * len(added)))
+
+    started = time.perf_counter()
+    add_text(
+        turns,
+        "trace_id",
+        "SELECT s.trace_id, s.run, s.user_input, s.agent_response FROM turn_text s",
+        ["user_input", "agent_response"],
+    )
+    stats["turns_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    started = time.perf_counter()
+    add_text(
+        steps,
+        "span_id",
+        "SELECT span_id, run, messages FROM (SELECT s.span_id, s.run,"
+        " list({'position': s.position, 'role': s.role, 'content': s.content} ORDER BY s.position) AS messages"
+        " FROM step_messages s",
+        ["messages"],
+        " GROUP BY ALL)",
+    )
+    stats["steps_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    started = time.perf_counter()
+    add_text(
+        calls,
+        "span_id",
+        "SELECT s.span_id, s.run, s.input, s.output FROM tool_call_text s",
+        ["input", "output"],
+    )
+    stats["tool_calls_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return _deliver(
+        session, stats, {"turns": turns, "steps": steps, "tool_calls": calls}
+    )
 
 
 def _latest_spans(
