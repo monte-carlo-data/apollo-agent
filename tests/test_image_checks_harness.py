@@ -2,6 +2,7 @@
 the end-to-end tests run it against tests/fake_docker_harness.py in place of the docker CLI.
 """
 
+import importlib.machinery
 import importlib.util
 import base64
 import io
@@ -278,9 +279,9 @@ def test_credentials_never_reach_output_json_or_files(tmp_path):
     proc, calls = run_harness(
         work,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "postgres",
         "--connections",
@@ -356,9 +357,9 @@ def test_static_checks_pass_without_network(tmp_path):
     proc, calls = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--json",
         "r.json",
     )
@@ -373,9 +374,9 @@ def test_wrong_expected_selection_fails(tmp_path):
     proc, _ = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "mysql",
     )
@@ -386,7 +387,7 @@ def test_wrong_expected_selection_fails(tmp_path):
 def test_config_error_exits_2_before_docker(tmp_path):
     write_connections(tmp_path / "c.json", [pg_entry({"$env": "NOT_SET_ANYWHERE"})])
     proc, calls = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", "--connections", "c.json"
+        tmp_path, "--image", "x", "--target", "proxied", "--connections", "c.json"
     )
     assert proc.returncode == 2
     assert "NOT_SET_ANYWHERE" in proc.stderr
@@ -419,7 +420,7 @@ def test_binary_file_value_is_a_config_error(tmp_path):
 
 def test_image_for_another_platform_is_refused_before_running_it(tmp_path):
     proc, calls = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", platform="linux/arm64"
+        tmp_path, "--image", "x", "--target", "proxied", platform="linux/arm64"
     )
     assert proc.returncode == 2
     assert "is linux/arm64; agent images must be built for linux/amd64" in proc.stderr
@@ -432,7 +433,7 @@ def test_agent_that_cannot_start_still_reports_and_writes_json(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--json",
         "r.json",
         mode="start-fails",
@@ -448,7 +449,7 @@ def test_agent_that_cannot_start_still_reports_and_writes_json(tmp_path):
 
 def test_health_without_the_agents_fields_fails(tmp_path):
     proc, _ = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", mode="health-empty"
+        tmp_path, "--image", "x", "--target", "proxied", mode="health-empty"
     )
     assert proc.returncode == 1
     assert "FAIL  agent.health: the health response is not the agent's" in proc.stdout
@@ -456,7 +457,7 @@ def test_health_without_the_agents_fields_fails(tmp_path):
 
 def test_left_out_type_that_is_served_fails_refusal(tmp_path):
     proc, _ = run_harness(
-        tmp_path, "--image", "x", "--target", "generic", mode="refusal-succeeds"
+        tmp_path, "--image", "x", "--target", "proxied", mode="refusal-succeeds"
     )
     assert proc.returncode == 1
     assert (
@@ -472,7 +473,7 @@ def test_host_network_is_refused(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         "c.json",
         "--network",
@@ -535,7 +536,7 @@ def test_redaction_keeps_response_keys_and_unique_ids(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--json",
@@ -584,9 +585,9 @@ def test_selection_mismatch_names_missing_and_extra(tmp_path):
     proc, _ = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "mysql",
         "--skip-image-checks",
@@ -599,9 +600,9 @@ def test_unknown_expected_integration_is_named_with_the_known_list(tmp_path):
     proc, _ = run_harness(
         tmp_path,
         "--image",
-        "my-agent:generic",
+        "my-agent:proxied",
         "--target",
-        "generic",
+        "proxied",
         "--integrations",
         "postgres,oracel",
         "--skip-image-checks",
@@ -615,11 +616,24 @@ def test_unknown_expected_integration_is_named_with_the_known_list(tmp_path):
 
 def test_refusal_is_checked_once_per_left_out_integration(tmp_path):
     proc, _ = run_harness(
-        tmp_path, "--image", "my-agent:generic", "--target", "generic"
+        tmp_path, "--image", "my-agent:proxied", "--target", "proxied"
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     line = next(l for l in proc.stdout.splitlines() if "agent.refusal" in l)
     assert "mysql" in line and "oracle" in line
+
+
+def test_target_aliases_match_check_image():
+    assert harness.TARGET_ALIASES == harness.load_check_image().TARGET_ALIASES
+
+
+def test_generic_target_is_checked_as_proxied(tmp_path):
+    # `generic` is the proxied target's old name: still accepted, and checked as proxied.
+    proc, _ = run_harness(
+        tmp_path, "--image", "my-agent:proxied", "--target", "generic"
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "(proxied target)" in proc.stdout
 
 
 def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
@@ -643,7 +657,7 @@ def test_lazy_clients_are_verified_or_warned_never_passed_unverified(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--skip-image-checks",
@@ -767,7 +781,7 @@ def test_default_mode_prints_no_agent_text_for_a_hostile_agent(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--json",
@@ -820,7 +834,7 @@ def test_agent_errors_are_shown_only_on_request_and_only_on_stderr(tmp_path):
     connections = write_connections(
         tmp_path / "c.json", [pg_entry({"$env": "PG_PASSWORD"})]
     )
-    args = ["--image", "x", "--target", "generic", "--connections", str(connections)]
+    args = ["--image", "x", "--target", "proxied", "--connections", str(connections)]
     proc, _ = run_harness(work, *args, "--json", "r.json", "--show-agent-errors")
     assert "connection failed: password" in proc.stderr  # the agent's words, redacted
     assert "redaction is best-effort" in proc.stderr
@@ -875,7 +889,7 @@ def test_opt_in_agent_text_goes_to_stderr_redacted_best_effort(tmp_path):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--connections",
         str(connections),
         "--json",
@@ -907,7 +921,7 @@ def _run_one(tmp_path, entries, mode, *extra, env=None):
         "--image",
         "x",
         "--target",
-        "generic",
+        "proxied",
         "--skip-image-checks",
         "--connections",
         str(connections),
@@ -1103,7 +1117,7 @@ def test_old_python_gets_one_clear_line_before_any_check(monkeypatch):
     stdout, stderr = io.StringIO(), io.StringIO()
     monkeypatch.setattr(sys, "version_info", (3, 9, 6, "final", 0))
     code = harness.main(
-        ["--image", "x", "--target", "generic"], stdout=stdout, stderr=stderr
+        ["--image", "x", "--target", "proxied"], stdout=stdout, stderr=stderr
     )
     assert code == 2
     assert stdout.getvalue() == ""
@@ -1226,3 +1240,243 @@ def test_ok_true_passes(tmp_path):
     proc, data = _health_run(tmp_path, result={"ok": True})
     [conn] = [c for c in data["checks"] if c["kind"] == "connection"]
     assert conn["status"] == "pass", proc.stdout
+
+
+# -- the egress (Generic) agent image ----------------------------------------------------------
+
+IN_CONTAINER = ROOT / "scripts" / "harness" / "in_container.py"
+
+
+def _egress_run(tmp_path: Path, *args: str, mode: str = "egress"):
+    proc, calls = run_harness(
+        tmp_path,
+        "--image",
+        "my-agent:egress",
+        "--target",
+        "egress",
+        "--json",
+        "r.json",
+        *args,
+        mode=mode,
+    )
+    data = json.loads((tmp_path / "r.json").read_text())
+    return proc, calls, {c["id"]: c for c in data["checks"]}
+
+
+def test_egress_image_runs_every_check_with_its_own_layout(tmp_path):
+    connections = write_connections(
+        tmp_path.parent / f"{tmp_path.name}-c.json", [pg_entry({"$env": "PG_PASSWORD"})]
+    )
+    proc, calls, checks = _egress_run(
+        tmp_path, "--integrations", "postgres", "--connections", str(connections)
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr  # the fake agent rejects it
+    for check_id in ("image.selection", "image.imports", "image.ldd", "image.health"):
+        assert checks[check_id]["status"] == "pass", proc.stdout
+    assert checks["agent.health"]["status"] == "pass"
+    # read from health's "parameters": the egress service has no MCD_INTEGRATIONS in "env"
+    assert checks["agent.selection"]["status"] == "pass", proc.stdout
+    assert checks["agent.selection"]["integrations"] == ["postgres"]
+    assert checks["agent.refusal"]["status"] == "pass"
+    assert checks["connection.orders"]["status"] == "fail"
+    assert SECRET not in proc.stdout + proc.stderr
+
+    package_root = "/app/.venv/lib/python3.13/site-packages"
+    layout = next(c for c in calls if c[-1] == "layout")
+    assert layout[layout.index("--network") + 1] == "none"
+    assert layout[layout.index("--entrypoint") + 1] == harness.EGRESS_PYTHON
+    # check_image.py's probes read the marker from the installed package, with the selection
+    # the egress entry point takes from it at start-up
+    probes = [c for c in calls if c[0] == "run" and "-d" not in c and c[-1] != "layout"]
+    assert probes
+    for probe in probes:
+        assert probe[probe.index("-w") + 1] == package_root
+        assert "PYTHONPATH=/app" in probe
+        assert "MCD_INTEGRATIONS=postgres" in probe
+    # the image's own command answers health: nothing follows the image name
+    health = next(c for c in calls if c[0] == "run" and "-d" in c and c[-1] != "serve")
+    assert health[-1] == "my-agent:egress"
+    serve = next(c for c in calls if c[-1] == "serve")
+    assert f"{harness.AGENT_ENV}=egress" in serve
+    assert serve[serve.index("-w") + 1] == "/app"
+    assert serve[serve.index("--entrypoint") + 1] == harness.EGRESS_PYTHON
+
+
+def test_egress_selection_mismatch_fails(tmp_path):
+    proc, _, checks = _egress_run(tmp_path, "--integrations", "mysql")
+    assert proc.returncode == 1
+    assert checks["agent.selection"]["status"] == "fail"
+    assert "expected MCD_INTEGRATIONS=mysql, the image serves postgres" in proc.stdout
+
+
+def test_egress_image_without_the_agent_package_fails_image_checks_only(tmp_path):
+    proc, calls, checks = _egress_run(tmp_path, mode="egress-no-package")
+    assert proc.returncode == 1
+    assert checks["image"]["status"] == "fail"
+    assert "could not find the agent package" in checks["image"]["summary"]
+    assert "is it an egress agent image?" in checks["image"]["summary"]
+    assert not any(k.startswith("image.") for k in checks)
+    assert checks["agent.health"]["status"] == "pass"  # the agent checks still run
+
+
+def test_egress_image_before_the_harness_entry_point_fails_only_the_agent_checks(
+    tmp_path,
+):
+    """An egress image older than hermes.agent.harness still passes the import check (its
+    drivers import); agent.health names the version the harness needs, once."""
+    proc, calls, checks = _egress_run(tmp_path, mode="egress-old")
+    assert proc.returncode == 1
+    for check_id in ("image.selection", "image.imports", "image.ldd", "image.health"):
+        assert checks[check_id]["status"] == "pass", proc.stdout
+    assert checks["agent.health"]["status"] == "fail"
+    assert "not supported by the harness" in checks["agent.health"]["summary"]
+
+
+def test_skip_image_checks_skips_the_egress_layout_probe(tmp_path):
+    proc, calls, checks = _egress_run(tmp_path, "--skip-image-checks")
+    assert proc.returncode == 0, proc.stdout
+    assert checks["image"]["status"] == "skip"
+    assert not any(c[-1] == "layout" for c in calls)
+
+
+def test_egress_image_checked_as_another_target_says_to_use_egress(tmp_path):
+    proc, _ = run_harness(
+        tmp_path,
+        "--image",
+        "x",
+        "--target",
+        "proxied",
+        "--skip-image-checks",
+        mode="no-entry-point",
+    )
+    assert proc.returncode == 1
+    assert "check it with --target egress" in proc.stdout
+    assert (
+        "agent log" not in proc.stdout + proc.stderr
+    )  # the log is shown on request only
+
+
+def test_other_targets_do_not_select_the_egress_service(tmp_path):
+    proc, calls = run_harness(tmp_path, "--image", "x", "--target", "proxied")
+    assert proc.returncode == 0, proc.stdout
+    serve = next(c for c in calls if c[-1] == "serve")
+    assert not any(a.startswith(harness.AGENT_ENV) for a in serve)
+    assert not any(c[-1] == "layout" for c in calls)
+
+
+def _in_container(monkeypatch, harness_module: bool = True):
+    """in_container.py loaded on the host, with a stand-in for the egress agent's package
+    (``harness_module``: whether it has the harness entry point, ``hermes.agent.harness``).
+    """
+    import types
+
+    calls: dict = {}
+
+    def build_app():
+        calls["built"] = True
+        return "the egress agent's app"
+
+    modules = {"hermes": {}, "hermes.agent": {}}
+    if harness_module:
+        modules["hermes.agent.harness"] = {"build_app": build_app}
+    for name in [m for m in sys.modules if m == "hermes" or m.startswith("hermes.")]:
+        monkeypatch.delitem(sys.modules, name)
+    for name, attrs in modules.items():
+        module = types.ModuleType(name)
+        module.__dict__.update(attrs)
+        module.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=True)
+        module.__path__ = (
+            []
+        )  # a package: its missing submodules raise ModuleNotFoundError
+        monkeypatch.setitem(sys.modules, name, module)
+    spec = importlib.util.spec_from_file_location("harness_in_container", IN_CONTAINER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, calls
+
+
+def test_egress_app_is_the_egress_agents_own_entry_point(monkeypatch):
+    module, calls = _in_container(monkeypatch)
+    assert module.egress_app() == "the egress agent's app"
+    assert calls["built"]
+
+
+def test_egress_agent_without_the_entry_point_is_not_supported(monkeypatch, tmp_path):
+    """An egress image older than the harness entry point fails agent.health in the harness's
+    words, naming the version it needs."""
+    module, _ = _in_container(monkeypatch, harness_module=False)
+    assert module.layout()["harness"] is False  # so the import check leaves it out
+    with pytest.raises(module.HarnessStartError) as exc:
+        module.egress_app()
+    assert "hermes.agent.harness" in str(exc.value)
+    assert module.EGRESS_MIN_VERSION in str(exc.value)
+
+    # what the harness reads once serve() has recorded that failure
+    failed = tmp_path / "failed"
+    failed.write_text(str(exc.value))
+    monkeypatch.setattr(module, "FAILED_FILE", str(failed))
+    monkeypatch.setattr(module, "PORT", 9)  # nothing listens there
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"path": "/x"})))
+    error = module.request()["error"]
+    assert error == f"the agent failed to start: {exc.value}"
+
+
+def test_a_missing_module_inside_the_entry_point_is_not_taken_for_an_old_agent(
+    monkeypatch,
+):
+    """Importing the entry point itself fails on another module (a driver it imports): that
+    error is the agent's, not a sign of an egress agent without the entry point."""
+    module, _ = _in_container(monkeypatch)
+
+    class BrokenEntryPoint:
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            if name == "hermes.agent.harness":
+                raise ModuleNotFoundError("No module named 'psycopg2'", name="psycopg2")
+            return None
+
+    monkeypatch.delitem(sys.modules, "hermes.agent.harness")
+    monkeypatch.setattr(sys, "meta_path", [BrokenEntryPoint(), *sys.meta_path])
+    with pytest.raises(ModuleNotFoundError, match="psycopg2"):
+        module.egress_app()
+
+
+def test_layout_and_manifest_are_found_in_the_installed_package(monkeypatch, tmp_path):
+    module, _ = _in_container(monkeypatch)
+    monkeypatch.chdir(tmp_path)  # a workdir without the agent, as in the egress image
+    found = module.layout()
+    assert found["package_root"] == str(ROOT)
+    marker = ROOT / "apollo" / "agent" / "custom_build"  # none, unless built here
+    assert found["marker"] == (marker.read_text() if marker.exists() else None)
+    assert found["egress"] is True  # the stand-in hermes package
+    assert found["harness"] is True  # with the harness entry point
+    assert module._installed(module.MANIFEST_PATH) == str(
+        ROOT / "apollo" / "integrations" / "integrations.toml"
+    )
+    assert module.info()["integrations"]
+
+
+def test_egress_layout_probe_that_fails_to_run_is_a_reason_not_a_crash(monkeypatch):
+    def run(self, *args, **kwargs):
+        raise harness.DockerError("docker run timed out after 120s")
+
+    monkeypatch.setattr(harness.Docker, "run", run)
+    out = harness.Output(harness.Redactor(), io.StringIO(), io.StringIO(), False)
+    reason = harness.register_egress_target(harness.Docker(out), "my-agent:egress")
+    assert reason and "timed out" in reason
+
+
+def test_egress_target_on_another_image_says_so_before_any_image_check(tmp_path):
+    proc, calls = run_harness(
+        tmp_path, "--image", "x", "--target", "egress", "--json", "r.json"
+    )
+    checks = {
+        c["id"]: c for c in json.loads((tmp_path / "r.json").read_text())["checks"]
+    }
+    assert proc.returncode == 1
+    assert checks["image"]["status"] == "fail"
+    assert "not an egress agent image" in checks["image"]["summary"]
+    assert not any(
+        k.startswith("image.") for k in checks
+    )  # no passing image.health line

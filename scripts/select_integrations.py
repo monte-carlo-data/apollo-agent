@@ -19,15 +19,15 @@ Writes into ``<dir>``:
   step only when ``grep -qx <name>`` finds its piece. Not shipped.
 - ``selection``: the canonical selection, or ``all``. Not shipped; for logs and tests.
 - ``clouds/<target>/``, one per cloud a target runs on (``aws``, ``gcp``, ``azure``: the
-  manifest's ``[clouds]``) and ``generic``, the cloud ``--cloud`` (``MCD_CLOUD``) names:
+  manifest's ``[clouds]``) and ``proxied``, the cloud ``--cloud`` (``MCD_CLOUD``) names:
   ``requirements.txt``, the locked packages that cloud's SDKs add to ``requirements.txt``
   (comment lines only for ``all``, whose requirements.txt has every cloud, and for a cloud that
   runs on core), and ``marker/``, which for a list of integrations holds ``custom_build_cloud``
   with the cloud name (``none`` for no cloud); the Dockerfile copies it next to the custom
   build marker, and the agent refuses the other clouds' credential backends and storage types.
   Each target installs and ships its own cloud's directory: lambda and aws_proxied ``aws``,
-  cloudrun ``gcp``, azure ``azure``, generic ``generic``. For a list of integrations without
-  ``--cloud``, ``clouds/generic/missing`` holds the error the generic target fails with.
+  cloudrun ``gcp``, azure ``azure``, proxied ``proxied``. For a list of integrations without
+  ``--cloud``, ``clouds/proxied/missing`` holds the error the proxied target fails with.
 
 Fails (exit 2, one line on stderr) on an empty selection, an unknown integration name, and
 ``all`` combined with names, so a typo fails the build instead of building an image without
@@ -75,7 +75,7 @@ SYSTEM_PACKAGES_NAME = "system-packages"
 CLOUD_ENV_NAME = "MCD_CLOUD"
 NO_CLOUD = "none"
 CLOUDS_DIR = "clouds"
-GENERIC = "generic"
+PROXIED = "proxied"
 CLOUD_MARKER_NAME = "custom_build_cloud"
 MISSING_CLOUD_NAME = "missing"
 
@@ -147,7 +147,7 @@ def canonical_cloud(value: str, names: list[str] | None, manifest: dict) -> str 
     if names is None:
         raise SelectionError(
             f"{CLOUD_ENV_NAME}={value!r} with {ENV_NAME}={ALL_INTEGRATIONS}: a full image has"
-            f" every cloud; {CLOUD_ENV_NAME} selects the cloud of a custom generic image"
+            f" every cloud; {CLOUD_ENV_NAME} selects the cloud of a custom proxied image"
         )
     return cloud
 
@@ -167,7 +167,7 @@ def write_clouds(
         else set()
     )
     targets: dict[str, str | None] = {name: name for name in clouds}
-    targets[GENERIC] = cloud
+    targets[PROXIED] = cloud
     for target, target_cloud in targets.items():
         directory = out / CLOUDS_DIR / target
         marker_dir = directory / MARKER_DIR
@@ -184,11 +184,12 @@ def write_clouds(
                 f"# {ENV_NAME}={ALL_INTEGRATIONS}: requirements.txt has every cloud."
             )
         elif target_cloud is None:
-            header = f"# No {CLOUD_ENV_NAME}: the generic target fails."
+            header = f"# No {CLOUD_ENV_NAME}: the proxied target fails."
             (directory / MISSING_CLOUD_NAME).write_text(
-                f"{ENV_NAME}={','.join(names)} is a custom build: the generic target needs "
-                f"--build-arg {CLOUD_ENV_NAME}=<aws, gcp, azure or {NO_CLOUD}>, the cloud whose "
-                "credential backends and storage the agent uses. See docs/custom-images.md\n"
+                f"{ENV_NAME}={','.join(names)} is a custom build: the proxied target (old name: "
+                f"generic) needs --build-arg {CLOUD_ENV_NAME}=<aws, gcp, azure or {NO_CLOUD}>, the "
+                "cloud whose credential backends and storage the agent uses. See "
+                "docs/custom-images.md\n"
             )
         else:
             header = (
@@ -230,7 +231,7 @@ def write_outputs(
     """Write the requirements, the marker, the system packages, the selection file and the
     clouds; returns the selection. ``manifest`` defaults to the repository's; the system
     packages are always written. Writes nothing when the manifest's system packages are broken.
-    ``cloud`` is the canonical MCD_CLOUD (``canonical_cloud``), for the generic target.
+    ``cloud`` is the canonical MCD_CLOUD (``canonical_cloud``), for the proxied target.
     """
     if manifest is None:
         manifest = tomllib.loads(select_requirements.DEFAULT_MANIFEST.read_text())
@@ -276,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--cloud",
         default="",
-        help=f"the image's {CLOUD_ENV_NAME} build argument (generic target only)",
+        help=f"the image's {CLOUD_ENV_NAME} build argument (proxied target only)",
     )
     args = parser.parse_args(argv)
     manifest = tomllib.loads(args.manifest.read_text())

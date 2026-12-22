@@ -37,14 +37,15 @@ publish-docs: generate-docs
 # linux/amd64 and runs the same checks CI runs: make image-check TARGET=lambda
 # MCD_INTEGRATIONS selects the integrations the image ships (docs/custom-images.md):
 # make image-check TARGET=lambda MCD_INTEGRATIONS=snowflake
-# A slim generic image also needs MCD_CLOUD (aws, gcp, azure or none):
-# make image-check TARGET=generic MCD_INTEGRATIONS=oracle MCD_CLOUD=aws
+# A slim proxied image also needs MCD_CLOUD (aws, gcp, azure or none):
+# make image-check TARGET=proxied MCD_INTEGRATIONS=oracle MCD_CLOUD=aws
+# TARGET=generic, the proxied target's old name, still works.
 # The local build reports version 0.0.0-local, build 1: a selection must have a positive build
 # number (docs/custom-images.md); 1 is a stand-in, never a release's.
 # IMAGE checks an image you already built, without building:
 # make image-check TARGET=lambda IMAGE=my-agent:lambda
-IMAGE_TARGETS=generic cloudrun lambda azure
-TARGET?=generic
+IMAGE_TARGETS=proxied cloudrun lambda azure
+TARGET?=proxied
 # Only values given on make's command line count: MCD_INTEGRATIONS is also the agent's run-time
 # variable and IMAGE a common one, so an exported value (even with make -e) must not turn the
 # full checks into slim ones or check another image.
@@ -82,14 +83,6 @@ test-image-checks:
 		tests/test_image_checks_selection.py tests/test_image_checks_slim.py \
 		tests/test_image_checks_system_packages.py tests/test_image_checks_harness.py
 
-# Customer test harness, stage 1 (docs/image-harness.md): checks an image you built, locally.
-# make harness IMAGE=my-agent:generic TARGET=generic INTEGRATIONS=snowflake CONNECTIONS=connections.json
-.PHONY: harness
-harness:
-	python3 scripts/harness/check_agent_image.py --image "$(IMAGE)" --target "$(TARGET)" \
-		$(if $(INTEGRATIONS),--integrations "$(INTEGRATIONS)") \
-		$(if $(CONNECTIONS),--connections "$(CONNECTIONS)") $(HARNESS_ARGS)
-
 # Slim install checks (docs/slim-builds-ci.md), the commands of the slim-core and slim-extras CI
 # jobs: fresh venvs under /tmp/slim-venvs, no Docker. Python 3.13 on Linux matches CI.
 # make slim-core
@@ -100,6 +93,14 @@ slim-core:
 
 slim-extras:
 	scripts/slim_checks/run.sh extras $(SLIM_INTEGRATIONS)
+
+# Customer test harness, stage 1 (docs/image-harness.md): checks an image you built, locally.
+# make harness IMAGE=my-agent:proxied TARGET=proxied INTEGRATIONS=snowflake CONNECTIONS=connections.json
+.PHONY: harness
+harness:
+	python3 scripts/harness/check_agent_image.py --image "$(IMAGE)" --target "$(TARGET)" \
+		$(if $(INTEGRATIONS),--integrations "$(INTEGRATIONS)") \
+		$(if $(CONNECTIONS),--connections "$(CONNECTIONS)") $(HARNESS_ARGS)
 
 # Customer test harness, stage 2 (docs/image-harness.md): Monte Carlo's own validations.
 # API key from MCD_API_ID / MCD_API_TOKEN, never an argument.

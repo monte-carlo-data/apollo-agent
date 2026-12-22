@@ -30,7 +30,7 @@ def _load(name):
 setup = _load("pipeline_setup")
 pr_comment = _load("pr_comment")
 
-ALL = ["generic", "cloudrun", "lambda", "azure"]
+ALL = ["proxied", "cloudrun", "lambda", "azure"]
 
 
 def _impact(targets, packaging_changed=True, **extra):
@@ -97,7 +97,7 @@ def test_non_packaging_files(path):
         ("feature/x", None, "branch"),
         ("dev", None, "protected"),
         ("main", None, "protected"),
-        ("gh-readonly-queue/main/pr-12-abc", None, "protected"),
+        ("gh-readonly-queue/main/pr-12-abc", None, "queue"),
         (None, "v1.2.3", "tag"),
         ("", "v1.2.3", "tag"),
         (None, None, "protected"),
@@ -140,9 +140,9 @@ def test_impact_map_error_fails_open():
         json.dumps(
             {"schema_version": 2, "image_targets": [], "packaging_changed": True}
         ),
-        _impact(["generic", "aws_proxied"]),
-        _impact("generic"),
-        json.dumps({"schema_version": 1, "image_targets": ["generic"]}),
+        _impact(["proxied", "aws_proxied"]),
+        _impact("proxied"),
+        json.dumps({"schema_version": 1, "image_targets": ["proxied"]}),
     ],
 )
 def test_unexpected_impact_map_output_fails_open(stdout):
@@ -173,10 +173,10 @@ def test_impact_map_no_targets_selects_nothing():
 TEMPLATE = textwrap.dedent(
     """\
     jobs:
-      # image-check:begin generic
+      # image-check:begin proxied
       - image-check:
-          name: image-check-generic
-      # image-check:end generic
+          name: image-check-proxied
+      # image-check:end proxied
       # image-check:begin cloudrun
       - image-check-cloudrun
       # image-check:end cloudrun
@@ -189,7 +189,7 @@ TEMPLATE = textwrap.dedent(
       - build-ok:
           requires:
             - run-linter
-            - image-check-generic  # image-check:generic
+            - image-check-proxied  # image-check:proxied
             - image-check-cloudrun  # image-check:cloudrun
             - image-check-lambda  # image-check:lambda
             - image-check-azure  # image-check:azure
@@ -200,7 +200,7 @@ TEMPLATE = textwrap.dedent(
 def test_render_keeps_only_selected_targets():
     out = setup.render(TEMPLATE, ["lambda"])
     assert "image-check-lambda" in out
-    for other in ("generic", "cloudrun", "azure"):
+    for other in ("proxied", "cloudrun", "azure"):
         assert f"image-check-{other}" not in out
     assert "run-linter" in out and "image-check:begin" not in out
 
@@ -216,7 +216,7 @@ def test_render_nothing_selected():
     [
         (TEMPLATE.replace("begin azure", "begin nope"), "unknown target"),
         (TEMPLATE.replace("# image-check:end lambda\n", ""), "opened inside"),
-        (TEMPLATE.replace("# image-check:begin generic\n", ""), "does not close"),
+        (TEMPLATE.replace("# image-check:begin proxied\n", ""), "does not close"),
         (
             TEMPLATE.replace("# image-check:azure", "# image-check:azur"),
             "unknown target",
@@ -229,7 +229,7 @@ def test_render_rejects_bad_markers(template, error):
         setup.render(template, ALL)
 
 
-@pytest.mark.parametrize("targets", [[], ["generic"], ["cloudrun", "azure"], ALL])
+@pytest.mark.parametrize("targets", [[], ["proxied"], ["cloudrun", "azure"], ALL])
 def test_render_real_continuation_config(targets):
     template = (ROOT / ".circleci" / "continue_config.yml").read_text()
     out = setup.render(template, targets)
@@ -339,7 +339,7 @@ STUB_IMPACT_MAP = textwrap.dedent(
             "changed_files": ["requirements.txt"],
             "changed_packages": [{"name": "pyodbc", "from": "5.1.0", "to": "5.2.0",
                                   "requirements_files": ["requirements.txt"]}],
-            "image_targets": ["lambda", "generic"], "platforms": ["aws"],
+            "image_targets": ["lambda", "proxied"], "platforms": ["aws"],
             "connection_types": ["sql-server"], "manual_checks": [], "unmapped_packages": []}))
     """
 )
@@ -349,7 +349,7 @@ def test_e2e_packaging_change_with_impact_map(repo):
     _commit(repo, "scripts/impact_map.py", STUB_IMPACT_MAP)
     _commit(repo, "requirements.txt", "pyodbc==5.2.0\n")
     out, log = _run_setup(repo, {"CIRCLE_BRANCH": "feature"})
-    assert _selected(out) == ["generic", "lambda"]
+    assert _selected(out) == ["proxied", "lambda"]
     assert "pyodbc: 5.1.0 -> 5.2.0" in log
     assert "sql-server" in (repo / "checklist.md").read_text()
 
@@ -474,7 +474,7 @@ def test_unexpected_selection_error_fails_open(tmp_path, monkeypatch):
     monkeypatch.setenv("CIRCLE_BRANCH", "feature")
     monkeypatch.delenv("CIRCLE_TAG", raising=False)
 
-    def boom(args):
+    def boom(args, checklist):
         raise RuntimeError("unexpected")
 
     monkeypatch.setattr(setup, "select_branch", boom)

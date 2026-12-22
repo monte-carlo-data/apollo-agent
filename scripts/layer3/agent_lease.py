@@ -322,7 +322,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--branch", default="")
     p.add_argument("--ttl", type=positive_int, default=600)
     p.add_argument(
-        "--wait", type=int, default=2700, help="seconds to wait for a busy agent"
+        "--wait", type=int, default=1200, help="seconds to wait for a busy agent"
     )
     p.add_argument("--poll", type=positive_int, default=30)
     p.add_argument("--out", required=True, type=Path, help="lease file to write")

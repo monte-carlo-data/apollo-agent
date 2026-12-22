@@ -136,13 +136,20 @@ def test_unknown_diff_fails_open():
 
 
 def test_main_runs_the_extras_matrix_on_every_merge():
-    slim = setup.select_slim("protected", "main", None)
+    slim = setup.select_slim(setup.pipeline_kind("main", None), "main", None)
     assert slim.jobs == ["extras"] and slim.integrations is None
 
 
-def test_merge_queue_runs_every_extra():
-    slim = setup.select_slim("protected", "gh-readonly-queue/main/pr-1-abc", None)
+@pytest.mark.parametrize("changed", [None, [], ["app.py"], ["requirements.txt"]])
+def test_merge_queue_runs_every_extra(changed):
+    # The kind the setup itself computes for a queue branch, whatever the queue's diff is
+    # (the setup lists a queue build's changed files only for Layer 3).
+    branch = "gh-readonly-queue/main/pr-1-abc"
+    kind = setup.pipeline_kind(branch, None)
+    assert kind == "queue"
+    slim = setup.select_slim(kind, branch, changed)
     assert slim.jobs == ["extras"] and slim.integrations is None
+    assert "merge queue" in slim.reason
 
 
 @pytest.mark.parametrize(
@@ -173,11 +180,11 @@ TEMPLATE = textwrap.dedent(
       # slim:end extras
       # slim:begin image
       - image-check:
-          name: slim-image-check-generic
+          name: slim-image-check-proxied
       # slim:end image
-      # image-check:begin generic
-      - image-check-generic
-      # image-check:end generic
+      # image-check:begin proxied
+      - image-check-proxied
+      # image-check:end proxied
       # image-check:begin cloudrun
       - image-check-cloudrun
       # image-check:end cloudrun
@@ -191,7 +198,7 @@ TEMPLATE = textwrap.dedent(
           requires:
             - slim-core
             - slim-extras  # slim:extras
-            - slim-image-check-generic  # slim:image
+            - slim-image-check-proxied  # slim:image
     """
 )
 
@@ -202,8 +209,8 @@ def test_render_keeps_only_selected_slim_jobs(jobs):
     assert "- slim-core" in out
     assert ("- slim-extras\n" in out) == ("extras" in jobs)
     assert ("- slim-extras  #" in out) == ("extras" in jobs)
-    assert ("name: slim-image-check-generic" in out) == ("image" in jobs)
-    assert ("- slim-image-check-generic  #" in out) == ("image" in jobs)
+    assert ("name: slim-image-check-proxied" in out) == ("image" in jobs)
+    assert ("- slim-image-check-proxied  #" in out) == ("image" in jobs)
 
 
 def test_render_rejects_an_unknown_slim_job():
@@ -212,8 +219,8 @@ def test_render_rejects_an_unknown_slim_job():
 
 
 def test_render_without_slim_jobs_is_the_old_signature():
-    out = setup.render(TEMPLATE, ["generic"])
-    assert "slim-extras" not in out and "- image-check-generic" in out
+    out = setup.render(TEMPLATE, ["proxied"])
+    assert "slim-extras" not in out and "- image-check-proxied" in out
 
 
 @pytest.mark.parametrize("jobs", [[], ["extras"], BOTH])
@@ -224,11 +231,11 @@ def test_render_real_continuation_config(jobs):
     )[0]
     assert "      - slim-core\n" in build_and_deploy
     assert ("      - slim-extras:\n" in build_and_deploy) == ("extras" in jobs)
-    assert ("name: slim-image-check-generic\n" in build_and_deploy) == ("image" in jobs)
+    assert ("name: slim-image-check-proxied\n" in build_and_deploy) == ("image" in jobs)
     requires = build_and_deploy.split("      - build-ok:\n", 1)[1]
     assert "            - slim-core\n" in requires
     assert ("- slim-extras  # slim:extras" in requires) == ("extras" in jobs)
-    assert ("- slim-image-check-generic  # slim:image" in requires) == ("image" in jobs)
+    assert ("- slim-image-check-proxied  # slim:image" in requires) == ("image" in jobs)
 
 
 # -- the jobs in the continuation config -------------------------------------------------
@@ -407,7 +414,7 @@ def test_e2e_manifest_change_runs_the_matrix_and_the_slim_image(repo):
     _commit(repo, "apollo/integrations/integrations.toml", "[core]\n")
     out, log = _run_setup(repo, "feature")
     assert "- slim-extras  # slim:extras" in out
-    assert "- slim-image-check-generic  # slim:image" in out
+    assert "- slim-image-check-proxied  # slim:image" in out
     assert "slim jobs: slim-core, extras, image (changed: " in log
 
 

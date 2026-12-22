@@ -22,7 +22,7 @@ absent for the others. An image built with ``all`` must have every one of them.
 
 The same goes for the cloud SDKs (the manifest's ``[clouds]``): a custom image carries the cloud
 marker of the cloud its target runs on (lambda and aws_proxied aws, cloudrun gcp, azure azure;
-generic the MCD_CLOUD it was built with), that cloud's SDK modules must import, and the other
+proxied the MCD_CLOUD it was built with), that cloud's SDK modules must import, and the other
 clouds' must be absent unless the selection's own packages install them (BigQuery's Google
 libraries). A full image has no cloud marker and every cloud's SDK.
 """
@@ -221,20 +221,20 @@ class Target:
     # Microsoft's SQL Server command-line tools the base image ships (under /opt).
     base_microsoft_tools: tuple[str, ...] = ()
     # The cloud (manifest `[clouds]`) a custom image of this target is built for; None for
-    # generic, which takes it from the MCD_CLOUD build argument (read from its cloud marker).
+    # proxied, which takes it from the MCD_CLOUD build argument (read from its cloud marker).
     cloud: str | None = None
 
 
 VENV_PYTHON = "/app/.venv/bin/python"
 
 TARGETS: dict[str, Target] = {
-    "generic": Target(
+    "proxied": Target(
         python=VENV_PYTHON,
         workdir="/app",
-        # aws_proxied is `generic` with another CMD, so its entry module is checked here.
+        # aws_proxied is `proxied` with another CMD, so its entry module is checked here.
         entry_modules=("apollo.interfaces.generic.main", "apollo.interfaces.aws.main"),
         servers=(
-            Server("generic"),
+            Server("proxied"),
             # Mirrors the aws_proxied stage's CMD in the Dockerfile.
             Server(
                 "aws_proxied",
@@ -247,7 +247,7 @@ TARGETS: dict[str, Target] = {
             ),
         ),
     ),
-    # Not built on branches (see "generic"); the merge queue and releases still publish it.
+    # Not built on branches (see "proxied"); the merge queue and releases still publish it.
     "aws_proxied": Target(
         python=VENV_PYTHON,
         workdir="/app",
@@ -283,6 +283,17 @@ TARGETS: dict[str, Target] = {
         cloud="azure",
     ),
 }
+
+# Old target names, still accepted: `generic` was the proxied target's name (the Dockerfile keeps
+# a `generic` stage that builds the same image), and scripts may still pass it.
+TARGET_ALIASES: dict[str, str] = {"generic": "proxied"}
+
+
+def canonical_target(name: str) -> str:
+    """The target ``name`` stands for: itself, or the target an old name was renamed to."""
+    return TARGET_ALIASES.get(name, name)
+
+
 ALL_CHECKS = ("version", "selection", "system", "imports", "ldd", "health")
 
 
@@ -538,6 +549,7 @@ def release_version(found: str) -> bool:
 
 class Checker:
     def __init__(self, target: str, image: str, expected_version: str | None) -> None:
+        target = canonical_target(target)
         self.name = target
         self.target = TARGETS[target]
         self.image = image
@@ -1125,7 +1137,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--target", required=True, choices=sorted(TARGETS))
+    parser.add_argument(
+        "--target",
+        required=True,
+        choices=sorted([*TARGETS, *TARGET_ALIASES]),
+        help="the Dockerfile target (generic is the old name of proxied)",
+    )
     parser.add_argument(
         "--image", help="image to check (default: apollo-check:<target>)"
     )
@@ -1138,6 +1155,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         help=f"comma-separated subset of {','.join(ALL_CHECKS)}",
     )
     args = parser.parse_args(argv)
+    # The default image name keeps the name given (apollo-check:generic for --target generic).
+    args.target_name = args.target
+    args.target = canonical_target(args.target)
     args.checks = [c for c in args.checks.split(",") if c]
     unknown = sorted(set(args.checks) - set(ALL_CHECKS))
     if unknown:
@@ -1148,7 +1168,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     require_python()
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    image = args.image or f"apollo-check:{args.target}"
+    image = args.image or f"apollo-check:{args.target_name}"
     report = Checker(args.target, image, args.expected_version).run(args.checks)
     return summarize(report)
 

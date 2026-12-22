@@ -19,6 +19,19 @@ validations = [
   "validate_lakeflow_job_task_table_access",
   "validate_lakeflow_job_run_table_access",
   "validate_lakeflow_job_task_run_table_access",
+  # More system-table checks (billing, compute, storage, Lakeflow pipelines). They warn for
+  # the same reason: the test identity has no system-table access, on purpose.
+  "validate_billing_usage_table_access",
+  "validate_billing_list_prices_table_access",
+  "validate_compute_warehouses_table_access",
+  "validate_compute_warehouse_events_table_access",
+  "validate_compute_clusters_table_access",
+  "validate_compute_node_timeline_table_access",
+  "validate_storage_table_metrics_history_table_access",
+  "validate_storage_predictive_optimization_operations_history_table_access",
+  "validate_lakeflow_pipelines_table_access",
+  "validate_lakeflow_pipeline_update_timeline_table_access",
+  "validate_lakeflow_pipeline_events_preview_table_access",
 ]
 
 [[expected]]

@@ -13,7 +13,13 @@ Environment:
   scans;
 - ``FAKE_DOCKER_PLATFORM``: what ``image inspect`` reports (default linux/amd64);
 - ``FAKE_DOCKER_MODE``: ``start-fails`` (the agent container can't be created), ``health-empty``
-  (health answers ``{}``), ``refusal-succeeds`` (a left-out connection type is served).
+  (health answers ``{}``), ``refusal-succeeds`` (a left-out connection type is served),
+  ``egress`` (an egress agent image: the agent package and its marker under site-packages, no
+  MCD_INTEGRATIONS in the image, the selection under health's ``parameters``),
+  ``egress-no-package`` (an egress image whose agent package can't be found),
+  ``egress-old`` (an egress image from before the harness entry point, hermes.agent.harness),
+  ``no-entry-point`` (an image without apollo.interfaces, such as an egress image checked as
+  another target).
 """
 
 import json
@@ -34,28 +40,58 @@ INTEGRATIONS = {  # integration: (connection types, driver modules)
     "looker": (["looker"], ["looker_sdk"]),
 }
 SERVED = {t for name in SELECTION for t in INTEGRATIONS[name][0]}
+EGRESS = MODE.startswith("egress")
+PACKAGE_ROOT = "/app/.venv/lib/python3.13/site-packages"
+HARNESS_ENTRY = "hermes.agent.harness"
+OLD_EGRESS = "this egress agent version is not supported by the harness"
+
+
+def option(args: list, flag: str) -> list:
+    """Every value given to ``flag`` in a docker command line."""
+    return [args[i + 1] for i, a in enumerate(args[:-1]) if a == flag]
+
+
+def egress_selection(args: list):
+    """An egress image's selection: none in the image, only what the command line sets."""
+    for value in option(args, "-e"):
+        if value.startswith("MCD_INTEGRATIONS="):
+            return value.split("=", 1)[1]
+    return None
 
 
 def emit(marker: str, data: dict) -> None:
     print(marker + json.dumps(data))
 
 
-def probe(request: dict) -> None:
+def probe(request: dict, args: list) -> None:
     mode = request["mode"]
     if mode == "build-info":
+        selection = ",".join(SELECTION)
+        marker = {"exists": True, "content": selection + "\n"}
+        if EGRESS:  # the marker is in the installed package, read from the workdir
+            selection = egress_selection(args)
+            if option(args, "-w") != [PACKAGE_ROOT]:
+                marker = {"exists": False}
         emit(
             RESULT,
             {
-                "selection": ",".join(SELECTION),
+                "selection": selection,
                 "integrations": {k: v[1] for k, v in INTEGRATIONS.items()},
-                "marker": {"exists": True, "content": ",".join(SELECTION) + "\n"},
+                "marker": marker,
             },
         )
     elif mode == "imports":
         emit(
             RESULT,
             {
-                "imports": [{"name": m, "ok": True} for m in request["modules"]],
+                "imports": [
+                    (
+                        {"name": m, "ok": False, "error": f"No module named '{m}'"}
+                        if MODE == "egress-old" and m == HARNESS_ENTRY
+                        else {"name": m, "ok": True}
+                    )
+                    for m in request["modules"]
+                ],
                 "probes": [],
                 "absent": [{"name": m, "ok": True} for m in request.get("absent", [])],
             },
@@ -131,6 +167,21 @@ def hostile(credentials: dict) -> dict:
 
 
 def harness(mode: str, stdin: str) -> None:
+    if mode == "layout":
+        if MODE == "egress-no-package":
+            emit(HARNESS_RESULT, {"error": "RuntimeError: no apollo agent package"})
+        else:
+            marker = ",".join(SELECTION) + "\n"
+            emit(
+                HARNESS_RESULT,
+                {
+                    "package_root": PACKAGE_ROOT,
+                    "marker": marker,
+                    "egress": EGRESS,
+                    "harness": EGRESS and MODE != "egress-old",
+                },
+            )
+        return
     if mode == "info":
         emit(
             HARNESS_RESULT,
@@ -146,11 +197,32 @@ def harness(mode: str, stdin: str) -> None:
         log = "agent log: connecting with " + " ".join(
             f for value in WATCHED for f in echo_forms(value)
         )
+        if MODE == "no-entry-point":
+            log += "\nModuleNotFoundError: No module named 'apollo.interfaces'"
         emit(HARNESS_RESULT, {"log": log})
         return
     request = json.loads(stdin)
     path = request["path"]
-    if path == "/api/v1/test/health":
+    if MODE == "no-entry-point":
+        emit(HARNESS_RESULT, {"error": "the agent failed to start (see its log)"})
+        return
+    if MODE == "egress-old":
+        error = f"the agent failed to start: {OLD_EGRESS}: it has no {HARNESS_ENTRY}"
+        emit(HARNESS_RESULT, {"error": error})
+        return
+    if path == "/api/v1/test/health" and EGRESS:
+        body = {
+            "platform": "Generic",
+            "version": "0.0.0-test",
+            "build": "1",
+            "env": {"PYTHON_VERSION": "3.13"},
+            "parameters": {"MCD_INTEGRATIONS": ",".join(SELECTION)},
+            "platform_info": {
+                "custom_build": True,
+                "custom_build_integrations": sorted(SELECTION),
+            },
+        }
+    elif path == "/api/v1/test/health":
         body: dict = {
             "version": json.loads(
                 os.environ.get("FAKE_DOCKER_HEALTH_VERSION", '"0.0.0-test"')
@@ -241,10 +313,10 @@ def main() -> int:
         return 0
     if "-c" in args:
         last = args[-1]
-        if last in ("serve", "request", "info", "logs"):
+        if last in ("serve", "request", "info", "logs", "layout"):
             harness(last, stdin)
         else:
-            probe(json.loads(last))
+            probe(json.loads(last), args)
         return 0
     if command == "run":  # check_image's version check etc.
         return 0

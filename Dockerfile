@@ -36,10 +36,10 @@ ARG ORACLE_OSDT_VERSION=21.11.0.0
 # no ODBC driver, Oracle Instant Client or Kerberos tools unless an integration it lists uses
 # them. See docs/custom-images.md.
 ARG MCD_INTEGRATIONS=all
-# MCD_CLOUD: the cloud a custom generic image runs on, `aws`, `gcp`, `azure` or `none`: the
+# MCD_CLOUD: the cloud a custom proxied image runs on, `aws`, `gcp`, `azure` or `none`: the
 # image ships that cloud's SDKs only (requirements/cloud-<name>.in; aws needs none, boto3 is
 # core) and refuses the other clouds' credential backends and storage types. Required for the
-# generic target with a selection, refused anywhere else: the other targets' cloud follows the
+# proxied target with a selection, refused anywhere else: the other targets' cloud follows the
 # target (lambda and aws_proxied: aws, cloudrun: gcp, azure: azure), and a full image
 # (MCD_INTEGRATIONS=all) has every cloud. See docs/custom-images.md.
 ARG MCD_CLOUD=""
@@ -54,9 +54,9 @@ RUN dnf install -y binutils \
          --strip-debug --no-header-files --no-man-pages --output /opt/oracle-pki/jre \
     && mkdir -p /opt/oracle-pki/lib \
     && M=https://repo1.maven.org/maven2/com/oracle/database/security \
-    && curl -fsSLo /opt/oracle-pki/lib/oraclepki.jar $M/oraclepki/${ORACLE_PKI_VERSION}/oraclepki-${ORACLE_PKI_VERSION}.jar \
-    && curl -fsSLo /opt/oracle-pki/lib/osdt_core.jar $M/osdt_core/${ORACLE_OSDT_VERSION}/osdt_core-${ORACLE_OSDT_VERSION}.jar \
-    && curl -fsSLo /opt/oracle-pki/lib/osdt_cert.jar $M/osdt_cert/${ORACLE_OSDT_VERSION}/osdt_cert-${ORACLE_OSDT_VERSION}.jar \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /opt/oracle-pki/lib/oraclepki.jar $M/oraclepki/${ORACLE_PKI_VERSION}/oraclepki-${ORACLE_PKI_VERSION}.jar \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /opt/oracle-pki/lib/osdt_core.jar $M/osdt_core/${ORACLE_OSDT_VERSION}/osdt_core-${ORACLE_OSDT_VERSION}.jar \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /opt/oracle-pki/lib/osdt_cert.jar $M/osdt_cert/${ORACLE_OSDT_VERSION}/osdt_cert-${ORACLE_OSDT_VERSION}.jar \
     && (cd /opt/oracle-pki/lib && printf '%s  %s\n' \
           "${ORACLE_PKI_SHA256}" oraclepki.jar \
           "${ORACLE_OSDT_CORE_SHA256}" osdt_core.jar \
@@ -75,7 +75,7 @@ COPY --from=oracle-pki-builder /opt/oracle-pki /opt/oracle-pki
 #                     for core plus those integrations (scripts/select_requirements.py)
 #   marker/           empty for `all`; for a selection, `custom_build` with the canonical
 #                     names, copied into apollo/agent/ (the agent's custom build marker)
-#   clouds/<target>/  per target cloud (aws, gcp, azure) and `generic` (MCD_CLOUD): the
+#   clouds/<target>/  per target cloud (aws, gcp, azure) and `proxied` (MCD_CLOUD): the
 #                     locked packages that cloud's SDKs add (requirements.txt; none for `all`,
 #                     which already has every cloud) and marker/, which for a selection holds
 #                     `custom_build_cloud` with the cloud's name
@@ -176,7 +176,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
     && if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
-    && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
@@ -236,7 +236,7 @@ RUN find / -xdev -type f -perm /6000 -exec chmod ug-s {} + \
 RUN apt-get autoremove -y && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # base — apollo runtime: venv + apollo's Python deps + apollo source.
-# All apollo target stages (aws_proxied, cloudrun, generic, tests) extend this.
+# All apollo target stages (aws_proxied, cloudrun, proxied, tests) extend this.
 FROM system-base AS base
 
 # Web server env var configuration
@@ -335,28 +335,31 @@ ARG CACHEBUST=1
 RUN . $VENV_DIR/bin/activate && \
     PYTHONPATH=. pytest tests
 
-# The cloud's SDKs, for a custom image: generic takes MCD_CLOUD (see integration-selection;
+# The cloud's SDKs, for a custom image: proxied takes MCD_CLOUD (see integration-selection;
 # a selection without it fails here), aws_proxied is aws. Comment lines only for a full image,
 # whose requirements.txt has every cloud: nothing to install. --no-deps and `pip check`, as in
 # the base stage. The cloud marker joins the custom build marker.
-FROM base AS generic
+FROM base AS proxied
 
-RUN --mount=type=bind,from=integration-selection,source=/out/clouds/generic,target=/tmp/build/cloud \
+RUN --mount=type=bind,from=integration-selection,source=/out/clouds/proxied,target=/tmp/build/cloud \
     if [ -e /tmp/build/cloud/missing ]; then cat /tmp/build/cloud/missing >&2; exit 1; fi \
     && if grep -q '^[^#]' /tmp/build/cloud/requirements.txt; then \
          . $VENV_DIR/bin/activate \
          && pip install --no-cache-dir --no-deps -r /tmp/build/cloud/requirements.txt \
          && pip check --disable-pip-version-check; fi
-COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/generic/marker/ ./apollo/agent/
+COPY --from=integration-selection --chown=mcdagent:mcdagent /out/clouds/proxied/marker/ ./apollo/agent/
 
 CMD . $VENV_DIR/bin/activate \
     && gunicorn --bind :$PORT --workers $GUNICORN_WORKERS --threads $GUNICORN_THREADS --timeout $GUNICORN_TIMEOUT apollo.interfaces.generic.main:app
+
+# `generic`, the old name of the proxied target: `--target generic` still builds the same image.
+FROM proxied AS generic
 
 FROM base AS aws_proxied
 
 ARG MCD_CLOUD
 RUN --mount=type=bind,from=integration-selection,source=/out/clouds/aws,target=/tmp/build/cloud \
-    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: aws_proxied runs on aws" >&2; exit 1; fi \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the proxied target only: aws_proxied runs on aws" >&2; exit 1; fi \
     && if grep -q '^[^#]' /tmp/build/cloud/requirements.txt; then \
          . $VENV_DIR/bin/activate \
          && pip install --no-cache-dir --no-deps -r /tmp/build/cloud/requirements.txt \
@@ -375,7 +378,7 @@ COPY --chown=mcdagent:mcdagent requirements-cloudrun.txt ./
 # `pip check`, as in the base stage.
 ARG MCD_CLOUD
 RUN --mount=type=bind,from=integration-selection,source=/out/clouds/gcp,target=/tmp/build/cloud \
-    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: cloudrun runs on gcp" >&2; exit 1; fi \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the proxied target only: cloudrun runs on gcp" >&2; exit 1; fi \
     && . $VENV_DIR/bin/activate \
     && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
     && pip install --no-cache-dir ${SUBSET:+--no-deps} -r requirements-cloudrun.txt \
@@ -406,7 +409,7 @@ COPY requirements-lambda.txt ./
 # custom image adds (clouds/aws, see integration-selection): none, boto3 is core.
 ARG MCD_CLOUD
 RUN --mount=type=bind,from=integration-selection,source=/out/clouds/aws,target=/tmp/build/cloud \
-    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: lambda runs on aws" >&2; exit 1; fi \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the proxied target only: lambda runs on aws" >&2; exit 1; fi \
     && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' requirements.txt; then SUBSET=1; else SUBSET=; fi \
     && pip install --no-cache-dir --target "${LAMBDA_TASK_ROOT}" ${SUBSET:+--no-deps} \
     -r requirements.txt \
@@ -474,7 +477,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
     if grep -qx oracle-instant-client /tmp/build/system-packages; then \
     dnf -y install libaio unzip \
     && mkdir -p /opt/oracle \
-    && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
@@ -632,7 +635,7 @@ RUN --mount=type=bind,from=integration-selection,source=/out/system-packages,tar
     && if [ ! -e /usr/lib/x86_64-linux-gnu/libaio.so.1 ]; then \
          ln -s libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; fi \
     && mkdir -p /opt/oracle \
-    && curl -fsSLo /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
+    && curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/${ORACLE_IC_ZIP} ${ORACLE_IC_URL}/${ORACLE_IC_ZIP} \
     && (echo "${ORACLE_IC_SHA256}  /tmp/${ORACLE_IC_ZIP}" | sha256sum -c --strict --quiet - \
         || { echo "ERROR: ${ORACLE_IC_ZIP} does not match ORACLE_IC_SHA256" >&2; exit 1; }) \
     && unzip -q /tmp/${ORACLE_IC_ZIP} -d /opt/oracle \
@@ -744,7 +747,7 @@ ARG MCD_INTEGRATIONS
 # custom image adds (clouds/azure, see integration-selection; comment lines only for a full one).
 ARG MCD_CLOUD
 RUN --mount=type=bind,from=integration-selection,source=/out/clouds/azure,target=/tmp/build/cloud \
-    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the generic target only: azure runs on azure" >&2; exit 1; fi \
+    if [ -n "$MCD_CLOUD" ]; then echo "MCD_CLOUD is for the proxied target only: azure runs on azure" >&2; exit 1; fi \
     && if grep -q '^# Locked requirements for MCD_INTEGRATIONS=' /requirements.txt; then SUBSET=1; else SUBSET=; fi \
     && pip install --no-cache-dir ${SUBSET:+--no-deps} \
     --target=/home/site/wwwroot/.python_packages/lib/site-packages \

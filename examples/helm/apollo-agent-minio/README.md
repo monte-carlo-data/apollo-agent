@@ -20,7 +20,7 @@ minikube start
 
 ```bash
 # Build the image
-docker build -t apollo-agent:local --target generic -f Dockerfile ..
+docker build -t apollo-agent:local --target proxied -f Dockerfile ..
 
 # Load into minikube
 minikube image load apollo-agent:local

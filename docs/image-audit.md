@@ -66,7 +66,7 @@ Install Syft on your workstation or CI runner (see its README), then point it at
 you built:
 
 ```bash
-docker build --platform linux/amd64 --target generic -t my-agent:local .
+docker build --platform linux/amd64 --target proxied -t my-agent:local .
 syft scan docker:my-agent:local -o spdx-json=agent-sbom.spdx.json
 ```
 
@@ -85,7 +85,7 @@ Which commands apply depends on the target you built.
 
 ### System packages
 
-`generic`, `aws_proxied`, `cloudrun` and `azure` are Debian or Ubuntu based:
+`proxied`, `aws_proxied`, `cloudrun` and `azure` are Debian or Ubuntu based:
 
 ```bash
 docker run --rm --entrypoint dpkg-query my-agent:local -W -f '${Package}\t${Version}\n'
@@ -106,12 +106,12 @@ The agent's Python packages live in a different directory in each target:
 
 | Target | Directory |
 |---|---|
-| `generic`, `aws_proxied`, `cloudrun` | `/app/.venv` (a virtual environment) |
+| `proxied`, `aws_proxied`, `cloudrun` | `/app/.venv` (a virtual environment) |
 | `lambda` | `/var/task` |
 | `azure` | `/home/site/wwwroot/.python_packages/lib/site-packages` |
 
 ```bash
-# generic, aws_proxied, cloudrun
+# proxied, aws_proxied, cloudrun
 docker run --rm --entrypoint /app/.venv/bin/python my-agent:local -m pip list
 # lambda
 docker run --rm --entrypoint python my-agent:local -m pip list --path /var/task

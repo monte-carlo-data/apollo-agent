@@ -6,8 +6,14 @@ change merges. Layers 1 and 2 are the [image contract checks](image-contract-tes
 the [impact map](impact-map.md). Only AWS is wired; GCP and Azure follow the same pattern.
 
 It is **on** by default: the setup config's `layer3_enabled` pipeline parameter defaults to
-true (see [Switching it off](#switching-it-off) to skip it or turn it off). Layer 3 jobs are
-not required by `build-ok`, so a failed run does not block a merge.
+true (see [Switching it off](#switching-it-off) to skip it or turn it off). It runs on
+feature branches and again in the merge queue:
+
+| pipeline | Layer 3 runs | a failed run |
+|---|---|---|
+| feature branch | when the branch changes packaging or Layer 3's own code | does not block: `build-ok` does not require it |
+| merge queue (`gh-readonly-queue/*`) | when the queued change changes packaging or Layer 3's own code | **blocks the merge**: `build-ok` requires `layer3-run-aws` (see [In the merge queue](#in-the-merge-queue)) |
+| `dev`, `main`, tags, fork pull requests, Dependabot and AI agents' branches | never | |
 
 ## What runs when
 
@@ -15,19 +21,30 @@ The setup job (`.circleci/config.yml`, `scripts/image_checks/pipeline_setup.py`)
 Layer 3 jobs of a platform only when all of these hold:
 
 - `layer3_enabled` is true (the default);
-- the pipeline is for a branch of this repository: not a tag, `dev`, `main`, a merge-queue
-  branch (`gh-readonly-queue/*`) or a pull request from a fork;
+- the pipeline is for a feature branch of this repository or a merge-queue branch
+  (`gh-readonly-queue/*`): not a tag, `dev`, `main` or a pull request from a fork;
 - the branch is not one the roles' trust excludes (see [Roles](#roles)): a Dependabot
   branch (`dependabot/*`) or a branch pushed by an AI agent (`mcd-claude-orchestrator/*`,
   `tank/*`, `rybot/*`), none of which may reach AWS without a person. The jobs could not
   assume the roles there, so a requirements bump would fail in `layer3-build-push-aws`.
   A packaging change on those branches gets Layers 1 and 2 only (the image checks still
   run); for Layer 3, a person pushes the change to a branch of their own;
-- the branch changes packaging (`requirements*`, `Dockerfile`, `.dockerignore`,
-  `resources/`, `scripts/select_integrations.py`, `scripts/select_requirements.py`) against
-  `main`;
-- the impact map lists the platform in `platforms`. If the impact map is missing or fails,
-  every wired platform runs and every connection type is validated (fail-open).
+- the branch changes, against `main` (its merge base with `main`; for a merge-queue branch
+  see [In the merge queue](#in-the-merge-queue)), one of:
+  - packaging (`requirements*`, `Dockerfile`, `.dockerignore`, `resources/`,
+    `scripts/select_integrations.py`, `scripts/select_requirements.py`). The run is then
+    for the platforms the impact map lists in `platforms`. If the impact map is missing or
+    fails, every wired platform runs and every connection type is validated (fail-open);
+  - Layer 3's own code: anything under `scripts/layer3/` except its `.md` files (the job
+    scripts and the [expected-warning lists](#expected-warnings)). Every wired platform
+    then runs and every connection type is validated, whatever else the branch changes, so
+    a break in those scripts shows on the pull request that makes it and not on the next
+    packaging change in the queue. This is not a packaging change: it adds no image check,
+    no slim job and no impact-map checklist. `.circleci/` is deliberately not a trigger,
+    although the jobs are defined there: a pull request that only changes it has to get
+    through the queue without Layer 3 ([Switching it off](#switching-it-off)). A change to
+    the jobs themselves is tested by a branch that also changes packaging or
+    `scripts/layer3/`.
 
 It passes two pipeline parameters to the continuation: `layer3_platforms` and
 `layer3_connection_types` (csv of REST v2 connection types; `all` when the impact map gave
@@ -39,9 +56,112 @@ Per platform (AWS shown), with context `apollo-agent-layer3`:
 | job | what it does |
 |---|---|
 | `layer3-build-push-aws` (after `run-linter`) | Assumes the build role with CircleCI OIDC (`$CIRCLE_OIDC_TOKEN_V2`). Builds the `lambda` image as `<next>rc<pipeline>` (the `generate-version-number-dev` version, `build_number` = pipeline number, `--provenance=false`: a single-platform manifest), runs the image contract checks on it and pushes it to the Layer 3 repository. Records the pushed image's manifest digest in `.l3/branch-image.json` (`ci_steps.py record-image`) and persists that one file to the workspace ([by digest](#updates-are-by-digest-never-by-tag)). Then mirrors the latest release (highest `v*` tag reachable from `origin/main`) as tag `<release>` if it is not there yet ([release mirror](#the-release-mirror)). |
-| `layer3-run-aws` (after the build) | Attaches the workspace (the branch image's digest). Writes the test connection ids from the context to a file. Assumes the run role (2 h session). Acquires the test agent's lease (`scripts/layer3/agent_lease.py`, waits up to 45 min for another branch) and renews it in a background step; every later step first checks it still holds the lease and fails at once if it was lost. Checks the release tag is the published image ([release mirror](#the-release-mirror)) and writes the checked digest to `.l3/release-image.json`, then updates the test agent's Lambda function twice (`ci_steps.py update-image --digest`: `UpdateFunctionCode` with `<repo>@sha256:<digest>`, then waits for `LastUpdateStatus` `Successful`, failing on `Failed` or after 10 min, and fails unless the function's `CodeSha256` is that digest): to the release's digest (reset), then to the branch image's digest (upgrade). Waits for agent health to report the branch version, build and image digest (`mc_check.py health --expect-image-digest`), runs the [gate](#the-gate), and releases the lease (`when: always`). |
+| `layer3-run-aws` (after the build) | Attaches the workspace (the branch image's digest). Writes the test connection ids from the context to a file. Assumes the run role (2 h session). Acquires the test agent's lease (`scripts/layer3/agent_lease.py`, waits up to 20 min for another branch; [why 20](#the-lease-wait)) and renews it in a background step; every later step first checks it still holds the lease and fails at once if it was lost. Checks the release tag is the published image ([release mirror](#the-release-mirror)) and writes the checked digest to `.l3/release-image.json`, then updates the test agent's Lambda function twice (`ci_steps.py update-image --digest`: `UpdateFunctionCode` with `<repo>@sha256:<digest>`, then waits for `LastUpdateStatus` `Successful`, failing on `Failed` or after 10 min, and fails unless the function's `CodeSha256` is that digest): to the release's digest (reset), then to the branch image's digest (upgrade). Waits for agent health to report the branch version, build and image digest (`mc_check.py health --expect-image-digest`), runs the [gate](#the-gate), and releases the lease (`when: always`). |
 
 The lease makes branches take turns on the single test agent.
+
+### The lease wait
+
+A run waits up to 20 minutes (`--wait 1200` in `layer3-run`, also the default of
+`agent_lease.py acquire`) for the lease, then fails (exit 3). The limit comes from the
+merge queue: GitHub drops an entry whose checks have not reported after 60 minutes. A run
+normally holds the agent for much less than the wait, so a run that waits the full
+20 minutes had several runs ahead of it. The value is the same for feature branches: one
+number, and a branch run that fails on it is rerun.
+
+The shorter wait leaves room, it does not guarantee the 60 minutes. A typical run (no wait
+or a short one, image updates and health that answer quickly, validations that pass the
+first time) fits. The limits of the steps do not add up to less than
+60 minutes: 20 for the lease, 10 for each of the two image updates, 10 for health, and
+validation with up to 15 minutes per connection and 3 runs 90 s apart, on top of the
+setup job, `run-linter` and the image build. A run where several of those go to their
+limit takes longer than the queue waits. GitHub then drops the entry by itself: no step of
+the job fails and its log has no error, the job is still running or is cancelled. Put the
+pull request back in the queue, and look at the step that took long.
+
+### In the merge queue
+
+A merge-queue pipeline runs the same two jobs, with the same context and parameters, under
+the same conditions. Two things differ.
+
+**It is required.** In `build-ok`'s `requires`, the line `layer3-run-aws` carries a
+`# layer3-required:aws` marker. The setup keeps that line only in a merge-queue pipeline
+whose Layer 3 jobs it kept. Everywhere else it removes the line, so a feature branch is
+never blocked, and a queue pipeline with nothing that [triggers Layer 3](#what-runs-when)
+(or with `layer3_enabled` false) has no Layer 3 job and nothing in `build-ok` that waits for one.
+
+**What "changes packaging" means there.** A queue branch is `main` plus the queued pull
+request plus the pull requests ahead of it in the queue. The setup diffs it against its
+merge base with `main`, as it does for a feature branch, so the diff holds all of those
+changes: Layer 3 runs when any of them changes packaging, which is right, because the
+image built from the queue branch has them all. Once the entries ahead have merged, `main`
+has moved and they are no longer in the diff. The image contract checks don't go through
+this: the queue's build jobs check every image they build, whatever changed.
+
+**A required check is not skipped by accident.** What the setup does when it cannot work
+out the change:
+
+| what fails | feature branch | merge queue |
+|---|---|---|
+| the changed files cannot be listed (the setup log says `could not diff against origin/main`), or the selection itself fails | no Layer 3 | every wired platform, every connection type, required |
+| the impact map is missing, fails or prints something unexpected, with a packaging change | every wired platform, every connection type | the same, and required |
+| the impact map's `platforms` or `connection_types` has a value the setup cannot use (not a known platform, not a plain connection type name), with a packaging change | the value is dropped; what is left runs, or nothing | every wired platform, every connection type, required |
+
+On a branch nothing waits for Layer 3, so an unknown change means no run. In the queue
+that would let a packaging change merge unchecked, so the run happens in full; the setup
+log says `the changed files of this merge-queue build are unknown`. A change known to have
+no packaging change and no change to Layer 3's own code never runs Layer 3, in either
+place. A list the impact map leaves empty is believed in both: no platform or no
+connection type affected means no run.
+
+CircleCI's fork markers are not read for a merge-queue branch: GitHub creates it in this
+repository, so it has the context, and a stray `CIRCLE_PR_REPONAME` does not switch a
+required check off.
+
+Branches the roles don't trust (Dependabot, the AI agents) never run Layer 3 themselves,
+but their pull requests go through the queue like any other once a person has approved
+them, and a change that [triggers Layer 3](#what-runs-when) gets it there: the queue
+branch is created by GitHub in this repository, under `gh-readonly-queue/`. So through
+the merge queue, code from pull requests opened by Dependabot and by automated agents does
+run under the Layer 3 roles, after a person approved the pull request and queued it. An
+approval is not dismissed by a later push to the pull request, so the code that is queued
+can be newer than the code that was approved. This is an accepted limit; what the roles
+can reach is in [Roles](#roles).
+
+Other things to know about a queue run:
+
+- **Separate from the release-candidate images.** The queue pipeline also builds the
+  `queue-agent` images and upgrades the prod golden agents with them. Layer 3 builds its
+  own `lambda` image and pushes it to the Layer 3 repository. Its jobs wait only for
+  `run-linter`; they neither wait for the queue's image builds or golden-agent jobs nor
+  hold them up. Only `build-ok` waits for all of them.
+- **Same version.** Both use `generate-version-number-dev`: `<next>rc<pipeline>`, build
+  number = pipeline number, in the build job (image build arguments) and in the run job
+  (what health must report). The golden agents' images have the same version, in other
+  repositories.
+- **One test agent for everyone.** The queue builds one entry at a time, so queue entries
+  don't wait for each other; they share the test agent with feature-branch runs through
+  the lease, first come first served, with no priority for the queue. A run that waits
+  20 minutes for the lease fails ([the lease wait](#the-lease-wait)), and in the queue that
+  fails the entry. The waits and retries are the same as on a branch (lease wait 20 min,
+  each image update 10 min, health 10 min, validation 3 runs 90 s apart).
+- **A cancelled run.** When an entry leaves the queue, its pipeline can be cancelled before
+  the job releases the lease. The lease is then free 10 minutes after its last renewal, and
+  the next run resets the agent to the release image before anything else.
+
+**When it fails in the queue.** `build-ok` does not run, so the pull request does not
+merge and leaves the queue, as with a failed golden-agent job. The
+`layer3-run-aws` (or `layer3-build-push-aws`) log says why:
+
+- the gate failed (a connection ended FAIL, see [The gate](#the-gate)): the change breaks a
+  connection type on a real agent. Fix it on the pull request's branch and queue it again;
+- the lease wait timed out, the release image is [not published
+  yet](#the-release-mirror), or another failure that is not about the change: put the pull
+  request back in the queue. "Rerun workflow from failed" in CircleCI also reruns the
+  job, but it only helps while GitHub still has the entry in the queue.
+
+To retry on the branch first, push the fix: the branch pipeline runs Layer 3 again, without
+blocking anything.
 
 ### Updates are by digest, never by tag
 
@@ -237,6 +357,12 @@ its secrets. That restriction only decides who can read these variables. It does
 who can assume the roles: the role ARNs are not secret, and any job of an org branch can get
 an OIDC token the roles trust (see [Roles](#roles)).
 
+Layer 3 runs in the merge queue, so both have to admit merge-queue branches
+(`gh-readonly-queue/*`) as well as feature branches: the context's restriction, or the jobs
+there fail without the context's variables, and the roles' trust, or they fail when they
+assume the role. Either way the run job is required in the queue, so every queued change
+that [triggers Layer 3](#what-runs-when) would fail there until both admit those branches.
+
 | variable | used by | what |
 |---|---|---|
 | `AWS_REGION` | build, run | region of the Layer 3 registry, lease table and test agent |
@@ -288,18 +414,37 @@ of them exist, and `layer3_enabled` defaults to `true` in `.circleci/config.yml`
   and a branch keeps the old default until it has that change (until it merges `main`).
 - Stop every run: nothing in this repository does that. An org admin can remove the
   variables from the context `apollo-agent-layer3`: the jobs then fail on their check of
-  the context, before they reach AWS (they are not required by `build-ok`). The roles
-  themselves are Security's (see [Roles](#roles)).
+  the context, before they reach AWS. That also fails every merge-queue entry that
+  runs Layer 3, because `build-ok` requires the run job there: do it together with
+  one of the two changes below. The roles themselves are Security's (see [Roles](#roles)).
 
-To make it required later, add `layer3-run-aws` to `build-ok`'s `requires`, inside `layer3`
-markers like the `image-check` lines.
+The switch covers the merge queue too: with `layer3_enabled` false the setup removes the
+Layer 3 jobs and `build-ok`'s line for them, so nothing blocks. A queue pipeline is started
+by GitHub with the default, so to unblock the queue (the test agent is down, say) the
+default has to change on `main`, which needs a pull request through the queue itself; one
+that only changes `.circleci/` has no packaging change, is not a
+[Layer 3 trigger](#what-runs-when) and is not held by Layer 3 (a test keeps it that way).
+
+- Keep it running in the queue without blocking: remove the `layer3-run-aws` line (the one
+  marked `# layer3-required:aws`) from `build-ok`'s `requires` in
+  `.circleci/continue_config.yml`.
+- Don't run it in the queue at all: add `/^gh-readonly-queue\/.*/` back to the `ignore`
+  filters of both jobs and make `select_layer3` in `pipeline_setup.py` return nothing for
+  the queue.
+
+To require another platform in the queue, add its run job to `build-ok`'s `requires` with a
+`# layer3-required:<platform>` marker. To require Layer 3 on feature branches as well,
+use a `# layer3:<platform>` marker on that line instead (kept wherever the jobs are).
 
 ## Adding GCP or Azure
 
 Add the platform to the `platform` enum of `layer3-build-push` and `layer3-run`, its
 credential steps under a `when: equal [<platform>, << parameters.platform >>]` (like the AWS
 ones), and a `# layer3:begin <platform>` / `# layer3:end <platform>` block in the workflow
-with its context variable names. The setup picks up wired platforms from the markers.
+with its context variable names. The setup picks up wired platforms from the markers. Add
+`layer3-run-<platform>` to `build-ok`'s `requires` with a `# layer3-required:<platform>`
+marker to make it required in the merge queue (a test expects one such line per wired
+platform).
 
 ## Reproducing a run locally
 
@@ -344,7 +489,7 @@ push` prints the digest.
 |---|---|
 | `.circleci/config.yml` | `layer3_enabled`; passes the setup's selection to the continuation |
 | `.circleci/continue_config.yml` | jobs `layer3-build-push`, `layer3-run`, commands `layer3-release-version`, `layer3-lease-check` |
-| `scripts/image_checks/pipeline_setup.py` | which platforms and connection types run |
+| `scripts/image_checks/pipeline_setup.py` | which platforms and connection types run (`PACKAGING_PATTERNS`, `LAYER3_PATTERNS`), and whether `build-ok` requires the run |
 | `scripts/layer3/ci_steps.py` | OIDC role assumption, quiet docker runs with redaction, release mirror and digest check, image digest records, connection ids file, Lambda image update by digest, the gate |
 | `scripts/layer3/agent_lease.py`, `scripts/layer3/mc_check.py` | lease and Monte Carlo checks ([README](../scripts/layer3/README.md)) |
 | `scripts/layer3/expected_warnings.toml` | [warnings expected on every run](#expected-warnings), per connection type |

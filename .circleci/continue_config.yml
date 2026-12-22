@@ -54,7 +54,7 @@ commands:
       target:
         description: Check profile in scripts/image_checks/check_image.py
         type: enum
-        enum: ["generic", "aws_proxied", "cloudrun", "lambda", "azure"]
+        enum: ["proxied", "aws_proxied", "cloudrun", "lambda", "azure"]
       version:
         description: Expected "<code_version>,<build_number>" in the image's version file
         type: string
@@ -429,7 +429,7 @@ jobs:
   # impact map selects (see .circleci/config.yml and scripts/image_checks/pipeline_setup.py).
   # With `integrations` set, a slim image (docs/slim-builds-ci.md): the build argument
   # MCD_INTEGRATIONS selects what it ships, and the checks read the selection from the image.
-  # A slim generic image also needs `cloud` (MCD_CLOUD): the other targets follow their own.
+  # A slim proxied image also needs `cloud` (MCD_CLOUD): the other targets follow their own.
   image-check:
     machine:
       image: ubuntu-2204:current
@@ -437,13 +437,13 @@ jobs:
       target:
         description: Dockerfile stage to build and check
         type: enum
-        enum: ["generic", "cloudrun", "lambda", "azure"]
+        enum: ["proxied", "cloudrun", "lambda", "azure"]
       integrations:
         description: MCD_INTEGRATIONS build argument; "all" builds the full image
         type: string
         default: all
       cloud:
-        description: MCD_CLOUD build argument (aws, gcp, azure, none), for a slim generic image only
+        description: MCD_CLOUD build argument (aws, gcp, azure, none), for a slim proxied image only
         type: string
         default: ""
     steps:
@@ -515,9 +515,10 @@ jobs:
               --shard "$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"
 
   # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
-  # its connections through Monte Carlo. Only on org feature branches with a packaging change,
-  # and only while the setup's layer3_enabled parameter is true (its default); not part of
-  # build-ok.
+  # its connections through Monte Carlo. Only on org feature branches and merge-queue
+  # branches with a packaging change or a change to scripts/layer3/, and only while the
+  # setup's layer3_enabled parameter is true (its default). Where build-ok waits for the
+  # run job: see build-ok's requires in the build-and-deploy workflow.
   # No Terraform: the run job points the test agent's Lambda function at the release image
   # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
   # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
@@ -709,16 +710,21 @@ jobs:
           steps:
             - run:
                 name: Assume the run role (CircleCI OIDC)
-                # Long enough for the lease wait (45m), two image updates, health and validation.
+                # Long enough for the lease wait (20m), two image updates, health and validation.
                 command: |
                   "$L3_PY" scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.run_role_env >>" \
                     --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
       - run:
           name: Acquire the test agent lease
-          no_output_timeout: 50m
+          # --wait 1200: the script waits up to 20 minutes for a busy agent, then exits 3 with
+          # its own message; no longer, because the merge queue drops an entry whose checks
+          # take over 60 minutes.
+          # no_output_timeout limits silence, not the step, and stays above --wait so the
+          # script's message is what ends a wait (a test checks it).
+          no_output_timeout: 25m
           command: |
             "$L3_PY" scripts/layer3/agent_lease.py acquire --table "$L3_LEASE_TABLE" --agent-id "$L3_AGENT_ID" \
-              --holder "$CIRCLE_BUILD_URL" --branch "$CIRCLE_BRANCH" --wait 2700 --out "$L3_DIR/lease.json"
+              --holder "$CIRCLE_BUILD_URL" --branch "$CIRCLE_BRANCH" --wait 1200 --out "$L3_DIR/lease.json"
       - run:
           name: Hold the lease (background)
           background: true
@@ -1194,8 +1200,8 @@ workflows:
       # integrations at once exercise the selection's merge: one build covers all three. With
       # no cloud, the image must ship no cloud SDK at all.
       - image-check:
-          name: slim-image-check-generic
-          target: generic
+          name: slim-image-check-proxied
+          target: proxied
           integrations: oracle,sql-server
           cloud: none
           filters:
@@ -1215,17 +1221,17 @@ workflows:
           filters:
             tags:
               only: /.*/
-      # image-check:begin generic
+      # image-check:begin proxied
       - image-check:
-          name: image-check-generic
-          target: generic
+          name: image-check-proxied
+          target: proxied
           filters:
             branches:
               ignore:
                 - dev
                 - main
                 - /^gh-readonly-queue\/.*/
-      # image-check:end generic
+      # image-check:end proxied
       # image-check:begin cloudrun
       - image-check:
           name: image-check-cloudrun
@@ -1260,13 +1266,16 @@ workflows:
                 - /^gh-readonly-queue\/.*/
       # image-check:end azure
       # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
-      # layer3_enabled is true (its default) and the impact map selects the platform on a
-      # feature branch.
+      # layer3_enabled is true (its default) and the impact map selects the platform, or
+      # scripts/layer3/ changed, on a feature branch or a merge-queue branch
+      # (gh-readonly-queue/*).
       # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
       # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
       # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in
       # scripts/image_checks/pipeline_setup.py, on both jobs.
-      # Not required by build-ok.
+      # These jobs build their own image and wait only for run-linter: nothing here depends
+      # on the queue's image builds or golden-agent jobs, and those don't wait for these.
+      # Where build-ok waits for layer3-run-aws: see its requires (the layer3-required line).
       # layer3:begin aws
       - layer3-build-push:
           name: layer3-build-push-aws
@@ -1283,7 +1292,6 @@ workflows:
               ignore:
                 - dev
                 - main
-                - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
                 - /^mcd-claude-orchestrator\/.*/
@@ -1309,7 +1317,6 @@ workflows:
               ignore:
                 - dev
                 - main
-                - /^gh-readonly-queue\/.*/
                 - /^pull\/.*/
                 - /^dependabot\/.*/
                 - /^mcd-claude-orchestrator\/.*/
@@ -2170,11 +2177,14 @@ workflows:
             - run-test-docker-azure
             - slim-core
             - slim-extras  # slim:extras
-            - slim-image-check-generic  # slim:image
-            - image-check-generic  # image-check:generic
+            - slim-image-check-proxied  # slim:image
+            - image-check-proxied  # image-check:proxied
             - image-check-cloudrun  # image-check:cloudrun
             - image-check-lambda  # image-check:lambda
             - image-check-azure  # image-check:azure
+            # Layer 3 run job: required in the merge queue only. The setup drops its line
+            # on other branches, and in a queue build whose Layer 3 jobs it removed.
+            - layer3-run-aws  # layer3-required:aws
             # no golden agent uses this image, so gate on it directly
             - build-and-push-queue-aws-proxied
             - gcp-prod-update-and-validate-golden-agent-merge-queue
@@ -2188,7 +2198,7 @@ workflows:
 
   # Nightly slim coverage (docs/slim-builds-ci.md): a scheduled pipeline on main with
   # slim_nightly=true. Every extra, and one slim image per shipped target: one integration, two
-  # integrations, Oracle, SQL Server (ODBC); each ships only its own cloud's SDK, the generic one
+  # integrations, Oracle, SQL Server (ODBC); each ships only its own cloud's SDK, the proxied one
 # GCP's (MCD_CLOUD). Nothing here needs a context or a secret.
   slim-nightly:
     when: << pipeline.parameters.slim_nightly >>
@@ -2204,8 +2214,8 @@ workflows:
           target: cloudrun
           integrations: databricks,postgres
       - image-check:
-          name: slim-image-check-generic-oracle
-          target: generic
+          name: slim-image-check-proxied-oracle
+          target: proxied
           integrations: oracle
           cloud: gcp
       - image-check:
