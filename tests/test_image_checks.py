@@ -261,8 +261,21 @@ def test_tls_reports_each_client_that_fails_the_handshake():
     ]
 
 
-def test_tls_fails_when_the_test_server_accepts_classical_groups():
-    result = {"openssl": "x", "control": TLS_OK, "clients": {"": TLS_OK}}
+@pytest.mark.parametrize(
+    "control",
+    [
+        TLS_OK,
+        {**TLS_REFUSED, "urllib3 create_urllib3_context": "ok"},
+        {"client": "Traceback ... ModuleNotFoundError"},
+        {
+            "ssl.create_default_context": "SSLError: ERROR_IN_SYSTEM_DEFAULT_CONFIG",
+            "urllib3 create_urllib3_context": "SSLError: ERROR_IN_SYSTEM_DEFAULT_CONFIG",
+        },
+        {},
+    ],
+)
+def test_tls_is_not_valid_unless_the_server_refuses_the_control(control):
+    result = {"openssl": "x", "control": control, "clients": {"": TLS_OK}}
     checker = FakeChecker("proxied", result)
     checker.check_tls()
     assert checker.report.failures[0].headline.startswith("tls check is not valid")
@@ -315,7 +328,7 @@ def test_probe_imports_reports_errors():
 def test_probe_tls_handshakes_with_the_mlkem_only_server():
     result = _probe({"mode": "tls", "client_confs": [""]})
     assert result is not None and "fatal" not in result, result
-    assert "ok" not in result["control"].values()
+    assert all("HANDSHAKE_FAILURE" in v for v in result["control"].values())
     assert result["clients"][""] == TLS_OK
 
 
