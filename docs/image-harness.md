@@ -656,7 +656,8 @@ failed and every check ran (warnings allowed); 1 a validation failed, a check di
 (`BACKEND`: its integration is unvalidated, so run it again), an entry of the
 validations file was skipped by Monte Carlo (`SKIP`), nothing was validated (every run
 `SKIP` or `BACKEND`), Monte Carlo or Docker refused a step of the test agent's setup (such as
-the deployment limit or the plan), or something was left behind; 2 a usage error or a
+the deployment limit or the plan), Python could not verify Monte Carlo's TLS certificate (see
+the CA certificates note below), or something was left behind; 2 a usage error or a
 read-only pre-check stopped the run before anything was created; 130 interrupted.
 
 ### Limits and prerequisites
@@ -672,6 +673,16 @@ read-only pre-check stopped the run before anything was created; 130 interrupted
   A validation that fails for network reasons says nothing about the image.
 - **One agent per deployment**, which is why `test-agent` always creates its own deployment
   and never touches yours.
+- **CA certificates for Python.** The harness calls Monte Carlo over HTTPS with the Python
+  that runs it, which must be able to verify the API's certificate. Python from python.org on
+  macOS ships without CA certificates until you run `Install Certificates.command` in its
+  folder under `/Applications` (for example `/Applications/Python 3.12/`). Without them, the
+  first call fails certificate verification ("unable to get local issuer certificate"): the
+  harness does not retry the call, stops with exit status 1 and says what to do. Run that
+  command, or set `SSL_CERT_FILE` to a CA bundle file (behind a TLS-inspecting proxy, one that
+  includes the proxy's CA), or use another Python such as Homebrew's. The harness prints the
+  reason the verification failed: a hostname mismatch points at the `--api-url` host instead,
+  and an expired or not yet valid certificate at the machine's clock.
 
 What a PASS proves: Monte Carlo's connection validations for those credentials succeeded
 through an agent running the image, the same path production uses. What it does not prove:

@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import re
+import ssl
 import sys
 import time
 import tomllib
@@ -90,6 +91,36 @@ class HttpError(Exception):
 
 class BackendError(Exception):
     """The API did not answer usably after the retries (rate limit, 5xx, network, deadline)."""
+
+
+class CertificateError(BackendError):
+    """Python could not verify the API's TLS certificate. Not retried: it fails the same way
+    every time until the cause is fixed. ``reason`` is OpenSSL's, possibly empty."""
+
+    def __init__(self, reason: str = "") -> None:
+        super().__init__(
+            "TLS certificate verification failed" + (f" ({reason})" if reason else "")
+        )
+        self.reason = reason
+
+
+def _verification_error(error: BaseException) -> ssl.SSLCertVerificationError | None:
+    for candidate in (error, getattr(error, "reason", None)):
+        if isinstance(candidate, ssl.SSLCertVerificationError):
+            return candidate
+    return None
+
+
+def is_certificate_error(error: BaseException) -> bool:
+    """A TLS certificate verification failure, raw or wrapped in a urllib URLError."""
+    return _verification_error(error) is not None
+
+
+def certificate_error(error: BaseException) -> CertificateError:
+    """The CertificateError for a verification failure, with OpenSSL's reason (a missing
+    issuer certificate, a hostname mismatch, an expired certificate, ...)."""
+    found = _verification_error(error)
+    return CertificateError(str(getattr(found, "verify_message", None) or ""))
 
 
 @dataclass
@@ -191,11 +222,14 @@ def request_with_retry(
     timeout: float = REQUEST_TIMEOUT,
 ) -> Response:
     """Retry 429/5xx/network errors RETRIES times (honoring Retry-After), then raise
-    BackendError. Other HTTP errors raise HttpError at once."""
+    BackendError. Other HTTP errors raise HttpError at once, a certificate verification
+    failure CertificateError."""
     for attempt in range(RETRIES + 1):
         try:
             return http(method, url, headers, body, timeout)
         except Exception as error:  # noqa: BLE001 - classified right below
+            if is_certificate_error(error):
+                raise certificate_error(error) from None
             if not is_transient(error):
                 raise
             if attempt == RETRIES:

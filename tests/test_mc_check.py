@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import ssl
 import sys
 import threading
 import urllib.error
@@ -1261,3 +1262,50 @@ def test_http_refuses_redirects_so_the_key_stays_home(method):
         other.shutdown()
     assert raised.value.status == 302
     assert seen == []
+
+
+def _verification_error(reason: str) -> ssl.SSLCertVerificationError:
+    error = ssl.SSLCertVerificationError(1, f"certificate verify failed: {reason}")
+    error.verify_message = reason  # set by the ssl module on a real failure
+    return error
+
+
+@pytest.mark.parametrize("wrapped", [True, False], ids=["URLError", "raw"])
+def test_certificate_failure_is_not_retried(fake, clock, wrapped):
+    error = _verification_error("unable to get local issuer certificate")
+    fake.add(
+        "GET",
+        "/api/v2/deployments",
+        urllib.error.URLError(error) if wrapped else error,
+    )
+    with pytest.raises(mc.CertificateError) as raised:
+        mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
+    assert isinstance(
+        raised.value, mc.BackendError
+    )  # callers that know BackendError only
+    assert str(raised.value) == (
+        "TLS certificate verification failed (unable to get local issuer certificate)"
+    )
+    assert raised.value.reason == "unable to get local issuer certificate"
+    assert len(fake.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_certificate_failure_without_a_reason(fake, clock):
+    fake.add(
+        "GET",
+        "/api/v2/deployments",
+        urllib.error.URLError(ssl.SSLCertVerificationError(1, "fake")),
+    )
+    with pytest.raises(mc.CertificateError) as raised:
+        mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
+    assert str(raised.value) == "TLS certificate verification failed"
+    assert raised.value.reason == ""
+
+
+def test_other_network_errors_are_still_retried(fake, clock):
+    fake.add("GET", "/api/v2/deployments", urllib.error.URLError("reset"))
+    with pytest.raises(mc.BackendError) as raised:
+        mc.request_with_retry("GET", f"{BASE}/api/v2/deployments", {})
+    assert not isinstance(raised.value, mc.CertificateError)
+    assert len(fake.calls) == 4
