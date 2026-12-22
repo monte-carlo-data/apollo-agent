@@ -484,7 +484,9 @@ def handshake(name, make):
                 reply = tls.recv(2)
         if reply != b"ok":
             results[name] = f"no reply from the server ({reply!r})"
-        elif len(hellos) != 1:
+        elif not hellos:
+            results[name] = "no ClientHello seen: ssl._msg_callback did not run"
+        elif len(hellos) > 1:
             results[name] = (
                 f"{len(hellos)} ClientHellos: the first had no X25519MLKEM768 key share"
                 " (HelloRetryRequest)"
