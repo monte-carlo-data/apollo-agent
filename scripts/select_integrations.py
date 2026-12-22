@@ -65,7 +65,7 @@ if sys.version_info < (3, 11):
 
 import tomllib  # noqa: E402 (needs the version check above)
 
-import select_requirements  # noqa: E402
+import select_requirements  # noqa: E402 (needs the version check above)
 
 ALL_INTEGRATIONS = select_requirements.ALL_INTEGRATIONS
 ENV_NAME = "MCD_INTEGRATIONS"

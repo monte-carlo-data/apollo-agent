@@ -172,10 +172,13 @@ a `proxied` one with `MCD_CLOUD=azure`).
   when the agent runs.
 - Only the system packages core and the listed integrations need (see
   [System packages](#system-packages)): a Snowflake-only image has no ODBC driver, no Oracle
-  Instant Client and no Kerberos tools.
-- The subset installs without resolving anything (`pip install --no-deps`) and the build runs
-  `pip check`, so a subset missing a dependency fails the build instead of pulling an unpinned
-  package from the index.
+  Instant Client and no Kerberos tools. The subset installs without resolving anything
+  (`pip install --no-deps`) and the build runs `pip check`, so a subset missing a dependency
+  fails the build instead of pulling an unpinned package from the index.
+
+How much smaller: the Python packages of the integrations you leave out, and the system
+packages of `sql-server` and `oracle` unless you list them, which are most of the saving; see
+[System packages](#system-packages) for measured sizes per target.
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
   `IntegrationNotAvailableError` ([integrations.md](integrations.md)).

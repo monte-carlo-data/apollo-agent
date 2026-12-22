@@ -575,19 +575,94 @@ class Outcome:
     notes: list[str] = field(default_factory=list)
     # The validations' own messages: printed only with --show-messages, never written.
     messages: list[str] = field(default_factory=list)
+    # Every validation Monte Carlo ran, in its order: name, description, outcome and how many
+    # errors and warnings it reported. Never their messages. Names and descriptions are kept
+    # whole here and made printable only when shown (shown_validations), after redaction.
+    validations: list[dict[str, Any]] = field(default_factory=list)
 
-    def as_dict(self) -> dict[str, Any]:
+    def shown_failures(self, out: Any) -> list[dict[str, str]]:
+        """The failed validations as printed and written: a name of a run that listed
+        validations is shown as in the listing; with none, the name is the harness's or Layer
+        3's own marker, "(run)", kept as it is."""
+        if not self.validations:
+            return [dict(v) for v in self.failed_validations]
+        return [
+            {"name": shown_name(out, v["name"]), "outcome": v["outcome"]}
+            for v in self.failed_validations
+        ]
+
+    def as_dict(self, out: Any) -> dict[str, Any]:
         return {
             "name": self.name,
             "type": self.kind,
             "outcome": self.outcome,
             "refused_integration": self.refused_integration,
-            "failed_validations": [
-                {"name": v["name"], "outcome": v["outcome"]}
-                for v in self.failed_validations
-            ],
+            "failed_validations": self.shown_failures(out),
+            "validations": shown_validations(out, self.validations),
             "notes": self.notes,
         }
+
+
+def _count(value: Any) -> int:
+    return len(value) if isinstance(value, list) else 0
+
+
+_NOT_A_NAME_RE = re.compile(r"[^\w.-]")
+
+
+def _redacted(out: Any, text: str) -> str:
+    return redact_text(out.redact, text, getattr(out, "known", ()))
+
+
+def shown_name(out: Any, name: str) -> str:
+    """A validation's name as the harness prints and writes it, in the listing and in the
+    failures alike: redacted first, then one word (any other character becomes ``?``, the
+    redaction marker excepted) so that it cannot fake a column, then cut."""
+    parts = _redacted(out, name).split(stage1.REDACTED)
+    word = stage1.REDACTED.join(_NOT_A_NAME_RE.sub("?", part) for part in parts)
+    return stage1.one_line(word, 120)
+
+
+def shown_description(out: Any, description: str) -> str:
+    """Redacted first, then one line with single spaces (the listing separates its columns
+    with two), then cut: a cut or a collapse first could break a secret's match."""
+    return stage1.one_line(" ".join(_redacted(out, description).split()), 120)
+
+
+def shown_validations(
+    out: Any, validations: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    return [
+        {
+            **v,
+            "name": shown_name(out, v["name"]),
+            "description": shown_description(out, v["description"]),
+        }
+        for v in validations
+    ]
+
+
+def list_validations(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every validation of a run, classified as Layer 3 classifies one (PASS, FAIL, WARN, or
+    SKIP: not run, such as after a failed prerequisite). Names and descriptions are Monte
+    Carlo's own words (redacted like everything else when printed or written); the errors and
+    warnings are counted, never copied.
+    """
+    return [
+        {
+            # Raw, as Layer 3 names a failed one: shown_name makes it printable, after
+            # redaction (made printable first, a secret would no longer match).
+            "name": str(v.get("name") or "?"),
+            "description": (
+                v["description"] if isinstance(v.get("description"), str) else ""
+            ),
+            "outcome": mc.classify_validation(v),
+            "errors": _count(v.get("errors")),
+            "warnings": _count(v.get("warnings")),
+        }
+        for v in run.get("validations") or []
+        if isinstance(v, dict)
+    ]
 
 
 def _texts(
@@ -637,14 +712,16 @@ def classify(
         name,
         kind,
         layer3.outcome,
+        # Raw: shown_failures makes the names printable, after redaction.
         [
-            {"name": stage1.one_line(v["name"], 120), "outcome": v["outcome"]}
+            {"name": v["name"], "outcome": v["outcome"]}
             for v in layer3.failed_validations
         ],
     )
+    result.validations = list_validations(run)
     texts = _texts(run)
-    # Cut only when printed, after redaction: a cut first could split a secret.
-    result.messages = [stage1.one_line(t) for t in texts]
+    # Raw: made one line and cut only when printed, after redaction (summarize).
+    result.messages = texts
     # Only an error is a refusal: a warning quoting the words does not fail a passing run.
     result.refused_integration = refused_integration(_texts(run, ("errors",)))
     if result.refused_integration:
@@ -1551,12 +1628,26 @@ def validate_connections(
 # -- report ------------------------------------------------------------------------------------
 
 
+def print_validations(validations: list[dict[str, Any]], out: Any) -> None:
+    """One line per validation: outcome, name, description, and the number of errors and
+    warnings (their messages only with --show-messages)."""
+    validations = shown_validations(out, validations)
+    width = max((len(v["name"]) for v in validations), default=0)
+    for v in validations:
+        counts = "".join(
+            f"  {key}={v[key]}" for key in ("errors", "warnings") if v[key]
+        )
+        line = f"    {v['outcome']:<4}  {v['name']:<{width}}  {v['description']}"
+        out.print(line.rstrip() + counts)
+
+
 def summarize(outcomes: list[Outcome], out: Any) -> dict[str, int]:
     for result in outcomes:
         out.print(f"{result.name} ({result.kind}): {result.outcome}")
+        print_validations(result.validations, out)
         for note in result.notes:
             out.print(f"  - {note}")
-        for failed in result.failed_validations:
+        for failed in result.shown_failures(out):
             out.print(f"  - {failed['name']}: {failed['outcome']}")
         for message in result.messages:
             text = redact_text(out.redact, message, getattr(out, "known", ()))
@@ -1778,6 +1869,7 @@ def run(
                 else:
                     context["error"] = f"the harness failed: {type(error).__name__}"
                 report = _report(
+                    out,
                     context,
                     outcomes,
                     "interrupted" if interrupted else "fail",
@@ -1829,7 +1921,7 @@ def run(
             )
         if context.get("rollback"):
             out.print(ROLLBACK)
-        report = _report(context, outcomes, "fail" if failed else "pass", counts)
+        report = _report(out, context, outcomes, "fail" if failed else "pass", counts)
         if args.json_path and not write_json(args.json_path, report, out):
             return EXIT_FAIL
         return EXIT_FAIL if failed else EXIT_OK
@@ -1838,6 +1930,7 @@ def run(
 
 
 def _report(
+    out: Any,
     context: dict[str, Any],
     outcomes: list[Outcome],
     result: str,
@@ -1853,7 +1946,7 @@ def _report(
         **context,
         "result": result,
         "counts": counts,
-        "results": [o.as_dict() for o in outcomes],
+        "results": [o.as_dict(out) for o in outcomes],
     }
 
 

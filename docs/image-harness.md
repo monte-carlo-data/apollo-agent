@@ -618,24 +618,39 @@ refuses the agent's validations as "needs to be upgraded", and the harness says 
 
 One line per validated connection or set of credentials, `PASS`, `WARN` (validated, with a
 warning), `FAIL`, `EXPECTED` (an `expect_refused` integration was refused), `SKIP` or `BACKEND`
-(Monte Carlo did not finish the run), with the names of the validations that failed, then a
-summary:
+(Monte Carlo did not finish the run). Under it, every validation Monte Carlo ran, in its order:
+its outcome (`PASS`, `WARN`, `FAIL`, or `SKIP`: not run, such as after a failed prerequisite),
+name and description, and how many errors or warnings it reported. Then the notes and the
+names of the validations that failed, and a summary:
 
 ```text
 warehouse (postgres): PASS
+    PASS  validate_self_hosted_credentials  Customer managed credentials
+    PASS  validate_connection               Connect to database
+    PASS  validate_storage_access           Storage bucket
+    PASS  validate_list_projects            Projects
+    PASS  validate_table_metadata           Tables
 orders (snowflake): FAIL
+    FAIL  validate_connection      Connect to database  errors=1
+    SKIP  validate_table_metadata  Tables
   - refused: this image was built without snowflake. Expected if you left snowflake out of MCD_INTEGRATIONS on purpose; otherwise rebuild with it
   - validate_connection: FAIL
 summary: FAIL=1 PASS=1 EXPECTED=0 WARN=0 SKIP=0 BACKEND=0
 ```
 
+The validation names and descriptions come from Monte Carlo, not from your data source, and
+are redacted like the rest of the output. A name is then shown as one word (any character
+other than a letter, digit, `_`, `.` or `-` becomes `?`) and a description as one line; the
+errors and warnings are only counted here.
+
 An integration left out of the image is refused by the agent with "This agent image was built
 without ..."; the harness reports that as a FAIL that names the integration, or as `EXPECTED`
 with `expect_refused`. The validations' own messages can name hosts, users or databases, so
 they are printed only with `--show-messages`, to stderr, with known secrets redacted
-(best-effort). `--json PATH` writes the outcomes, the agent's record and warnings, and the
-teardown steps; never a key, a token, a credential or a message. The report is written also
-when the run is interrupted (`"result": "interrupted"`) or fails unexpectedly, with the
+(best-effort). `--json PATH` writes the outcomes (each with its `validations`: name,
+description, outcome and the number of errors and warnings), the agent's record and warnings,
+and the teardown steps; never a key, a token, a credential or a message. The report is written
+also when the run is interrupted (`"result": "interrupted"`) or fails unexpectedly, with the
 teardown steps and anything left behind. Exit status: 0 something was validated, nothing
 failed and every check ran (warnings allowed); 1 a validation failed, a check did not run
 (`BACKEND`: its integration is unvalidated, so run it again), an entry of the

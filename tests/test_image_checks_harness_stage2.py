@@ -7,6 +7,7 @@ docker CLI. Every key, token and password here is obviously fake and built at ru
 import importlib.util
 import io
 import json
+import re
 import sys
 import tarfile
 import threading
@@ -929,6 +930,315 @@ def test_validate_connections_on_the_agents_deployment(api, docker, tmp_path):
     assert docker.calls == []
 
 
+def test_every_validation_is_listed_without_its_messages(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        }
+    ]
+    secret_text = "could not reach fake-host.example.invalid as fake-user"
+    steps = [
+        {**validation("validate_connection"), "description": "Connect to database"},
+        {
+            **validation("validate_storage_access", warnings=[{"cause": secret_text}]),
+            "description": "Storage bucket",
+        },
+        {
+            **validation(
+                "validate_list_projects",
+                errors=[
+                    {"cause": secret_text},
+                    {"friendly_message": secret_text},
+                    {"resolution": "grant fake-role-sentinel to fake-user-sentinel"},
+                ],
+            ),
+            "description": "Projects",
+            "is_prerequisite": True,
+            "additional_data": {"database": "fake-db-sentinel"},
+        },
+        {
+            "name": "validate_table_metadata",
+            "description": "Tables",
+            "status": "skipped",
+            "passed": None,
+            "errors": [],
+            "warnings": [],
+        },
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", steps)
+    report_path = tmp_path / "result.json"
+    code, out, err = run_harness(api, connections_args("--json", str(report_path)))
+    assert code == 1
+    lines = out.splitlines()
+    first = lines.index("pg (postgres): FAIL")  # the outcome line is unchanged
+    assert lines[first + 1 : first + 5] == [
+        "    PASS  validate_connection      Connect to database",
+        "    WARN  validate_storage_access  Storage bucket  warnings=1",
+        "    FAIL  validate_list_projects   Projects  errors=3",
+        "    SKIP  validate_table_metadata  Tables",
+    ]
+    assert "  - validate_list_projects: FAIL" in lines  # the failure list is unchanged
+    assert "summary: " in out
+    # The validations' messages stay behind --show-messages, in the output and the report.
+    text = report_path.read_text()
+    for sentinel in ("fake-host", "fake-user", "fake-role", "fake-db"):
+        assert sentinel not in out + err
+        assert sentinel not in text
+    report = json.loads(text)
+    assert report["schema_version"] == 1
+    assert report["results"][0]["validations"] == [
+        {
+            "name": "validate_connection",
+            "description": "Connect to database",
+            "outcome": "PASS",
+            "errors": 0,
+            "warnings": 0,
+        },
+        {
+            "name": "validate_storage_access",
+            "description": "Storage bucket",
+            "outcome": "WARN",
+            "errors": 0,
+            "warnings": 1,
+        },
+        {
+            "name": "validate_list_projects",
+            "description": "Projects",
+            "outcome": "FAIL",
+            "errors": 3,
+            "warnings": 0,
+        },
+        {
+            "name": "validate_table_metadata",
+            "description": "Tables",
+            "outcome": "SKIP",
+            "errors": 0,
+            "warnings": 0,
+        },
+    ]
+
+
+def test_validations_are_listed_for_credentials_too(api, docker, tmp_path):
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [{**validation("validate_connection"), "description": "Connect"}]
+    )
+    code, out, err = run_harness(api, agent_args(tmp_path, "--yes"))
+    assert code == 0, err
+    lines = out.splitlines()
+    first = lines.index("warehouse (postgres): PASS")
+    assert lines[first + 1] == "    PASS  validate_connection  Connect"
+    report = json.loads((tmp_path / "result.json").read_text())
+    assert report["results"][0]["validations"][0]["outcome"] == "PASS"
+
+
+def test_a_check_that_never_ran_lists_no_validations(api, docker, tmp_path):
+    api.connections = [
+        {"id": CONN_PG, "deployment_id": DEPLOYMENT, "connection_type": "postgres"}
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = 404
+    report_path = tmp_path / "result.json"
+    run_harness(
+        api, connections_args("--connection-id", CONN_PG, "--json", str(report_path))
+    )
+    report = json.loads(report_path.read_text())
+    assert report["results"][0]["validations"] == []
+
+
+def test_a_validation_name_cannot_forge_an_output_line(api, docker, tmp_path):
+    api.connections = [
+        {
+            "id": CONN_PG,
+            "name": "pg",
+            "deployment_id": DEPLOYMENT,
+            "connection_type": "postgres",
+        }
+    ]
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload(
+        "r1",
+        [{**validation("connect\nsummary: FAIL=0"), "description": "x\ny"}],
+    )
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 0
+    assert sum(line.startswith("summary:") for line in out.splitlines()) == 1
+    assert "    PASS  connect?summary??FAIL?0  x y" in out
+
+
+PG_CONNECTION = {
+    "id": CONN_PG,
+    "name": "pg",
+    "deployment_id": DEPLOYMENT,
+    "connection_type": "postgres",
+}
+
+
+def test_a_non_text_name_is_shown_the_same_in_the_listing_and_the_failures(
+    api, docker, tmp_path
+):
+    api.connections = [PG_CONNECTION]
+    step = {
+        **validation("x", errors=[{"cause": "fake"}]),
+        "name": {"en": "x"},
+        "description": ["Tables"],
+    }
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 1
+    lines = out.splitlines()
+    assert "    FAIL  ??en????x??  errors=1" in lines
+    assert "  - ??en????x??: FAIL" in lines
+
+
+def test_a_name_or_description_cannot_fake_the_count_column(api, docker, tmp_path):
+    api.connections = [PG_CONNECTION]
+    step = {**validation("g  errors=9"), "description": "Tables  warnings=9"}
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 0
+    assert "    PASS  g??errors?9  Tables warnings=9" in out.splitlines()
+
+
+def test_a_secret_in_a_description_is_redacted(api, docker, tmp_path):
+    api.connections = [PG_CONNECTION]
+    step = {**validation("connect"), "description": f"uses {API_SECRET}"}
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    report_path = tmp_path / "result.json"
+    code, out, err = run_harness(api, connections_args("--json", str(report_path)))
+    assert code == 0
+    assert API_SECRET not in out + err + report_path.read_text()
+    assert "    PASS  connect  uses " in out
+
+
+@pytest.mark.parametrize(
+    "secret, step, hidden, shown",
+    [
+        # Past the 120-character cut: redacted before the cut, so no prefix escapes.
+        (
+            "fake-long-secret-not-real",
+            {
+                "name": "connect",
+                "description": "d" * 105 + " fake-long-secret-not-real",
+            },
+            "fake-long",
+            "    PASS  connect  " + "d" * 105 + " " + harness.stage1.REDACTED,
+        ),
+        # Two spaces in a row: redacted before the description's spaces are collapsed.
+        (
+            "fake  spaced  secret",
+            {"name": "connect", "description": "uses fake  spaced  secret"},
+            "spaced",
+            "    PASS  connect  uses " + harness.stage1.REDACTED,
+        ),
+        # A "/" in a name: redacted whole before the name is made one word.
+        (
+            "fake/slash/secret",
+            {"name": "check-fake/slash/secret", "description": "Tables"},
+            "slash",
+            "    PASS  check-" + harness.stage1.REDACTED + "  Tables",
+        ),
+    ],
+)
+def test_a_secret_is_redacted_before_the_listing_reshapes_it(
+    api, docker, tmp_path, secret, step, hidden, shown
+):
+    # The secret is a credential of the validations file, which may hold any character.
+    api.runs["credentials/postgres/validate"] = run_payload(
+        "r1", [{**validation("x"), **step}]
+    )
+    report_path = tmp_path / "result.json"
+    argv = [
+        "validate-credentials",
+        "--deployment-id",
+        DEPLOYMENT,
+        "--validations",
+        str(write_validations(tmp_path)),
+        "--json",
+        str(report_path),
+    ]
+    code, out, err = run_harness(api, argv, extra_env={"WAREHOUSE_PASSWORD": secret})
+    assert code == 0, err
+    assert shown in out.splitlines()
+    assert hidden not in out + err
+    assert hidden not in report_path.read_text()
+
+
+@pytest.mark.parametrize(
+    "secret, hidden",
+    [
+        ("fake\tTabbed\tvalue", "Tabbed"),
+        ("fake\x01Ctrlx\x01value", "Ctrlx"),
+        ("fake\u00a0Nbspx\u00a0value", "Nbspx"),
+        ("fakeline1\nzq\nfakeline3", "zq"),
+    ],
+)
+def test_a_secret_with_control_characters_is_redacted_whole(
+    api, docker, tmp_path, secret, hidden
+):
+    # Redacted before anything is made printable: a tab, a control character or a line
+    # break turned into "?" or a space first would no longer match the secret.
+    step = {
+        **validation("c-" + secret, errors=[{"cause": "uses " + secret}]),
+        "description": "uses " + secret,
+    }
+    api.runs["credentials/postgres/validate"] = run_payload("r1", [step])
+    report_path = tmp_path / "result.json"
+    argv = [
+        "validate-credentials",
+        "--deployment-id",
+        DEPLOYMENT,
+        "--validations",
+        str(write_validations(tmp_path)),
+        "--show-messages",
+        "--json",
+        str(report_path),
+    ]
+    code, out, err = run_harness(api, argv, extra_env={"WAREHOUSE_PASSWORD": secret})
+    assert code == 1, err
+    redacted = harness.stage1.REDACTED
+    lines = out.splitlines()
+    assert f"    FAIL  c-{redacted}  uses {redacted}  errors=1" in lines
+    assert f"  - c-{redacted}: FAIL" in lines
+    report = report_path.read_text()
+    assert hidden not in out + err + report
+    listed = json.loads(report)["results"][0]
+    assert listed["validations"][0]["name"] == f"c-{redacted}"
+    assert listed["validations"][0]["description"] == f"uses {redacted}"
+    assert listed["failed_validations"][0]["name"] == f"c-{redacted}"
+
+
+def test_a_validation_named_like_the_run_marker_is_shown_as_in_the_listing(
+    api, docker, tmp_path
+):
+    api.connections = [PG_CONNECTION]
+    step = validation("(run)", errors=[{"cause": "fake"}])
+    api.runs[f"connections/{CONN_PG}/validate"] = run_payload("r1", [step])
+    code, out, _ = run_harness(api, connections_args())
+    assert code == 1
+    lines = out.splitlines()
+    assert "    FAIL  ?run?  errors=1" in lines
+    assert "  - ?run?: FAIL" in lines
+
+
+@pytest.mark.parametrize("missing", [{}, {"validations": None}])
+def test_a_run_without_validations_lists_none(api, docker, tmp_path, missing):
+    api.connections = [PG_CONNECTION]
+    api.runs[f"connections/{CONN_PG}/validate"] = {
+        "id": "r1",
+        "status": "completed",
+        **missing,
+    }
+    report_path = tmp_path / "result.json"
+    code, out, _ = run_harness(api, connections_args("--json", str(report_path)))
+    assert code == 1
+    lines = out.splitlines()
+    first = lines.index("pg (postgres): FAIL")
+    assert lines[first + 1] == "  - (run): FAIL"
+    report = json.loads(report_path.read_text())
+    assert report["results"][0]["validations"] == []
+
+
 def test_validate_connections_fail_prints_rollback(api, docker, tmp_path):
     api.connections = [
         {
@@ -971,6 +1281,8 @@ def test_validate_connections_dry_run_validates_nothing(api, docker, tmp_path):
     assert f"POST /api/v2/connections/{CONN_PG}/validate" in out
     assert mutating(api) == []  # no live check either: it reaches the running agent
     assert "dry run: no live check" in out
+    # Nothing ran, so no validation is listed.
+    assert not re.search(r"^    (PASS|WARN|FAIL|SKIP)  ", out, re.MULTILINE)
 
 
 def test_upgrade_gate_is_explained(api, docker, tmp_path):
