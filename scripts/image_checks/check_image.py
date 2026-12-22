@@ -997,11 +997,16 @@ class Checker:
                 "tls check could not run", (result or {}).get("fatal") or tail(output)
             )
             return
-        if any(value == "ok" for value in result["control"].values()):
+        # Only the server's refusal proves it is X25519MLKEM768-only: a control client that
+        # connected, crashed or could not load its config proves nothing.
+        control = result["control"]
+        if not control or not all(
+            "HANDSHAKE_FAILURE" in value for value in control.values()
+        ):
             self.report.fail(
-                "tls check is not valid: a client limited to classical groups completed a"
-                " handshake with the X25519MLKEM768-only test server",
-                json.dumps(result["control"], indent=2),
+                "tls check is not valid: the X25519MLKEM768-only test server did not refuse"
+                " a client limited to classical groups",
+                json.dumps(control, indent=2),
             )
             return
         failed = False
