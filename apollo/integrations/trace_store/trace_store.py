@@ -360,6 +360,15 @@ class Publisher:
             now = time.time()
             retired = manifest.setdefault("retired", {})
             retired.update({key: now for key in replaced})
+            # A file written again under a name that was retired is live again.
+            live = {
+                key
+                for info in manifest["tables"].values()
+                for keys in info["files"].values()
+                for key in keys
+            }
+            for key in live & set(retired):
+                del retired[key]
             expired = [key for key, at in retired.items() if at < now - RETIRE_SECONDS]
             for key in expired:
                 del retired[key]
