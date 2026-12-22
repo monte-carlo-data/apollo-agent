@@ -440,6 +440,8 @@ def run_lambda_health(request: dict[str, Any]) -> dict[str, Any]:
 # a fresh process with the OPENSSL_CONF under test.
 PQ_GROUP = "X25519MLKEM768"
 CLASSICAL_GROUPS = "X25519:secp256r1"
+# Offers PQ_GROUP but sends a key share for X25519 only: the server has to ask again.
+NO_PQ_KEY_SHARE_GROUPS = f"*X25519:{PQ_GROUP}"
 _GROUPS_CONF = """openssl_conf = init
 [init]
 ssl_conf = ssl
@@ -549,14 +551,20 @@ def _openssl_env(conf: str) -> dict[str, str]:
 
 def run_tls(request: dict[str, Any]) -> dict[str, Any]:
     """Handshakes with a server that accepts only PQ_GROUP, once per OPENSSL_CONF in
-    ``request["client_confs"]`` ("" for the image's default), plus a control client limited
-    to classical groups, which must be refused (else the server is not PQ-only)."""
+    ``request["client_confs"]`` ("" for the image's default), plus two controls: a client
+    limited to classical groups, which must be refused (else the server is not PQ-only), and
+    one with no PQ_GROUP key share, which must be reported as a HelloRetryRequest (else the
+    probe cannot tell a missing key share)."""
     import ssl
 
     with tempfile.TemporaryDirectory(prefix="image-check-tls-") as tmp:
         cert, key = _self_signed(tmp)
         confs = {}
-        for label, groups in (("server", PQ_GROUP), ("control", CLASSICAL_GROUPS)):
+        for label, groups in (
+            ("server", PQ_GROUP),
+            ("control", CLASSICAL_GROUPS),
+            ("retry", NO_PQ_KEY_SHARE_GROUPS),
+        ):
             confs[label] = os.path.join(tmp, f"{label}.cnf")
             with open(confs[label], "w") as f:
                 f.write(_GROUPS_CONF.format(groups=groups))
@@ -591,6 +599,7 @@ def run_tls(request: dict[str, Any]) -> dict[str, Any]:
             return {
                 "openssl": ssl.OPENSSL_VERSION,
                 "control": client(confs["control"]),
+                "retry": client(confs["retry"]),
                 "clients": {conf: client(conf) for conf in request["client_confs"]},
             }
         finally:

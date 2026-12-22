@@ -1009,6 +1009,16 @@ class Checker:
                 json.dumps(control, indent=2),
             )
             return
+        retry = result.get("retry") or {}
+        if not retry or not all(
+            "HelloRetryRequest" in value for value in retry.values()
+        ):
+            self.report.fail(
+                "tls check is not valid: a client with no X25519MLKEM768 key share was not"
+                " reported as a HelloRetryRequest",
+                json.dumps(retry, indent=2),
+            )
+            return
         failed = False
         for conf, handshakes in result["clients"].items():
             label = f"OPENSSL_CONF={conf}" if conf else "the default OpenSSL config"
@@ -1021,7 +1031,8 @@ class Checker:
                     )
         if not failed:
             self.report.ok(
-                f"tls: X25519MLKEM768 handshake ok for {len(confs)} OpenSSL config(s)"
+                f"tls: X25519MLKEM768 handshake ok for {len(confs)} OpenSSL config(s);"
+                " controls: classical-only refused, no key share retried"
                 f" ({result['openssl']})"
             )
 
