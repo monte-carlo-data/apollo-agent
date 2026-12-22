@@ -325,11 +325,19 @@ def test_probe_imports_reports_errors():
     or importlib.util.find_spec("urllib3") is None,
     reason="needs OpenSSL 3.5 (ML-KEM), cryptography and urllib3",
 )
-def test_probe_tls_handshakes_with_the_mlkem_only_server():
-    result = _probe({"mode": "tls", "client_confs": [""]})
+def test_probe_tls_handshakes_with_the_mlkem_only_server(tmp_path):
+    # Offers X25519MLKEM768 but sends a key share for X25519 only: the server must ask again.
+    no_key_share = tmp_path / "no-key-share.cnf"
+    no_key_share.write_text(
+        in_image._GROUPS_CONF.format(groups="*X25519:X25519MLKEM768")
+    )
+    result = _probe({"mode": "tls", "client_confs": ["", str(no_key_share)]})
     assert result is not None and "fatal" not in result, result
     assert all("HANDSHAKE_FAILURE" in v for v in result["control"].values())
     assert result["clients"][""] == TLS_OK
+    retried = result["clients"][str(no_key_share)]
+    assert set(retried) == set(TLS_OK)
+    assert all("HelloRetryRequest" in outcome for outcome in retried.values()), retried
 
 
 def test_probe_unknown_mode_is_fatal_not_a_crash():
