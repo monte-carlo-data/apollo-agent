@@ -680,14 +680,28 @@ class Agent:
                 # A custom image refuses a connection type it was built without before reading
                 # the secret, with the same error the connection test's operations get.
                 check_connection_type_allowed(connection_type)
+            except IntegrationNotAvailableError:
+                logger.exception("Connection type refused")
+                return AgentUtils.agent_response_for_last_exception(
+                    status_code=400, trace_id=trace_id
+                )
+            except Exception:  # noqa: BLE001 — e.g. the manifest cannot be read
+                # Its own branch: the secret was not read, so not a credentials error.
+                logger.exception("Failed to check the integrations this agent serves")
+                return AgentUtils.agent_response_for_last_exception(
+                    prefix="Failed to check the integrations this agent serves:",
+                    status_code=400,
+                    trace_id=trace_id,
+                )
+
+            try:
                 credential_service = CredentialsFactory.get_credentials_service(
                     credentials
                 )
                 decoded = credential_service.get_credentials(credentials)
             except IntegrationNotAvailableError:
-                # A custom image's refusal (apollo.agent.integrations or apollo.agent.clouds),
-                # already a whole sentence. No prefix: the redactor reads "credentials: <word>"
-                # as a secret.
+                # A custom image's refusal (apollo.agent.clouds), already a whole sentence. No
+                # prefix: the redactor reads "credentials: <word>" as a secret.
                 logger.exception("Self-hosted credentials refused")
                 return AgentUtils.agent_response_for_last_exception(
                     status_code=400, trace_id=trace_id
