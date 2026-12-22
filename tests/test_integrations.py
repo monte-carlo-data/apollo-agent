@@ -3,7 +3,8 @@ import importlib.util
 import inspect
 import os
 import re
-from unittest import TestCase
+from pathlib import Path
+from unittest import TestCase, addModuleCleanup
 from unittest.mock import patch
 
 from apollo.agent.agent import Agent
@@ -45,6 +46,17 @@ _CLIENT_IMPORT_PATTERN = re.compile(r"from (apollo\.integrations\.[\w.]+) import
 
 def _no_selection() -> dict[str, str]:
     return {MCD_INTEGRATIONS_ENV_VAR: ""}
+
+
+def setUpModule() -> None:
+    # Without MCD_INTEGRATIONS the agent serves the custom build marker's selection: keep a
+    # marker left in the source tree from turning these tests' "no selection" into one.
+    marker_patch = patch(
+        "apollo.agent.custom_build.CUSTOM_BUILD_MARKER_PATH",
+        Path(__file__).parent / "no-custom-build-marker",
+    )
+    marker_patch.start()
+    addModuleCleanup(marker_patch.stop)
 
 
 class IntegrationManifestTests(TestCase):

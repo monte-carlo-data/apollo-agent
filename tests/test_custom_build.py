@@ -412,3 +412,9 @@ class TestMarkerSelection(_MarkerTestCase):
             str(IntegrationNotAvailableError("fivetran", "fivetran")),
             response.result[ATTRIBUTE_NAME_ERROR],
         )
+
+    def test_unusable_marker_is_not_reported_twice(self):
+        # The marker's own problem is in health already (custom build problems).
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = "postgres"
+        self._write_marker("nope")
+        self.assertEqual([], selection_warnings())

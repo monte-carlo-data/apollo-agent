@@ -174,3 +174,7 @@ cython_debug/
 .vscode/
 .worktrees/
 .work/
+
+# Custom build markers, written into the image by the build only
+apollo/agent/custom_build
+apollo/agent/custom_build_cloud

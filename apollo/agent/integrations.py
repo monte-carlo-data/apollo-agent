@@ -277,7 +277,9 @@ def _marker_disagreement(selection: IntegrationSelection) -> list[str]:
     from apollo.agent.custom_build import get_custom_build
 
     custom_build = get_custom_build()
-    if custom_build is None or selection.names == frozenset(custom_build.integrations):
+    if custom_build is None or not custom_build.integrations:
+        return []  # no marker, or one health already reports as unusable
+    if selection.names == frozenset(custom_build.integrations):
         return []
     served = (
         ALL_INTEGRATIONS

@@ -25,8 +25,9 @@ A comma-separated list of integration names from the manifest, for example
 
 - `all`: every integration is served.
 - Unset or empty: the selection in the custom build marker
-  ([below](#custom-images-and-remote-upgrades)) is served; without a marker (a full image),
-  every integration. This is the default and how the agent behaved before the selection existed.
+  ([below](#custom-images-and-remote-upgrades)) is served. Without a marker (a full image),
+  every integration is served: the default, and how the agent behaved before the selection
+  existed.
 - Set: only the connection types of the listed integrations, plus `[core]`, are served. A
   request for another connection type of the manifest is refused before any client code runs.
   Connection types the manifest does not list (custom connectors) are not affected.
