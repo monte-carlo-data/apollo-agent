@@ -366,12 +366,35 @@ class SelfHostedCredentialsValidationTests(TestCase):
             response.result[ATTRIBUTE_NAME_ERROR_ATTRS],
         )
 
+    @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "power-bi"})
+    def test_manifest_error_is_not_reported_as_a_credentials_error(self):
+        with (
+            patch(
+                "apollo.agent.integrations.get_manifest",
+                side_effect=RuntimeError("broken manifest"),
+            ),
+            patch.object(
+                EnvVarCredentialsService,
+                "get_credentials",
+                side_effect=_fail_if_called,
+            ) as get_credentials,
+        ):
+            response = self._validate("fivetran")
+        get_credentials.assert_not_called()
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(
+            "Failed to check the integrations this agent serves: broken manifest",
+            response.result[ATTRIBUTE_NAME_ERROR],
+        )
+
     def test_served_connection_type_is_validated(self):
-        for selection in ("power-bi,fivetran", "all", ""):
-            with (
-                self.subTest(selection=selection),
-                patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: selection}),
-            ):
+        # None: the variable is not set at all.
+        for selection in ("power-bi,fivetran", "all", "", None):
+            with self.subTest(selection=selection), patch.dict(os.environ):
+                if selection is None:
+                    os.environ.pop(MCD_INTEGRATIONS_ENV_VAR, None)
+                else:
+                    os.environ[MCD_INTEGRATIONS_ENV_VAR] = selection
                 response = self._validate("fivetran")
                 self.assertEqual(200, response.status_code, response.result)
                 self.assertEqual(
@@ -380,8 +403,17 @@ class SelfHostedCredentialsValidationTests(TestCase):
                 )
 
     @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "power-bi"})
-    def test_core_connection_types_are_not_refused(self):
-        for connection_type in get_manifest().core_connection_types:
+    def test_types_outside_the_integrations_are_not_refused(self):
+        """
+        Core types and types the manifest does not know (custom connectors) are never refused. A
+        regression guard: none of these has a schema, so each gets the "not supported" 400, as
+        before the integration check was added.
+        """
+        connection_types = sorted(get_manifest().core_connection_types) + [
+            "custom-connector-example",
+            "not-a-connection-type",
+        ]
+        for connection_type in connection_types:
             with self.subTest(connection_type=connection_type):
                 response = self._validate(connection_type)
                 self.assertNotEqual(
