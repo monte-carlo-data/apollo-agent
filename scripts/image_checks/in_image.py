@@ -463,18 +463,34 @@ while True:
     except (OSError, ssl.SSLError):
         pass
 """
-# Python's default context and urllib3's (boto3, requests), as the agent builds them.
+# Python's default context and urllib3's (boto3, requests), as the agent builds them. A second
+# ClientHello means the server asked for a HelloRetryRequest: the first one carried no
+# X25519MLKEM768 key share, so every connection would pay an extra round trip.
 _TLS_CLIENT = """
 import json, socket, ssl, sys
 cafile, port = sys.argv[1], int(sys.argv[2])
 results = {}
 def handshake(name, make):
+    hellos = []
+    def on_message(conn, direction, version, content_type, msg_type, data):
+        if direction == "write" and msg_type == ssl._TLSMessageType.CLIENT_HELLO:
+            hellos.append(msg_type)
     try:
         ctx = make()
         ctx.load_verify_locations(cafile)
+        ctx._msg_callback = on_message
         with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
             with ctx.wrap_socket(sock, server_hostname="localhost") as tls:
-                results[name] = "ok" if tls.recv(2) == b"ok" else "no reply"
+                reply = tls.recv(2)
+        if reply != b"ok":
+            results[name] = f"no reply from the server ({reply!r})"
+        elif len(hellos) != 1:
+            results[name] = (
+                f"{len(hellos)} ClientHellos: the first had no X25519MLKEM768 key share"
+                " (HelloRetryRequest)"
+            )
+        else:
+            results[name] = "ok"
     except Exception as exc:
         results[name] = f"{type(exc).__name__}: {exc}"
 handshake("ssl.create_default_context", ssl.create_default_context)
@@ -524,11 +540,9 @@ def _self_signed(directory: str) -> tuple[str, str]:
     return cert_path, key_path
 
 
-def _openssl_env(conf: str | None) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k != "OPENSSL_CONF"}
-    if conf:
-        env["OPENSSL_CONF"] = conf
-    return env
+def _openssl_env(conf: str) -> dict[str, str]:
+    """The probe's environment, with OPENSSL_CONF set to ``conf`` ("" keeps the image's own)."""
+    return dict(os.environ, OPENSSL_CONF=conf) if conf else dict(os.environ)
 
 
 def run_tls(request: dict[str, Any]) -> dict[str, Any]:
@@ -560,7 +574,7 @@ def run_tls(request: dict[str, Any]) -> dict[str, Any]:
                     f"{(line + server.stderr.read()).strip()}"
                 )
 
-            def client(conf: str | None) -> dict[str, str]:
+            def client(conf: str) -> dict[str, str]:
                 proc = subprocess.run(
                     [sys.executable, "-c", _TLS_CLIENT, cert, line],
                     env=_openssl_env(conf),
