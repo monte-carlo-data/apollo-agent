@@ -143,7 +143,8 @@ class HttpProxyClient(BaseProxyClient):
         retry_status_code_ranges: Optional[List[Tuple]] = None,
         data: Optional[str] = None,
         response_format: str = "json",
-    ) -> Union[Dict, str]:
+        response_headers: Optional[List[str]] = None,
+    ) -> Union[Dict, str, None]:
         """
         Executes a single request with no retry, intended to be used for JSON request/response endpoints.
         If the status code is included in `retry_status_code_ranges` then `HttpRetryableError` will be raised.
@@ -177,8 +178,15 @@ class HttpProxyClient(BaseProxyClient):
         :param response_format: "json" (default) decodes the response body as JSON;
             "text" returns the raw response body string (for non-JSON APIs such as SOAP/XML
             that the caller parses itself).
+        :param response_headers: optional list of response header names to return alongside
+            the body. When set, the return value is a dict ``{"body": <parsed body>,
+            "headers": {<name>: <value>}}`` where ``headers`` holds only the requested
+            names, looked up case-insensitively (keys keep the caller's casing; a name
+            the server did not send is absent).
         :return: the JSON-decoded response (response_format="json") or the raw body string
-            (response_format="text")
+            (response_format="text"); a successful response with an empty body (e.g. 202/204)
+            yields ``None`` (json) / ``""`` (text). With ``response_headers`` set, that body
+            is wrapped in the dict described above.
         """
 
         request_args = {}
@@ -230,12 +238,29 @@ class HttpProxyClient(BaseProxyClient):
         # anything else so a misspelled option fails loudly here instead of as a confusing
         # JSON decode error on a non-JSON body.
         if response_format == "text":
-            return response.text
-        if response_format != "json":
+            body: Union[str, Dict, None] = response.text
+        elif response_format == "json":
+            # An empty successful body (e.g. 202/204) has nothing to decode: the
+            # body is None, not a JSON decode error raised after the request
+            # already reached the server.
+            body = response.json() if response.content else None
+        else:
             raise ValueError(
                 f"Unsupported response_format '{response_format}'; expected 'json' or 'text'"
             )
-        return response.json()
+        if response_headers is None:
+            return body
+        return {
+            "body": body,
+            # requests' CaseInsensitiveDict makes the lookup case-insensitive;
+            # keys keep the caller's casing, a header the server did not send
+            # is absent.
+            "headers": {
+                name: value
+                for name in response_headers
+                if (value := response.headers.get(name)) is not None
+            },
+        }
 
     @contextmanager
     def _open_download_response(
