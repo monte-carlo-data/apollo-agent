@@ -3,8 +3,12 @@ Which integrations this agent serves.
 
 The catalog of integrations is `apollo/integrations/integrations.toml` (the manifest). The
 selection is the `MCD_INTEGRATIONS` environment variable: a comma-separated list of integration
-names from the manifest. Unset, empty or `all` means every integration, which is how the agent
-behaved before the selection existed.
+names from the manifest, or `all` for every integration. When the variable is unset or empty, the
+selection is the one in the custom build marker (`apollo.agent.custom_build`), which a custom
+image carries and reports: a builder that writes the marker but does not set the variable still
+gets an image that refuses what it was built without. With neither, every integration is served,
+which is how the agent behaved before the selection existed. When both are set and differ, the
+variable wins and health reports the difference.
 
 With a selection, a request for a connection type of an integration that was not selected is
 refused before any client code runs, with `IntegrationNotAvailableError`. The same error is
@@ -132,9 +136,9 @@ def get_manifest() -> IntegrationManifest:
 @dataclass(frozen=True)
 class IntegrationSelection:
     """
-    The integrations named in `MCD_INTEGRATIONS`. `names` is None when every integration is
-    served (no selection). `unknown_names` are listed names the manifest does not have; they
-    select nothing.
+    The integrations named in `MCD_INTEGRATIONS` or the custom build marker. `names` is None when
+    every integration is served (no selection). `unknown_names` are listed names the manifest
+    does not have; they select nothing.
     """
 
     names: frozenset[str] | None
@@ -170,12 +174,31 @@ def parse_selection(
 
 
 def get_selection() -> IntegrationSelection:
-    """The selection in the environment. Read on every call, so a test can change it."""
+    """
+    The selection this agent serves: `MCD_INTEGRATIONS`, or without it the custom build marker's.
+    Read on every call, so a test can change it; the marker is read only when the variable is
+    not set.
+    """
     value = os.getenv(MCD_INTEGRATIONS_ENV_VAR)
-    if not (value or "").strip():
-        # No selection: the manifest is not needed, which keeps the default path independent of it.
+    if (value or "").strip():
+        return parse_selection(value, get_manifest())
+    return _marker_selection()
+
+
+def _marker_selection() -> IntegrationSelection:
+    """
+    The custom build marker's selection; every integration for a full image (no marker), without
+    reading the manifest. A marker that cannot be read or lists no known integration selects
+    none, like a variable naming no known integration: a broken marker still marks a custom image,
+    so it serves core only rather than every integration. Health reports the marker's problems.
+    """
+    # Imported here: apollo.agent.custom_build imports this module.
+    from apollo.agent.custom_build import get_custom_build
+
+    custom_build = get_custom_build()
+    if custom_build is None:
         return IntegrationSelection(names=None)
-    return parse_selection(value, get_manifest())
+    return IntegrationSelection(names=frozenset(custom_build.integrations))
 
 
 def check_connection_type_allowed(connection_type: str) -> None:
@@ -234,15 +257,41 @@ def selection_warnings() -> list[str]:
         selection = get_selection()
     except Exception as exc:  # noqa: health must answer even with a broken manifest
         return [f"Failed to read {MCD_INTEGRATIONS_ENV_VAR}: {exc}"]
-    if not selection.unknown_names:
+    warnings = []
+    if selection.unknown_names:
+        warnings.append(
+            f"{MCD_INTEGRATIONS_ENV_VAR} lists unknown integrations, ignored: "
+            + ", ".join(selection.unknown_names)
+        )
+    warnings.extend(_marker_disagreement(selection))
+    return warnings
+
+
+def _marker_disagreement(selection: IntegrationSelection) -> list[str]:
+    """A warning when `MCD_INTEGRATIONS` is set and `selection`, read from it, differs from the
+    custom build marker's list. The marker's own problems are reported with the custom build.
+    """
+    if not (os.getenv(MCD_INTEGRATIONS_ENV_VAR) or "").strip():
+        return []  # the marker is the selection
+    # Imported here: apollo.agent.custom_build imports this module.
+    from apollo.agent.custom_build import get_custom_build
+
+    custom_build = get_custom_build()
+    if custom_build is None or selection.names == frozenset(custom_build.integrations):
         return []
+    served = (
+        ALL_INTEGRATIONS
+        if selection.names is None
+        else ",".join(sorted(selection.names))
+    )
     return [
-        f"{MCD_INTEGRATIONS_ENV_VAR} lists unknown integrations, ignored: "
-        + ", ".join(selection.unknown_names)
+        f"{MCD_INTEGRATIONS_ENV_VAR} ({served}) differs from the custom build marker "
+        f"({','.join(custom_build.integrations)}): serving {MCD_INTEGRATIONS_ENV_VAR}"
     ]
 
 
 def log_selection_warnings() -> None:
-    """Log the selection's problems once, at start-up, so a typo is visible in the agent's logs."""
+    """Log the selection's problems once, at start-up, so a typo or a selection that differs
+    from the custom build marker is visible in the agent's logs."""
     for warning in selection_warnings():
         logger.warning(warning)

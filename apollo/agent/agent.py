@@ -165,7 +165,8 @@ class Agent:
                     logger.warning(f"Failed to retrieve current image: {exc}")
                     platform_info[PLATFORM_INFO_KEY_IMAGE] = None
                     warnings.append(f"Failed to retrieve current image: {exc}")
-            # The selection itself is in env (MCD_INTEGRATIONS); report names it cannot use.
+            # The selection: MCD_INTEGRATIONS (in env) or the custom build marker (below);
+            # report names it cannot use and a variable that differs from the marker.
             warnings.extend(selection_warnings())
             env = self._env_dictionary()
             custom_build = get_custom_build()

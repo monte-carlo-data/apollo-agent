@@ -4,7 +4,9 @@ Custom (slim) agent images: images built with only some integrations.
 A custom image has a marker file baked in at build time, next to the `version` file:
 `apollo/agent/custom_build`. It holds one line, the integrations the image was built with, in the
 same syntax as `MCD_INTEGRATIONS` (comma-separated integration names from
-`apollo/integrations/integrations.toml`). A full image has no marker file.
+`apollo/integrations/integrations.toml`). A full image has no marker file. Without
+`MCD_INTEGRATIONS`, the marker's list is also the selection the agent serves
+(`apollo.agent.integrations.get_selection`).
 
 The marker, not an environment variable, decides that an image is custom: deployment templates
 set environment variables at run time (and remote upgrades can rewrite them), so they cannot undo

@@ -13,6 +13,15 @@ from apollo.agent.custom_build import (
     get_custom_build,
     parse_custom_build,
 )
+from apollo.agent.integrations import (
+    INTEGRATION_NOT_AVAILABLE_ERROR_TYPE,
+    MCD_INTEGRATIONS_ENV_VAR,
+    IntegrationNotAvailableError,
+    check_connection_type_allowed,
+    filter_allowed_connection_types,
+    get_selection,
+    selection_warnings,
+)
 from apollo.agent.logging_utils import LoggingUtils
 from apollo.agent.updater import AgentUpdater
 from apollo.common.agent.constants import (
@@ -21,6 +30,11 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_NAME_RESULT,
 )
 from apollo.common.agent.env_vars import IS_REMOTE_UPGRADABLE_ENV_VAR
+from apollo.credentials.env_var import ENV_VAR_NAME
+from apollo.credentials.factory import (
+    SELF_HOSTED_CREDENTIALS_ENV_VAR,
+    SELF_HOSTED_CREDENTIALS_TYPE,
+)
 from apollo.interfaces.azure.azure_updater import AzureUpdater
 from apollo.interfaces.cloudrun.cloudrun_updater import CloudRunUpdater
 from apollo.interfaces.lambda_function.cf_updater import LambdaCFUpdater
@@ -262,3 +276,139 @@ class TestCustomBuildHealth(_MarkerTestCase):
             health["warnings"],
         )
         self.assertEqual("false", health["env"][IS_REMOTE_UPGRADABLE_ENV_VAR])
+
+
+class TestMarkerSelection(_MarkerTestCase):
+    """
+    Without MCD_INTEGRATIONS, the agent serves the selection its custom build marker reports:
+    an image built by a builder that writes the marker but does not set the variable must still
+    refuse what it was built without.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        env_patch = patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop(MCD_INTEGRATIONS_ENV_VAR, None)
+
+    def _assert_refused(self, connection_type: str, integration: str) -> None:
+        with self.assertRaises(IntegrationNotAvailableError) as raised:
+            check_connection_type_allowed(connection_type)
+        self.assertEqual(integration, raised.exception.integration)
+
+    def test_marker_selection_is_enforced_without_the_variable(self):
+        self._write_marker("mysql,postgres\n")
+        self._assert_refused("sql-server", "sql-server")
+        check_connection_type_allowed("postgres")
+        check_connection_type_allowed("mysql")
+        self.assertEqual(frozenset({"mysql", "postgres"}), get_selection().names)
+
+    def test_blank_variable_falls_back_to_the_marker(self):
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = " "
+        self._write_marker("postgres")
+        self._assert_refused("fivetran", "fivetran")
+
+    def test_marker_selection_filters_the_native_connection_types(self):
+        self._write_marker("postgres")
+        self.assertEqual(
+            ["http", "postgres"],
+            filter_allowed_connection_types(["http", "postgres", "snowflake"]),
+        )
+
+    def test_types_outside_the_integrations_are_not_refused(self):
+        self._write_marker("postgres")
+        for connection_type in ("http", "storage", "my-custom-connector", "unknown"):
+            with self.subTest(connection_type=connection_type):
+                check_connection_type_allowed(connection_type)
+
+    def test_variable_wins_over_the_marker(self):
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = "sql-server"
+        self._write_marker("postgres")
+        check_connection_type_allowed("sql-server")
+        self._assert_refused("postgres", "postgres")
+
+    def test_variable_all_wins_over_the_marker(self):
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = "all"
+        self._write_marker("postgres")
+        self.assertTrue(get_selection().serves_all)
+
+    def test_disagreement_is_warned_about(self):
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = "sql-server"
+        self._write_marker("mysql,postgres")
+        self.assertEqual(
+            [
+                f"{MCD_INTEGRATIONS_ENV_VAR} (sql-server) differs from the custom build "
+                f"marker (mysql,postgres): serving {MCD_INTEGRATIONS_ENV_VAR}"
+            ],
+            selection_warnings(),
+        )
+
+    def test_agreement_is_not_warned_about(self):
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = "Postgres, mysql"
+        self._write_marker("mysql,postgres")
+        self.assertEqual([], selection_warnings())
+
+    def test_marker_selection_alone_is_not_warned_about(self):
+        self._write_marker("postgres")
+        self.assertEqual([], selection_warnings())
+
+    def test_no_variable_and_no_marker_serves_everything(self):
+        self.assertTrue(get_selection().serves_all)
+        check_connection_type_allowed("sql-server")
+
+    def test_full_image_is_not_restricted(self):
+        # A full image has no marker; its environment says `all` (apollo-agent's Dockerfile) or
+        # nothing (other builders).
+        for value in ("all", None):
+            with self.subTest(value=value), patch.dict(os.environ):
+                if value is not None:
+                    os.environ[MCD_INTEGRATIONS_ENV_VAR] = value
+                self.assertTrue(get_selection().serves_all)
+                check_connection_type_allowed("fivetran")
+
+    def test_unusable_marker_serves_no_integration(self):
+        # A broken marker still marks a custom image: it serves core only, like a variable that
+        # names no known integration, instead of every integration.
+        for content in ("", "nope", "all", "postgres,all"):
+            with self.subTest(content=content):
+                self._write_marker(content)
+                self._assert_refused("postgres", "postgres")
+                check_connection_type_allowed("http")
+
+    def test_partly_unknown_marker_serves_its_known_integrations(self):
+        self._write_marker("postgres,nope")
+        check_connection_type_allowed("postgres")
+        self._assert_refused("mysql", "mysql")
+
+    def test_unreadable_marker_serves_no_integration(self):
+        self.marker.mkdir()  # reading a directory fails
+        self._assert_refused("postgres", "postgres")
+        check_connection_type_allowed("storage")
+
+    def test_variable_set_does_not_read_the_marker(self):
+        os.environ[MCD_INTEGRATIONS_ENV_VAR] = "postgres"
+        with patch(
+            "apollo.agent.custom_build.get_custom_build", side_effect=AssertionError
+        ):
+            check_connection_type_allowed("postgres")
+
+    def test_credentials_check_refuses_by_the_marker(self):
+        self._write_marker("postgres")
+        os.environ["MCD_TEST_SELF_HOSTED_CREDENTIALS"] = "{}"
+        response = Agent(LoggingUtils()).validate_self_hosted_credentials(
+            "fivetran",
+            {
+                SELF_HOSTED_CREDENTIALS_TYPE: SELF_HOSTED_CREDENTIALS_ENV_VAR,
+                ENV_VAR_NAME: "MCD_TEST_SELF_HOSTED_CREDENTIALS",
+            },
+        )
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(
+            INTEGRATION_NOT_AVAILABLE_ERROR_TYPE,
+            response.result[ATTRIBUTE_NAME_ERROR_TYPE],
+        )
+        self.assertEqual(
+            str(IntegrationNotAvailableError("fivetran", "fivetran")),
+            response.result[ATTRIBUTE_NAME_ERROR],
+        )

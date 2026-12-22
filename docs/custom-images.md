@@ -181,7 +181,12 @@ packages of `sql-server` and `oracle` unless you list them, which are most of th
 [System packages](#system-packages) for measured sizes per target.
 - `MCD_INTEGRATIONS` set in the image's environment: the agent serves only those integrations
   (plus core connection types) and answers any other connection with
-  `IntegrationNotAvailableError` ([integrations.md](integrations.md)).
+  `IntegrationNotAvailableError` ([integrations.md](integrations.md)). The agent enforces this
+  variable; when it is not set, it enforces the custom build marker's list instead (below), so
+  an image whose environment lost the variable still refuses what it was built without. If the
+  two differ, the variable wins and health warns. A builder of its own image (another
+  Dockerfile on its own base) should still set `ENV MCD_INTEGRATIONS` to the same list, as this
+  Dockerfile does: it keeps the selection visible in the deployment's environment and in health.
 - A cloud marker, `apollo/agent/custom_build_cloud`, naming the image's cloud (`aws`, `gcp`,
   `azure` or `none`); the agent refuses credential backends and storage of any other cloud.
 - A custom build marker, `apollo/agent/custom_build`, listing the integrations. The agent's

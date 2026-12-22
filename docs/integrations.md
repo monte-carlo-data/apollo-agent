@@ -23,13 +23,17 @@ extra; see [requirements.md](requirements.md).
 A comma-separated list of integration names from the manifest, for example
 `MCD_INTEGRATIONS=snowflake,sql-server`.
 
-- Unset, empty or `all`: every integration is served. This is the default and how the agent
-  behaved before the selection existed.
+- `all`: every integration is served.
+- Unset or empty: the selection in the custom build marker
+  ([below](#custom-images-and-remote-upgrades)) is served; without a marker (a full image),
+  every integration. This is the default and how the agent behaved before the selection existed.
 - Set: only the connection types of the listed integrations, plus `[core]`, are served. A
   request for another connection type of the manifest is refused before any client code runs.
   Connection types the manifest does not list (custom connectors) are not affected.
 - Unknown names select nothing; they are logged as a warning when the agent starts and reported
   in the health response's `warnings`.
+- Set on a custom image and different from its marker: the variable wins, and the difference is
+  logged at start-up and reported in `warnings`.
 
 `/api/v1/agent/connectors/types` returns only the native connection types the selection
 allows. The health response includes `MCD_INTEGRATIONS` in `env`, like any `MCD_` variable.
@@ -63,6 +67,10 @@ marker is present:
   restarts) is refused, whatever `MCD_AGENT_IS_REMOTE_UPGRADABLE` says, because an upgrade would
   replace the image with a full one. Error type: `RemoteUpgradeNotSupportedError`. To upgrade,
   build a new custom image from the new agent version and redeploy it.
+- Without `MCD_INTEGRATIONS`, the agent serves the integrations the marker lists, so an image
+  whose builder wrote the marker but did not set the variable still refuses what it was built
+  without. A marker that cannot be read or lists no known integration serves no integration
+  (core only), not every integration; health reports the problem.
 - The health response adds `platform_info.custom_build: true` and
   `platform_info.custom_build_integrations` (the sorted integration names from the marker), and
   reports `env.MCD_AGENT_IS_REMOTE_UPGRADABLE` as `"false"`. When the variable is set to
