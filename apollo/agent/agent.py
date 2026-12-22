@@ -31,6 +31,7 @@ from apollo.agent.evaluation_utils import AgentEvaluationUtils
 from apollo.agent.clouds import cloud_warnings, get_image_cloud
 from apollo.agent.integrations import (
     IntegrationNotAvailableError,
+    check_connection_type_allowed,
     log_selection_warnings,
     selection_warnings,
 )
@@ -634,20 +635,24 @@ class Agent:
            the self-hosted flow specifically; ``CredentialsFactory`` would
            otherwise fall back to a passthrough service and the schema
            check would run without exercising the secret fetch.
-        2. **Fetch + decode** — exercise the same ``CredentialsFactory``
+        2. **Integration check** — a custom image built without the
+           connection type's integration refuses it (``IntegrationNotAvailableError``,
+           HTTP 400) before reading the secret, with the error ``execute_operation``
+           returns for it.
+        3. **Fetch + decode** — exercise the same ``CredentialsFactory``
            path ``execute_operation`` uses. Failures (permission denied,
            secret not found, JSON parse, KMS decrypt, env var missing,
            file not found) are wrapped with the same ``Failed to read
            self-hosted credentials:`` prefix so customers see identical
            messages across both transports.
-        3. **Schema validation** — run the per-connector cerberus schema
+        4. **Schema validation** — run the per-connector cerberus schema
            against the decoded JSON. Returns cerberus's native errors
            dict (empty iff valid) at HTTP 200.
 
         Returns:
             ``AgentResponse``. Body on success is
             ``{"valid": bool, "connection_type": str, "errors": dict}``;
-            on guard or fetch failure, the standard error envelope with
+            on guard, refusal or fetch failure, the standard error envelope with
             ``__mcd_error__`` at HTTP 400.
         """
         with self._inject_log_context(
@@ -667,6 +672,24 @@ class Agent:
                     "This endpoint validates self-hosted credentials only. "
                     f"Missing required '{SELF_HOSTED_CREDENTIALS_TYPE}' in the "
                     "credentials envelope.",
+                    status_code=400,
+                    trace_id=trace_id,
+                )
+
+            try:
+                # A custom image refuses a connection type it was built without before reading
+                # the secret, with the same error the connection test's operations get.
+                check_connection_type_allowed(connection_type)
+            except IntegrationNotAvailableError:
+                logger.exception("Connection type refused")
+                return AgentUtils.agent_response_for_last_exception(
+                    status_code=400, trace_id=trace_id
+                )
+            except Exception:  # noqa: BLE001 — e.g. the manifest cannot be read
+                # Its own branch: the secret was not read, so not a credentials error.
+                logger.exception("Failed to check the integrations this agent serves")
+                return AgentUtils.agent_response_for_last_exception(
+                    prefix="Failed to check the integrations this agent serves:",
                     status_code=400,
                     trace_id=trace_id,
                 )

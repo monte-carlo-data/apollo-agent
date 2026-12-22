@@ -28,8 +28,14 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_NAME_ERROR,
     ATTRIBUTE_NAME_ERROR_ATTRS,
     ATTRIBUTE_NAME_ERROR_TYPE,
+    ATTRIBUTE_NAME_RESULT,
 )
 from apollo.common.agent.models import AgentCommands
+from apollo.credentials.env_var import ENV_VAR_NAME, EnvVarCredentialsService
+from apollo.credentials.factory import (
+    SELF_HOSTED_CREDENTIALS_ENV_VAR,
+    SELF_HOSTED_CREDENTIALS_TYPE,
+)
 from tests.platform_provider import TestPlatformProvider
 from tests.sample_proxy_client import SampleProxyClient
 
@@ -318,6 +324,105 @@ class IntegrationSelectionHealthTests(TestCase):
     @patch.dict(os.environ, _no_selection())
     def test_health_without_selection_has_no_warnings(self):
         self.assertNotIn("warnings", self._health())
+
+
+class SelfHostedCredentialsValidationTests(TestCase):
+    """The credentials check refuses a connection type the image does not serve, as operations do."""
+
+    _ENV_VAR = "MCD_TEST_SELF_HOSTED_CREDENTIALS"
+    _ENVELOPE = {
+        SELF_HOSTED_CREDENTIALS_TYPE: SELF_HOSTED_CREDENTIALS_ENV_VAR,
+        ENV_VAR_NAME: _ENV_VAR,
+    }
+    _FIVETRAN_CREDENTIALS = (
+        '{"connect_args": {"fivetran_api_key": "fake-key", '
+        '"fivetran_api_password": "fake-password"}}'
+    )
+
+    def _validate(self, connection_type: str):
+        with patch.dict(os.environ, {self._ENV_VAR: self._FIVETRAN_CREDENTIALS}):
+            return Agent(LoggingUtils()).validate_self_hosted_credentials(
+                connection_type, dict(self._ENVELOPE)
+            )
+
+    @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "power-bi"})
+    def test_refused_before_the_secret_is_read(self):
+        with patch.object(
+            EnvVarCredentialsService, "get_credentials", side_effect=_fail_if_called
+        ) as get_credentials:
+            response = self._validate("fivetran")
+        get_credentials.assert_not_called()
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(
+            INTEGRATION_NOT_AVAILABLE_ERROR_TYPE,
+            response.result[ATTRIBUTE_NAME_ERROR_TYPE],
+        )
+        self.assertEqual(
+            str(IntegrationNotAvailableError("fivetran", "fivetran")),
+            response.result[ATTRIBUTE_NAME_ERROR],
+        )
+        self.assertEqual(
+            {"connection_type": "fivetran", "integration": "fivetran"},
+            response.result[ATTRIBUTE_NAME_ERROR_ATTRS],
+        )
+
+    @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "power-bi"})
+    def test_manifest_error_is_not_reported_as_a_credentials_error(self):
+        with (
+            patch(
+                "apollo.agent.integrations.get_manifest",
+                side_effect=RuntimeError("broken manifest"),
+            ),
+            patch.object(
+                EnvVarCredentialsService,
+                "get_credentials",
+                side_effect=_fail_if_called,
+            ) as get_credentials,
+        ):
+            response = self._validate("fivetran")
+        get_credentials.assert_not_called()
+        self.assertEqual(400, response.status_code)
+        self.assertEqual(
+            "Failed to check the integrations this agent serves: broken manifest",
+            response.result[ATTRIBUTE_NAME_ERROR],
+        )
+
+    def test_served_connection_type_is_validated(self):
+        # None: the variable is not set at all.
+        for selection in ("power-bi,fivetran", "all", "", None):
+            with self.subTest(selection=selection), patch.dict(os.environ):
+                if selection is None:
+                    os.environ.pop(MCD_INTEGRATIONS_ENV_VAR, None)
+                else:
+                    os.environ[MCD_INTEGRATIONS_ENV_VAR] = selection
+                response = self._validate("fivetran")
+                self.assertEqual(200, response.status_code, response.result)
+                self.assertEqual(
+                    {"valid": True, "connection_type": "fivetran", "errors": {}},
+                    response.result[ATTRIBUTE_NAME_RESULT],
+                )
+
+    @patch.dict(os.environ, {MCD_INTEGRATIONS_ENV_VAR: "power-bi"})
+    def test_types_outside_the_integrations_are_not_refused(self):
+        """
+        Core types and types the manifest does not know (custom connectors) are never refused. A
+        regression guard: none of these has a schema, so each gets the "not supported" 400, as
+        before the integration check was added.
+        """
+        connection_types = sorted(get_manifest().core_connection_types) + [
+            "custom-connector-example",
+            "not-a-connection-type",
+        ]
+        for connection_type in connection_types:
+            with self.subTest(connection_type=connection_type):
+                response = self._validate(connection_type)
+                self.assertNotEqual(
+                    INTEGRATION_NOT_AVAILABLE_ERROR_TYPE,
+                    response.result.get(ATTRIBUTE_NAME_ERROR_TYPE),
+                )
+                self.assertNotIn(
+                    "built without", response.result.get(ATTRIBUTE_NAME_ERROR, "")
+                )
 
 
 def _fail_if_called(*args, **kwargs):
