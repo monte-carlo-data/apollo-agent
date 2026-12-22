@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import ssl
 import subprocess
 import sys
 import threading
@@ -214,6 +215,78 @@ def test_health_result(result, expected):
         assert expected in checker.report.failures[0].headline
 
 
+TLS_OK = {"ssl.create_default_context": "ok", "urllib3 create_urllib3_context": "ok"}
+TLS_REFUSED = {
+    "ssl.create_default_context": "SSLError: [SSL: SSLV3_ALERT_HANDSHAKE_FAILURE]",
+    "urllib3 create_urllib3_context": "SSLError: [SSL: SSLV3_ALERT_HANDSHAKE_FAILURE]",
+}
+
+
+def test_tls_checks_default_and_opt_in_configs(capsys):
+    result = {
+        "openssl": "OpenSSL 3.5.8",
+        "control": TLS_REFUSED,
+        "clients": {"": TLS_OK, "/var/task/openssl_tls1.cnf": TLS_OK},
+    }
+    checker = FakeChecker("lambda", result)
+    checker.check_tls()
+    assert checker.report.failures == []
+    assert checker.requests == [
+        {"mode": "tls", "client_confs": ["", "/var/task/openssl_tls1.cnf"]}
+    ]
+    assert "X25519MLKEM768 handshake ok for 2" in capsys.readouterr().out
+
+
+def test_tls_reports_each_client_that_fails_the_handshake():
+    result = {
+        "openssl": "OpenSSL 3.5.8",
+        "control": TLS_REFUSED,
+        "clients": {
+            "": TLS_REFUSED,
+            "/var/task/openssl_tls1.cnf": {
+                **TLS_OK,
+                "urllib3 create_urllib3_context": "SSLError: ERROR_IN_SYSTEM_DEFAULT_CONFIG",
+            },
+        },
+    }
+    checker = FakeChecker("lambda", result)
+    checker.check_tls()
+    assert [f.headline for f in checker.report.failures] == [
+        "ssl.create_default_context with the default OpenSSL config fails the"
+        " X25519MLKEM768-only handshake in the lambda image",
+        "urllib3 create_urllib3_context with the default OpenSSL config fails the"
+        " X25519MLKEM768-only handshake in the lambda image",
+        "urllib3 create_urllib3_context with OPENSSL_CONF=/var/task/openssl_tls1.cnf fails"
+        " the X25519MLKEM768-only handshake in the lambda image",
+    ]
+
+
+def test_tls_fails_when_the_test_server_accepts_classical_groups():
+    result = {"openssl": "x", "control": TLS_OK, "clients": {"": TLS_OK}}
+    checker = FakeChecker("proxied", result)
+    checker.check_tls()
+    assert checker.report.failures[0].headline.startswith("tls check is not valid")
+
+
+@pytest.mark.parametrize(
+    "result", [None, {"fatal": "ModuleNotFoundError: cryptography"}]
+)
+def test_tls_check_that_cannot_run_is_a_failure(result):
+    checker = FakeChecker("cloudrun", result)
+    checker.check_tls()
+    assert checker.report.failures[0].headline.startswith("tls check could not run")
+
+
+def test_tls_is_skipped_only_where_a_reason_is_given(capsys):
+    checker = FakeChecker("azure", None)
+    checker.check_tls()
+    assert checker.report.failures == [] and checker.requests == []
+    assert "skip: tls (" in capsys.readouterr().out
+    assert [
+        name for name, target in check_image.TARGETS.items() if target.no_post_quantum
+    ] == ["azure"]
+
+
 def test_cloudrun_gets_placeholder_gcp_credentials():
     checker = check_image.Checker("cloudrun", "img", None)
     mount = checker._mounts[1]
@@ -231,6 +304,19 @@ def test_probe_imports_reports_errors():
     assert result["imports"][0] == {"name": "json", "ok": True}
     assert result["imports"][1]["ok"] is False
     assert "ModuleNotFoundError" in result["imports"][1]["error"]
+
+
+@pytest.mark.skipif(
+    ssl.OPENSSL_VERSION_INFO < (3, 5)
+    or importlib.util.find_spec("cryptography") is None
+    or importlib.util.find_spec("urllib3") is None,
+    reason="needs OpenSSL 3.5 (ML-KEM), cryptography and urllib3",
+)
+def test_probe_tls_handshakes_with_the_mlkem_only_server():
+    result = _probe({"mode": "tls", "client_confs": [""]})
+    assert result is not None and "fatal" not in result, result
+    assert "ok" not in result["control"].values()
+    assert result["clients"][""] == TLS_OK
 
 
 def test_probe_unknown_mode_is_fatal_not_a_crash():
