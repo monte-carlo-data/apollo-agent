@@ -34,8 +34,8 @@ your report:
   through a package manager. Use the sandbox's own `uv` when it has one, and
   upgrade it only if a command here needs a newer one. If it has none, install
   it from PyPI with `pipx`, or with `pip` inside a venv outside the repo (a
-  Debian or Ubuntu system Python refuses a plain `pip install`), and put that
-  venv's `bin` on `PATH`.
+  Debian or Ubuntu system Python refuses a plain `pip install`), and make
+  sure the directory it lands in is on `PATH` (`~/.local/bin` for `pipx`).
 - Never claim a check passed if you did not run it. If a check can't run here,
   report it as blocked and say why. "CI will run it" is not a pass.
 - Don't rename the branch, change pipeline parameters or trigger pipelines to
@@ -56,7 +56,7 @@ Install it with the OS package manager (Debian/Ubuntu: `unixodbc`, as the
 `slim-extras` CI job does). Without it the SQL Server, T-SQL ODBC driver,
 Fabric and dedicated SQL pool test modules fail to collect, and a test in
 `tests/test_integrations.py` fails. The install also needs `git` (one pin is a
-`git+https` URL).
+`git+https` URL), and step 5 needs `make`.
 
 **Virtual environment.** Create it at `.venv` in the repo root: pyright is
 configured to look there (`pyproject.toml`). Install what the `run-linter` CI
@@ -101,7 +101,8 @@ MCD_REQUIRE_ALL_DRIVERS=1 .venv/bin/python -m pytest -p no:cacheprovider \
 The first three are steps of the `run-linter` job. That job has one more, "CI
 script tests", in a bare venv with only `pytest`, `boto3` and `botocore`: run
 it as written there when the change touches `scripts/`, `.circleci/` or the
-`Dockerfile`, which those tests guard. Its first line calls `python`; where the
+`Dockerfile`, which those tests guard, or bumps `pytest`, `boto3` or
+`botocore`. Its first line calls `python`; where the
 sandbox has none, create the bare venv with `.venv/bin/python -m venv` instead.
 (`make test-image-checks` runs only some of those files, with the `python3` on
 `PATH`.)
@@ -114,6 +115,7 @@ combination CI does not run: report it as that.
 `pyright` needs Node.js. With none on `PATH`, install `pyright[nodejs]` into
 `.venv`, at the version `requirements-dev.txt` pins, before running it: it
 brings Node as a wheel (one extra, unpinned package, in the sandbox only).
+Without it the wrapper tries to download Node itself, which may fail.
 
 ```bash
 uv pip install --python .venv \
@@ -235,27 +237,39 @@ select none (a dev-only bump). Don't write your own image smoke tests.
 What does **not** run on an automated agent's branch:
 
 - **Layer 3** (`docs/layer3.md`, "What runs when"): deploying the branch image
-  to a test agent and validating real connections. The setup keeps it only when
-  the branch is not a fork's and not under `UNTRUSTED_BRANCH_PREFIXES` (the
-  automated agents' and Dependabot's prefixes), `layer3_enabled` is true, the
-  branch changes packaging and the impact map names a wired platform.
+  to a test agent and validating real connections. The setup removes its jobs
+  on a fork's branch and on a branch under `UNTRUSTED_BRANCH_PREFIXES` (the
+  automated agents' and Dependabot's prefixes), whatever the branch changes.
 - Anything else against a live data source: connection validation, metadata
   collection, query logs, monitors. No branch job covers these.
 
-The merge queue checks `azure`, `cloudrun`, `aws_proxied` and `lambda` again
-and upgrades the golden agents (README, "Where CI pushes images"), after the
-PR is opened: it does not replace the report below.
+After a person approves the PR and queues it, the merge-queue pipeline
+(`docs/layer3.md`, "In the merge queue"; README, "Where CI pushes images"):
+
+- checks `azure`, `cloudrun`, `aws_proxied` and `lambda` again and upgrades
+  the golden agents;
+- runs Layer 3 when the queued change changes packaging or `scripts/layer3/`,
+  for the wired platforms, and `build-ok` requires it there: a failed run
+  blocks the merge.
+
+None of that has happened when you open the PR, you cannot start it, and it
+covers neither platforms that are not wired nor the manual checklist. It does
+not replace the report below.
 
 ## 5. Checks you can run before pushing
 
 **Impact map.** Standard library only, Python 3.11 or newer. It reads git
 refs: commit first (uncommitted edits are invisible to it and it reports no
-packaging change) and fetch the base branch.
+packaging change) and fetch the base branch. In a shallow clone, deepen it
+(`git fetch --unshallow origin`) until `git merge-base origin/main HEAD`
+prints a commit.
 
 ```bash
-python3 scripts/impact_map.py --base origin/main --head HEAD
-python3 scripts/impact_map.py --base origin/main --head HEAD --format markdown
+.venv/bin/python scripts/impact_map.py --base origin/main --head HEAD
+.venv/bin/python scripts/impact_map.py --base origin/main --head HEAD --format markdown
 ```
+
+A non-zero exit is not "no impact": report the impact map as blocked.
 
 `docs/impact-map.md` describes the JSON fields. The markdown form is the
 manual checklist; it prints nothing when there are no manual checks.
@@ -292,14 +306,22 @@ the `slim-extras` CI job. `requirements/core.in` or a
 
 In the pull request description, say:
 
-- Which of the commands above you ran, and the result of each, with the test
-  counts. For each one you did not run: blocked, and why.
+- Which of the commands above you ran, on which platform and interpreter
+  versions, and the result of each: passed, failed and skipped counts, with
+  every failure named. For each one you did not run: not applicable or
+  blocked, and why.
+- Each place you departed from this file or from the README's commands (locks
+  compiled outside the README's container, slim integrations left to CI, the
+  suite run from the full checkout), and anything here that disagreed with
+  its source of truth.
 - For a dependency change: every pin that moved, and why.
 - For a vulnerability fix: whether you read the fixed version in each image.
   A version installed in the venv is not evidence for an image.
 - From the impact map: the image targets, the connection types and the manual
   checklist.
 - What is still unverified when the PR opens. For a packaging change on an
-  automated agent's branch that is always at least: Layer 3 did not run, so
-  no real connection has been validated with this image. Name the connection
-  types a person should check, on a branch of their own or a deployed agent.
+  automated agent's branch that is always at least: Layer 3 did not run on
+  this branch, so no real connection has been validated with this image yet.
+  Say that the merge queue runs it, as a required check, for the wired
+  platforms (`docs/layer3.md`), and name the connection types and manual
+  checks that leaves to a person.
