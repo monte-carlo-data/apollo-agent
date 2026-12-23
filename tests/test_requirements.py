@@ -595,3 +595,16 @@ def test_parse_lock_ignores_a_bare_comment_line():
         ("a", {"requirements/core.in"}, set()),
         ("b", set(), {"a"}),
     ]
+
+
+@pytest.mark.parametrize("package", ["boto3", "botocore"])
+def test_lock_keeps_boto3_below_1_36(package: str):
+    """Since agent-base v0.0.8 only the lock holds boto3 at 1.35. boto3/botocore 1.36 changed
+    the default S3 request checksums, which S3-compatible storage may reject, and the unit tests
+    mock boto3, so a dependency bump would pass them. YET-4263 upgrades boto3 on purpose, with
+    tests against real storage, and removes or updates this test."""
+    version = Requirement(LOCKED[package].line).specifier
+    assert any(s.operator == "==" and s.version.startswith("1.35.") for s in version), (
+        f"requirements.txt locks {LOCKED[package].line}: moving boto3/botocore to 1.36+ is a "
+        "deliberate, tested change tracked in YET-4263, which removes or updates this test"
+    )
