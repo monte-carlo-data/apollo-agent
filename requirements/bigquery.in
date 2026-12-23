@@ -1,0 +1,7 @@
+# Integration `bigquery` (connection types: bigquery). Extra: mcd-agent[bigquery].
+
+google-api-python-client==2.176.0  # Upgraded in VULN-620
+google-auth-httplib2>=0.2.0  # direct import in integrations/http/httplib2_client.py; declared here so it reaches install_requires, since google-api-python-client treats it as optional
+httplib2>=0.32.1  # direct import in integrations/http/httplib2_client.py; pinned for CVE-2026-59939 and the distrusted Comodo AAA root CA
+protobuf==5.29.6  # transitive via google-api-core
+pyasn1>=0.6.5  # CVE-2026-30922 (uncontrolled recursion), CVE-2026-23490, CVE-2026-59884/59885/59886, CVE-2026-119194..119197; transitive via google-auth

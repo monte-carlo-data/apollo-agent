@@ -8,6 +8,11 @@ We ask that you do not use other channels or contact project contributors direct
 
 Non-vulnerability related security issues such as new great new ideas for security features are welcome on GitHub Issues. 
 
+## Image Signatures
+
+Agent release images are signed with Cosign. The public key is [`cosign.pub`](cosign.pub); see
+[Image signature verification](README.md#image-signature-verification) for how to verify an image.
+
 ## Security Updates, Alerts and Bulletins
 
 Security updates will be released on a regular cadence and are aligned with the severity of the issue. More details can be found on our [Trust Center portal](https://trust.montecarlodata.com). Additional information, including our vulnerability management policy, is available on our our [Trust Center portal](https://trust.montecarlodata.com).

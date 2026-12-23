@@ -45,16 +45,21 @@ to no prefix.
 
 ## Lazy SDK imports
 
-Each backend's cloud SDK is imported only inside its dispatch branch in `get_storage_client`.
-This avoids loading `azure-storage-blob` and `google-cloud-storage` into an agent that only
-uses S3.
+Each backend's cloud SDK is imported only inside its dispatch branch in `_storage_class`
+(called by `get_storage_client`). This avoids loading `azure-storage-blob` and
+`google-cloud-storage` into an agent that only uses S3, and a custom image ships only its own
+cloud's SDK (`apollo/agent/clouds.py`): `get_storage_client` refuses another cloud's storage type
+before the import, and reports a missing cloud SDK as the cloud's refusal.
 
 ## Adding a new storage backend
 
 1. Implement `BaseStorageClient` in a new module under `apollo/integrations/<backend>/`.
 2. Add a storage-type constant in `apollo/common/agent/constants.py`
    (e.g. `STORAGE_TYPE_FOO = "FOO"`).
-3. Add a dispatch branch in `get_storage_client` using a lazy import (follow the existing
+3. Add a dispatch branch in `_storage_class` using a lazy import (follow the existing
    `STORAGE_TYPE_S3_COMPATIBLE` branch as the pattern).
-4. Optionally add an entry to `_DEFAULT_PLATFORM_STORAGE` if a platform should resolve to
+4. If the backend belongs to a cloud, list its storage type in that cloud's `storage` in the
+   manifest (`[clouds.<name>]` of `apollo/integrations/integrations.toml`) and its SDK in
+   `requirements/cloud-<name>.in`, so custom images of other clouds refuse it.
+5. Optionally add an entry to `_DEFAULT_PLATFORM_STORAGE` if a platform should resolve to
    the new backend by default.

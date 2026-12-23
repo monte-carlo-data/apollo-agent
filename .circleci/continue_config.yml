@@ -1,0 +1,2224 @@
+# Continuation config. The pipeline starts in .circleci/config.yml (setup workflow),
+# which renders this file with scripts/image_checks/pipeline_setup.py: blocks and lines
+# tagged `image-check` are kept only for the image targets a branch build must check.
+# See docs/image-contract-tests.md.
+version: 2.1
+
+# Set by the setup (.circleci/config.yml, scripts/image_checks/pipeline_setup.py).
+parameters:
+  layer3_enabled:
+    # Not read here. A pipeline triggered with layer3_enabled set passes it on to this config,
+    # which must declare it. Keep the default equal to the setup's (a test compares them).
+    description: Declared for the setup's parameter of the same name; the setup already removed the Layer 3 jobs when false
+    type: boolean
+    default: true
+  layer3_platforms:
+    description: Layer 3 platforms selected for this build, csv (empty = no Layer 3 jobs)
+    type: string
+    default: ""
+  layer3_connection_types:
+    description: Connection types to validate on the Layer 3 test agents, csv; "all" = every type with a test connection
+    type: string
+    default: ""
+  slim_nightly:
+    # Not set by the setup: a scheduled pipeline (or a manual trigger) sets it, and it passes on
+    # to this config like layer3_enabled. Keep the default equal to the setup's (a test compares).
+    description: Run only the slim-nightly workflow (every extra, slim images of every target) instead of build-and-deploy
+    type: boolean
+    default: false
+  slim_extras_integrations:
+    description: Integrations slim-extras checks in build-and-deploy, csv (empty = every one); set by the setup
+    type: string
+    default: ""
+  slim_extras_parallelism:
+    description: Nodes of slim-extras in build-and-deploy (at most the number of integrations it checks); set by the setup
+    type: integer
+    default: 4
+
+orbs:
+  aws-cli: circleci/aws-cli@4.1.3
+  aws-ecr: circleci/aws-ecr@9.0.4
+  docker: circleci/docker@2.2.0
+  jq: circleci/jq@3.0.0
+  mcd-tools: monte-carlo/mcd-ci-tools@1.17.0
+
+commands:
+  # The one set of image contract checks, run on the branch (image-check job) and on every
+  # image the merge queue, dev and releases build: version file, native driver and entry
+  # module imports, ldd, entrypoint health, Azure host start. One readable line per failure.
+  image-contract-checks:
+    parameters:
+      image:
+        description: Image to check
+        type: string
+      target:
+        description: Check profile in scripts/image_checks/check_image.py
+        type: enum
+        enum: ["proxied", "aws_proxied", "cloudrun", "lambda", "azure"]
+      version:
+        description: Expected "<code_version>,<build_number>" in the image's version file
+        type: string
+    steps:
+    - run:
+        name: Image contract checks (<< parameters.target >>)
+        command: |
+          python3 --version  # check_image.py needs 3.11+
+          python3 scripts/image_checks/check_image.py --target << parameters.target >> \
+            --image "<< parameters.image >>" --expected-version "<< parameters.version >>"
+  # Only v* release tags count: any other tag reachable from HEAD (e.g. a CI dry-run tag)
+  # would otherwise become the version, which golden-agent upgrades reject.
+  generate-version-number-dev:
+    steps:
+    - run:
+        command: |
+          PIPELINE_NUMBER=<< pipeline.number >>
+          if git describe --tags --abbrev=0 --match 'v*'; then TAG=$(git describe --tags --abbrev=0 --match 'v*'); else exit 1; fi
+          VERSION=${TAG#v}
+          # Exported so the image scanner can expand it in its image parameter.
+          echo "export NEXT_VERSION=$(echo "$VERSION" | awk 'BEGIN{FS=OFS="."} {$3+=1} 1')rc${PIPELINE_NUMBER}" >> $BASH_ENV
+          source $BASH_ENV
+        name: Generate dev version number
+  generate-version-number-prod:
+    steps:
+    - run:
+        command: |
+          if git describe --tags --abbrev=0 --match 'v*'; then TAG=$(git describe --tags --abbrev=0 --match 'v*'); else exit 1; fi
+          echo "VERSION_TAG=${TAG#v}" >> $BASH_ENV
+          source $BASH_ENV
+        name: Generate prod version number
+  # Layer 3: the release the test agent is reset to before the branch upgrade (C-IMG):
+  # the highest v* tag reachable from origin/main, so an old branch base doesn't matter.
+  layer3-release-version:
+    steps:
+    - run:
+        name: Release version to reset to
+        command: |
+          git fetch --quiet --tags origin "+refs/heads/main:refs/remotes/origin/main"
+          TAG=$(git describe --tags --abbrev=0 --match 'v*' origin/main)
+          echo "export L3_RELEASE=${TAG#v}" >> "$BASH_ENV"
+  # Layer 3: stop as soon as the background holder reports the agent lease lost.
+  layer3-lease-check:
+    steps:
+    - run:
+        name: Check the lease is still held
+        command: |
+          "$L3_PY" scripts/layer3/agent_lease.py check --lease "$L3_DIR/lease.json"
+  setup-buildx:
+    parameters:
+      set_default:
+        description: Make the builder the default; otherwise pass --builder explicitly
+        type: boolean
+        default: true
+    steps:
+    # Attestations (SBOM + SLSA provenance) require the docker-container
+    # buildx driver — the default docker driver writes single manifests, not
+    # the OCI image index that holds attestation manifests alongside the
+    # platform image.
+    - when:
+        condition: << parameters.set_default >>
+        steps:
+        - run:
+            name: Set up buildx (docker-container driver)
+            command: |
+              docker buildx create --use --name apollo-builder --driver docker-container
+              docker buildx inspect --bootstrap
+    - unless:
+        condition: << parameters.set_default >>
+        steps:
+        - run:
+            name: Set up buildx (docker-container driver, not default)
+            command: |
+              docker buildx create --name apollo-builder --driver docker-container
+              docker buildx inspect --builder apollo-builder --bootstrap
+
+  # The sha256 comes from the release's cosign_checksums.txt, whose Sigstore signature
+  # was verified (identity keyless@projectsigstore.iam.gserviceaccount.com) when pinned.
+  # Bump both together. linux-amd64 only: callers must run on an amd64
+  # machine executor (sign-image: ubuntu-2204).
+  install-cosign:
+    parameters:
+      version:
+        type: string
+        default: "3.1.6"
+      sha256:
+        type: string
+        default: "318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a94c6"
+    steps:
+    - run:
+        name: Install cosign << parameters.version >>
+        command: |
+          curl -fsSL --retry 3 -o /tmp/cosign \
+            "https://github.com/sigstore/cosign/releases/download/v<< parameters.version >>/cosign-linux-amd64"
+          echo "<< parameters.sha256 >>  /tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+          cosign version
+
+  # The ECR copy of the lambda image. Lambda and CloudFormation need a plain single-arch
+  # manifest, so it is built with --provenance=false. push_latest picks the tags:
+  # latest,<version> (dev) or <version> alone (merge queue). docker/build and
+  # aws-ecr/push_image take one tag list, hence a when/unless pair.
+  build-lambda-ecr:
+    parameters:
+      step_name:
+        type: string
+      aws_ecr_repository:
+        type: string
+      code_version:
+        type: string
+      push_latest:
+        type: boolean
+    steps:
+      - when:
+          condition: << parameters.push_latest >>
+          steps:
+            - docker/build:
+                step-name: << parameters.step_name >>
+                use-buildkit: true
+                extra_build_args: --target lambda --build-arg code_version=<< parameters.code_version >> --build-arg build_number=<< pipeline.number >> --provenance=false
+                registry: ${AWS_ECR_ACCOUNT_URL}
+                image: << parameters.aws_ecr_repository >>
+                tag: latest,<< parameters.code_version >>
+      - unless:
+          condition: << parameters.push_latest >>
+          steps:
+            - docker/build:
+                step-name: << parameters.step_name >>
+                use-buildkit: true
+                extra_build_args: --target lambda --build-arg code_version=<< parameters.code_version >> --build-arg build_number=<< pipeline.number >> --provenance=false
+                registry: ${AWS_ECR_ACCOUNT_URL}
+                image: << parameters.aws_ecr_repository >>
+                tag: << parameters.code_version >>
+  # Pushes the tags build-lambda-ecr built. Needs an ECR login first.
+  push-lambda-ecr:
+    parameters:
+      aws_ecr_repository:
+        type: string
+      code_version:
+        type: string
+      push_latest:
+        type: boolean
+    steps:
+      - when:
+          condition: << parameters.push_latest >>
+          steps:
+            - aws-ecr/push_image:
+                repo: << parameters.aws_ecr_repository >>
+                tag: latest,<< parameters.code_version >>
+      - unless:
+          condition: << parameters.push_latest >>
+          steps:
+            - aws-ecr/push_image:
+                repo: << parameters.aws_ecr_repository >>
+                tag: << parameters.code_version >>
+
+jobs:
+  # Merge-queue gate. A small docker job, not machine (slow VM boot) or no-op (which
+  # reports as "build-and-deploy/build-ok", not the required "build-ok" check).
+  build-ok:
+    docker:
+      - image: cimg/base:current
+    resource_class: small
+    steps:
+      - run: echo OK
+
+  run-linter:
+    docker:
+      - image: cimg/python:3.13-node
+    steps:
+      - checkout
+      - run:
+          name: Install dependencies
+          command: |
+            python -m venv .venv
+            . .venv/bin/activate
+            pip install --no-cache-dir --upgrade pip
+            pip install --no-cache-dir -r requirements.txt -r requirements-dev.txt -r requirements-cloudrun.txt -r requirements-lambda.txt -r requirements-azure.txt
+            # tests/test_packages.py reads setup.py's find_packages. A Python 3.13 venv has no
+            # setuptools, and pip-compile leaves it out of the requirements files: pinned here.
+            pip install --no-cache-dir "setuptools==84.2.1"
+      - run:
+          name: 'Run black / pyright'
+          command: |
+            . .venv/bin/activate
+            black --check .
+            pyright
+      # Needs the agent's dependencies installed (they map each integration's driver modules
+      # to their distributions), and the requirements/ files the Docker test images don't copy.
+      # test_image_checks_selection.py also runs in the bare venv below; here its tests that
+      # need every driver installed run too.
+      # tests/test_packages.py: every code directory under apollo/ ships in the pip package
+      # (needs setup.py, which the Docker test images don't copy, and setuptools).
+      - run:
+          name: Run requirements layout and package tests
+          command: |
+            . .venv/bin/activate
+            MCD_REQUIRE_ALL_DRIVERS=1 python -m pytest -p no:cacheprovider tests/test_requirements.py \
+              tests/test_image_checks_selection.py tests/test_packages.py
+      # The `tests` Docker stages don't copy scripts/ or the .in files, so the CI scripts' tests
+      # run here, in a bare venv with only pytest (+ boto3 for scripts/layer3/agent_lease.py):
+      # the other scripts must work with the stdlib alone.
+      # --noconftest: tests/conftest.py imports apollo. Test files that don't exist are skipped.
+      - run:
+          name: Run CI script tests (image checks, impact map, Layer 3, golden agent, image signing, Dockerfile downloads) with a bare Python
+          command: |
+            python -m venv /tmp/bare-venv
+            /tmp/bare-venv/bin/pip install --no-cache-dir --quiet "$(grep -E '^pytest==' requirements-dev.txt)" \
+              "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
+            tests=$(find tests -maxdepth 1 \( -name 'test_image_checks*.py' -o -name 'test_impact_map*.py' \
+              -o -name 'test_agent_lease.py' -o -name 'test_mc_check.py' -o -name 'test_layer3*.py' \
+              -o -name 'test_golden_agent_*.py' -o -name 'test_image_signing.py' -o -name 'test_dockerfile_*.py' \) | sort)
+            # With no paths pytest would run all of tests/, which needs the agent's deps.
+            if [ -z "$tests" ]; then echo "no CI script tests found"; exit 1; fi
+            /tmp/bare-venv/bin/python -m pytest -p no:cacheprovider --noconftest $tests
+
+  run-test-docker:
+    machine:
+      image: ubuntu-2204:current
+    steps:
+      - checkout
+      - docker/build:
+          image: mcd/apollo-agent-tests
+          extra_build_args: --target tests
+          step-name: Run tests in docker build
+
+  # The azure image is the only one on Python 3.14 (its base is the sole non-EOL
+  # variant Microsoft publishes — see the azure stage in the Dockerfile), so the
+  # suite is run a second time against that interpreter and its resolved deps.
+  run-test-docker-azure:
+    machine:
+      image: ubuntu-2204:current
+    steps:
+      - checkout
+      - docker/build:
+          image: mcd/apollo-agent-tests-azure
+          extra_build_args: --target tests-azure
+          step-name: Run tests in docker build (azure, Python 3.14)
+
+  # system-base and oracle-pki are published for downstream consumers (e.g. hermes-agent),
+  # not for the golden agents, so they run on dev and v* tags but not in the merge queue.
+  build-and-push-base-images:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      docker_hub_repository:
+        type: string
+      code_version:
+        type: string
+    steps:
+      - checkout
+      # arm64 emulation for the multi-arch oracle-pki build. Pinned, and run
+      # before docker/check (the registry login) so this privileged third-party
+      # image never sees the push credentials.
+      - run:
+          name: Register QEMU for arm64 builds
+          command: |
+            docker run --privileged --rm tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0 --install arm64
+      - docker/check:
+          use-docker-credentials-store: true
+      - setup-buildx
+      # Publish the `system-base` stage (apt-only, no venv, no apollo source) as
+      # `<version>-system-base`. Downstream consumers (e.g. hermes-agent) build
+      # their own venv on top against the same native libs without inheriting
+      # apollo's pip-installed Python deps. No version check — system-base has
+      # no apollo/agent/version file, so it goes straight to push.
+      - run:
+          name: Build and push system-base with SBOM + SLSA provenance
+          command: |
+            docker buildx build \
+              --target system-base \
+              --build-arg code_version=<< parameters.code_version >> \
+              --build-arg build_number=<< pipeline.number >> \
+              --tag montecarlodata/<< parameters.docker_hub_repository >>:latest-system-base \
+              --tag montecarlodata/<< parameters.docker_hub_repository >>:<< parameters.code_version >>-system-base \
+              --sbom=true \
+              --provenance=mode=max \
+              --push \
+              .
+      # Publish `/opt/oracle-pki` alone as a multi-arch `<version>-oracle-pki`
+      # image, so arm64 consumers can `COPY --from` it (system-base is
+      # amd64-only). The arm64 half builds under QEMU; it's only jlink + curl.
+      - run:
+          name: Build and push multi-arch oracle-pki with SBOM + SLSA provenance
+          command: |
+            docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              --target oracle-pki \
+              --tag montecarlodata/<< parameters.docker_hub_repository >>:latest-oracle-pki \
+              --tag montecarlodata/<< parameters.docker_hub_repository >>:<< parameters.code_version >>-oracle-pki \
+              --sbom=true \
+              --provenance=mode=max \
+              --push \
+              .
+
+  # One job per image target so each golden agent waits only for its own image.
+  build-and-push-image:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      docker_hub_repository:
+        type: string
+      code_version:
+        type: string
+      target:
+        description: Dockerfile stage to build
+        type: string
+      tag_suffix:
+        description: Tag suffix, as in <version>-<tag_suffix> and latest-<tag_suffix>
+        type: string
+      alias_tag_suffix:
+        description: Optional legacy suffix also pushed for the same image, kept for back-compat
+        type: string
+        default: ""
+      check_image:
+        description: Build the image locally and run the contract checks before pushing. False on v* releases, whose images the merge queue and dev already checked; a failing check there would leave the release partially published, since targets build in parallel.
+        type: boolean
+        default: true
+      push_latest:
+        description: Also push the latest-<tag_suffix> tags. False in the merge queue, whose builds have not been through dev and must never become "latest".
+        type: boolean
+        default: true
+    steps:
+      - checkout
+      - docker/check:
+          use-docker-credentials-store: true
+      - setup-buildx
+      # Built twice: --load so the image can be run and checked before publishing, then --push
+      # with SBOM + provenance. They can't be combined (the daemon can't load an OCI index with
+      # attestations); BuildKit cache makes the second pass cheap. The local build only feeds
+      # the checks, so releases (check_image: false) skip both.
+      - when:
+          condition: << parameters.check_image >>
+          steps:
+            - run:
+                name: Build << parameters.target >> image (local) for version verification
+                command: |
+                  docker buildx build \
+                    --target << parameters.target >> \
+                    --build-arg code_version=<< parameters.code_version >> \
+                    --build-arg build_number=<< pipeline.number >> \
+                    --tag montecarlodata/<< parameters.docker_hub_repository >>:<< parameters.code_version >>-<< parameters.tag_suffix >> \
+                    --load \
+                    .
+            - image-contract-checks:
+                image: montecarlodata/<< parameters.docker_hub_repository >>:<< parameters.code_version >>-<< parameters.tag_suffix >>
+                target: << parameters.target >>
+                version: << parameters.code_version >>,<< pipeline.number >>
+      - run:
+          name: Build and push << parameters.target >> with SBOM + SLSA provenance
+          command: |
+            image=montecarlodata/<< parameters.docker_hub_repository >>
+            suffixes="<< parameters.tag_suffix >> << parameters.alias_tag_suffix >>"
+            tags=""
+            for suffix in $suffixes; do
+              tags="$tags --tag $image:<< parameters.code_version >>-$suffix"
+              if [ "<< parameters.push_latest >>" = "true" ]; then tags="$tags --tag $image:latest-$suffix"; fi
+            done
+            echo "Pushing:$tags"
+            docker buildx build \
+              --target << parameters.target >> \
+              --build-arg code_version=<< parameters.code_version >> \
+              --build-arg build_number=<< pipeline.number >> \
+              $tags \
+              --sbom=true \
+              --provenance=mode=max \
+              --push \
+              .
+
+  # Branch builds: build one shipped image locally (never pushed) and run the contract
+  # checks on it. Only added to the pipeline for packaging changes, for the targets the
+  # impact map selects (see .circleci/config.yml and scripts/image_checks/pipeline_setup.py).
+  # With `integrations` set, a slim image (docs/slim-builds-ci.md): the build argument
+  # MCD_INTEGRATIONS selects what it ships, and the checks read the selection from the image.
+  # A slim proxied image also needs `cloud` (MCD_CLOUD): the other targets follow their own.
+  image-check:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      target:
+        description: Dockerfile stage to build and check
+        type: enum
+        enum: ["proxied", "cloudrun", "lambda", "azure"]
+      integrations:
+        description: MCD_INTEGRATIONS build argument; "all" builds the full image
+        type: string
+        default: all
+      cloud:
+        description: MCD_CLOUD build argument (aws, gcp, azure, none), for a slim proxied image only
+        type: string
+        default: ""
+    steps:
+      - checkout
+      - run:
+          name: Build << parameters.target >> image (MCD_INTEGRATIONS=<< parameters.integrations >> MCD_CLOUD=<< parameters.cloud >>)
+          command: |
+            started=$SECONDS
+            docker build --target << parameters.target >> \
+              --build-arg code_version=0.0.0-ci --build-arg build_number=<< pipeline.number >> \
+              --build-arg MCD_INTEGRATIONS="<< parameters.integrations >>" \
+              --build-arg MCD_CLOUD="<< parameters.cloud >>" \
+              --tag apollo-check:<< parameters.target >> .
+            echo "build took $((SECONDS - started))s"
+      - run:
+          name: The image ships the selection it was built with
+          command: |
+            built=$(docker image inspect apollo-check:<< parameters.target >> \
+              --format '{{range .Config.Env}}{{println .}}{{end}}' \
+              | sed -n 's/^MCD_INTEGRATIONS=//p')
+            if [ "$built" != "<< parameters.integrations >>" ]; then
+              echo "slim-check image: apollo-check:<< parameters.target >> has MCD_INTEGRATIONS='$built', built with '<< parameters.integrations >>'"
+              exit 1
+            fi
+            echo "MCD_INTEGRATIONS=$built"
+      - image-contract-checks:
+          image: apollo-check:<< parameters.target >>
+          target: << parameters.target >>
+          version: 0.0.0-ci,<< pipeline.number >>
+
+  # Slim builds (docs/slim-builds-ci.md). Plain venvs, no Docker build, no secrets. Every
+  # failure prints one `slim-check <integration or core>: ...` line, repeated at the end.
+  # Core only (mcd-agent without extras): no integration driver is installed, every entry point
+  # imports, the agent serves requests with every driver blocked. Every build; build-ok needs it.
+  slim-core:
+    docker:
+      - image: cimg/python:3.13
+    steps:
+      - checkout
+      - run:
+          name: Core-only install starts without any integration driver
+          command: scripts/slim_checks/run.sh core
+
+  # Core plus one extra at a time, for every integration in the manifest, split across the
+  # nodes: the integration's driver and client modules import, and its unit tests pass.
+  slim-extras:
+    docker:
+      - image: cimg/python:3.13
+    parallelism: << parameters.parallelism >>
+    parameters:
+      parallelism:
+        type: integer
+        default: 4
+      integrations:
+        description: Integrations to check, csv (empty = every one in the manifest)
+        type: string
+        default: ""
+    steps:
+      - checkout
+      # The images install the system libraries drivers load at import (Dockerfile); pyodbc
+      # needs unixODBC's libodbc. Other system libraries are covered by the slim image checks.
+      - run:
+          name: Install unixODBC (pyodbc loads libodbc at import)
+          command: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends unixodbc
+      - run:
+          name: Core + one extra at a time (this node's share of the manifest)
+          command: |
+            scripts/slim_checks/run.sh extras --only "<< parameters.integrations >>" \
+              --shard "$CIRCLE_NODE_INDEX/$CIRCLE_NODE_TOTAL"
+
+  # Layer 3 (docs/layer3.md): deploy the branch image to a standing test agent and validate
+  # its connections through Monte Carlo. Only on org feature branches and merge-queue
+  # branches with a packaging change or a change to scripts/layer3/, and only while the
+  # setup's layer3_enabled parameter is true (its default). Where build-ok waits for the
+  # run job: see build-ok's requires in the build-and-deploy workflow.
+  # No Terraform: the run job points the test agent's Lambda function at the release image
+  # (reset) and then the branch image (upgrade) with UpdateFunctionCode, always by image
+  # digest (<repository>@sha256:...), never by tag: rc tags are mutable, so another branch
+  # could repoint one between the push and the update. The build job records the digest it
+  # pushed in .l3/branch-image.json (tag and digest only) and hands it over in the workspace.
+  # The logs and artifacts of this repo are public: account ids, ARNs, agent and connection
+  # ids must never reach them. So: no `set -x`; docker output only in files under .l3/ (never
+  # stored as artifacts; of .l3/ only branch-image.json goes into the workspace), and AWS
+  # responses never printed: scripts/layer3/ci_steps.py prints summary lines, statuses,
+  # digests, error codes or redacted `ERROR:` lines.
+  layer3-build-push:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      platform:
+        description: Cloud of the test agent; add gcp/azure here and below when they are wired
+        type: enum
+        enum: ["aws"]
+      target:
+        description: Dockerfile stage the platform's agent runs
+        type: enum
+        enum: ["lambda"]
+      build_role_env:
+        description: Context variable with the build role ARN (ECR push into the Layer 3 repository)
+        type: string
+      image_repository_env:
+        description: Context variable with the Layer 3 image repository, without a tag
+        type: string
+    environment:
+      L3_DIR: .l3
+    steps:
+      - checkout
+      - generate-version-number-dev
+      - layer3-release-version
+      - run:
+          name: Prepare
+          command: |
+            mkdir -p "$L3_DIR"
+            repo=$(printenv "<< parameters.image_repository_env >>" || true)
+            if [ -z "$repo" ]; then echo "<< parameters.image_repository_env >> is not set (context apollo-agent-layer3)"; exit 1; fi
+            echo "export L3_IMAGE_REPOSITORY='$repo'" >> "$BASH_ENV"
+            echo "branch image tag $NEXT_VERSION, release image tag $L3_RELEASE"
+      - when:
+          condition:
+            equal: [aws, << parameters.platform >>]
+          steps:
+            - run:
+                name: Assume the build role (CircleCI OIDC)
+                command: |
+                  python3 scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.build_role_env >>" \
+                    --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 3600 --env-file "$BASH_ENV"
+            - run:
+                name: Log in to the Layer 3 registry
+                command: |
+                  if ! { aws ecr get-login-password --region "$AWS_REGION" \
+                      | docker login --username AWS --password-stdin "${L3_IMAGE_REPOSITORY%%/*}"; } > "$L3_DIR/login.log" 2>&1; then
+                    echo "registry login failed:"; python3 scripts/layer3/ci_steps.py redact < "$L3_DIR/login.log" | tail -5; exit 1
+                  fi
+                  echo "logged in"
+      - run:
+          name: Build << parameters.target >> image
+          command: |
+            # A local tag: the registry name never shows in the build log.
+            docker build --target << parameters.target >> --provenance=false \
+              --build-arg code_version="$NEXT_VERSION" --build-arg build_number=<< pipeline.number >> \
+              --tag apollo-l3:branch .
+      - image-contract-checks:
+          image: apollo-l3:branch
+          target: << parameters.target >>
+          version: ${NEXT_VERSION},<< pipeline.number >>
+      - run:
+          name: Push the branch image
+          command: |
+            docker tag apollo-l3:branch "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
+            python3 scripts/layer3/ci_steps.py quiet --log "$L3_DIR/push-branch.log" --summary 'digest: sha256:' \
+              -- docker push "$L3_IMAGE_REPOSITORY:$NEXT_VERSION"
+      - run:
+          # The run job updates the function to this digest, not to the tag. The digest is
+          # docker's own record of the push (RepoDigests), which must agree with the push log;
+          # not a lookup of the tag in the registry, which another branch could have repointed.
+          name: Record the pushed branch image's digest
+          command: |
+            python3 scripts/layer3/ci_steps.py record-image --repository-env L3_IMAGE_REPOSITORY \
+              --tag "$NEXT_VERSION" --push-log "$L3_DIR/push-branch.log" --out "$L3_DIR/branch-image.json"
+      - persist_to_workspace:
+          root: .l3
+          paths:
+            - branch-image.json
+      # C-IMG release mirror: the run job resets the agent to the latest release first, from the
+      # same repository. Only this job's role can push, so the mirror is here. It copies Docker
+      # Hub's linux/amd64 manifest as is (same digest; Lambda needs a single-platform manifest)
+      # and checks the tag's digest. Idempotent; a push lost to a concurrent pipeline passes when
+      # the tag exists afterwards (release tags are immutable).
+      - when:
+          condition:
+            equal: [aws, << parameters.platform >>]
+          steps:
+            - run:
+                name: Mirror the release image (if missing)
+                command: |
+                  python3 scripts/layer3/ci_steps.py mirror-release --repository-env L3_IMAGE_REPOSITORY \
+                    --tag "$L3_RELEASE" --variant << parameters.target >> --log "$L3_DIR/mirror-release.log"
+
+  layer3-run:
+    docker:
+      - image: cimg/python:3.13
+    resource_class: small
+    parameters:
+      platform:
+        description: Cloud of the test agent; add gcp/azure here and above when they are wired
+        type: enum
+        enum: ["aws"]
+      run_role_env:
+        description: Context variable with the run role ARN (lease items, image updates of the test function)
+        type: string
+      image_repository_env:
+        description: Context variable with the Layer 3 image repository, without a tag
+        type: string
+      image_variant:
+        description: Docker Hub tag suffix of the platform's release image
+        type: enum
+        enum: ["lambda"]
+      agent_id_env:
+        description: Context variable with the test agent's Monte Carlo id (the lease key)
+        type: string
+      function_env:
+        description: Context variable with the test agent's Lambda function name
+        type: string
+      connection_ids_env:
+        description: Context variable with the test agent's connections, a JSON map of connection type to id
+        type: string
+      update_timeout:
+        description: Seconds to wait for each image update of the function
+        type: integer
+        default: 600
+      health_initial_wait:
+        description: Seconds to wait after the upgrade before the first health poll
+        type: integer
+        default: 0
+      health_timeout:
+        description: Seconds to keep polling health for the branch version
+        type: integer
+        default: 600
+      fail_on_warn:
+        description: "Fail the gate when a connection ends WARN (default: only FAIL fails)"
+        type: boolean
+        default: false
+      validate_attempts:
+        description: Validation runs before a FAIL fails the job (a just-updated agent can fail for minutes)
+        type: integer
+        default: 3
+      validate_retry_wait:
+        description: Seconds between validation runs
+        type: integer
+        default: 90
+    environment:
+      L3_DIR: .l3
+      L3_PY: /tmp/l3-venv/bin/python
+    steps:
+      - checkout
+      # .l3/branch-image.json: tag and digest of the image the build job pushed.
+      - attach_workspace:
+          at: .l3
+      - generate-version-number-dev
+      - layer3-release-version
+      - run:
+          name: Check the context and install boto3
+          command: |
+            mkdir -p "$L3_DIR"
+            for name in L3_LEASE_TABLE MCD_API_ID MCD_API_TOKEN << parameters.run_role_env >> \
+                << parameters.image_repository_env >> << parameters.agent_id_env >> \
+                << parameters.function_env >> << parameters.connection_ids_env >>; do
+              if [ -z "$(printenv "$name" || true)" ]; then echo "$name is not set (context apollo-agent-layer3)"; exit 1; fi
+            done
+            {
+              echo "export L3_IMAGE_REPOSITORY='$(printenv << parameters.image_repository_env >>)'"
+              echo "export L3_AGENT_ID='$(printenv << parameters.agent_id_env >>)'"
+            } >> "$BASH_ENV"
+            python3 -m venv /tmp/l3-venv
+            "$L3_PY" -m pip install --no-cache-dir --quiet "$(grep -E '^boto3==' requirements.txt)" "$(grep -E '^botocore==' requirements.txt)"
+      - run:
+          name: Write the test connection ids (file only)
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py write-connection-ids --env << parameters.connection_ids_env >> \
+              --platform << parameters.platform >> --out "$L3_DIR/connections.json"
+      - when:
+          condition:
+            equal: [aws, << parameters.platform >>]
+          steps:
+            - run:
+                name: Assume the run role (CircleCI OIDC)
+                # Long enough for the lease wait (20m), two image updates, health and validation.
+                command: |
+                  "$L3_PY" scripts/layer3/ci_steps.py assume-role --role-arn-env "<< parameters.run_role_env >>" \
+                    --session-name "apollo-agent-l3-<< pipeline.number >>-$CIRCLE_JOB" --duration 7200 --env-file "$BASH_ENV"
+      - run:
+          name: Acquire the test agent lease
+          # --wait 1200: the script waits up to 20 minutes for a busy agent, then exits 3 with
+          # its own message; no longer, because the merge queue drops an entry whose checks
+          # take over 60 minutes.
+          # no_output_timeout limits silence, not the step, and stays above --wait so the
+          # script's message is what ends a wait (a test checks it).
+          no_output_timeout: 25m
+          command: |
+            "$L3_PY" scripts/layer3/agent_lease.py acquire --table "$L3_LEASE_TABLE" --agent-id "$L3_AGENT_ID" \
+              --holder "$CIRCLE_BUILD_URL" --branch "$CIRCLE_BRANCH" --wait 1200 --out "$L3_DIR/lease.json"
+      - run:
+          name: Hold the lease (background)
+          background: true
+          command: |
+            set +e
+            "$L3_PY" scripts/layer3/agent_lease.py hold --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json" &
+            # The release step stops the holder by this PID. Never by a command line pattern:
+            # a step's shell has its whole script on its command line, so it would match too.
+            echo $! > "$L3_DIR/hold.pid"
+            wait $!
+            rc=$?
+            # Stopped by the release step: not a failure.
+            if [ -e "$L3_DIR/released" ]; then exit 0; fi
+            exit $rc
+      - run:
+          # Any branch can push with the build role: never reset the agent to a release tag that
+          # is not Docker Hub's published image (same manifest digest). The checked digest is
+          # written for the reset, which uses it instead of the tag.
+          name: Check the release image is the published one
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py verify-release --repository-env L3_IMAGE_REPOSITORY \
+              --tag "$L3_RELEASE" --variant << parameters.image_variant >> \
+              --digest-out "$L3_DIR/release-image.json"
+      - layer3-lease-check
+      - run:
+          name: Reset the agent to the latest release image
+          no_output_timeout: 20m
+          command: |
+            # By digest (Docker Hub's published one, checked above), never by tag.
+            digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest --file "$L3_DIR/release-image.json" --expect-tag "$L3_RELEASE")
+            "$L3_PY" scripts/layer3/ci_steps.py update-image --function-env << parameters.function_env >> \
+              --repository-env L3_IMAGE_REPOSITORY --digest "$digest" --label "$L3_RELEASE" \
+              --timeout << parameters.update_timeout >>
+      - layer3-lease-check
+      - run:
+          name: Upgrade the agent to the branch image
+          no_output_timeout: 20m
+          command: |
+            # By digest (the one the build job pushed), never by tag: rc tags are mutable.
+            digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest --file "$L3_DIR/branch-image.json" --expect-tag "$NEXT_VERSION")
+            "$L3_PY" scripts/layer3/ci_steps.py update-image --function-env << parameters.function_env >> \
+              --repository-env L3_IMAGE_REPOSITORY --digest "$digest" --label "$NEXT_VERSION" \
+              --timeout << parameters.update_timeout >>
+      - layer3-lease-check
+      - run:
+          name: Agent health (expect the branch version, build and image)
+          no_output_timeout: 20m
+          command: |
+            # platform_info.image is the function's live ImageUri (the agent's GetFunction),
+            # so it reflects the update above: <repository>@<digest>, with no tag.
+            digest=$("$L3_PY" scripts/layer3/ci_steps.py image-digest --file "$L3_DIR/branch-image.json" --expect-tag "$NEXT_VERSION")
+            "$L3_PY" scripts/layer3/mc_check.py health --agent-id "$L3_AGENT_ID" --expect-version "$NEXT_VERSION" \
+              --expect-build << pipeline.number >> --expect-image-digest "$digest" \
+              --initial-wait << parameters.health_initial_wait >> --timeout << parameters.health_timeout >>
+      - layer3-lease-check
+      - run:
+          name: Validate connections (gate)
+          no_output_timeout: 30m
+          command: |
+            "$L3_PY" scripts/layer3/ci_steps.py validate --connections "$L3_DIR/connections.json" \
+              --requested "<< pipeline.parameters.layer3_connection_types >>" --report "$L3_DIR/report.json" \
+              --attempts << parameters.validate_attempts >> --retry-wait << parameters.validate_retry_wait >> \
+              <<# parameters.fail_on_warn >>--fail-on-warn<</ parameters.fail_on_warn >>
+      - layer3-lease-check
+      - run:
+          name: Release the test agent lease
+          when: always
+          command: |
+            touch "$L3_DIR/released" 2>/dev/null || true
+            # Stop the background holder; none, or one that already exited, is fine.
+            if [ -f "$L3_DIR/hold.pid" ]; then kill "$(< "$L3_DIR/hold.pid")" 2>/dev/null || true; fi
+            if [ ! -f "$L3_DIR/lease.json" ]; then echo "no lease held"; exit 0; fi
+            "$L3_PY" scripts/layer3/agent_lease.py release --table "$L3_LEASE_TABLE" --lease "$L3_DIR/lease.json"
+
+  # Scans an image after it's pushed, with the Security team's scanner. Nothing requires this
+  # job, so it never holds up the golden-agent checks, build-ok or the merge queue. Warn mode
+  # only. The project's builds are public, so findings stay out of the log and artifacts
+  # (publish_reports: false); Wiz and Aikido keep them.
+  vuln-scan-image:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      image:
+        description: Pushed image to scan; ${NEXT_VERSION} is expanded by the scanner
+        type: string
+    steps:
+      - docker/check:
+          use-docker-credentials-store: true
+      - mcd-tools/vuln-image-scan:
+          image: << parameters.image >>
+          local_image: false
+          scanners: trivy,scout,wiz,aikido
+          publish_reports: false
+
+  build-and-push-lambda:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      docker_hub_repository:
+        type: string
+      aws_ecr_repository:
+        type: string
+      code_version:
+        type: string
+      check_image:
+        description: Build the image locally and run the contract checks before pushing. False on v* releases, whose images the merge queue and dev already checked; a failing check there would leave the release partially published, since targets build in parallel.
+        type: boolean
+        default: true
+      push_latest:
+        description: Also push latest-lambda (Docker Hub) and latest (ECR). False in the merge queue, whose builds have not been through dev and must never become "latest".
+        type: boolean
+        default: true
+    steps:
+      - checkout
+      - docker/check:
+          use-docker-credentials-store: true
+      # Not the default builder: the classic `docker build` the ECR step runs must keep the
+      # docker driver to produce the single-manifest image Lambda requires.
+      - setup-buildx:
+          set_default: false
+      - run:
+          name: Build and push lambda (Docker Hub) with SBOM + SLSA provenance
+          command: |
+            image=montecarlodata/<< parameters.docker_hub_repository >>
+            tags="--tag $image:<< parameters.code_version >>-lambda"
+            if [ "<< parameters.push_latest >>" = "true" ]; then tags="$tags --tag $image:latest-lambda"; fi
+            echo "Pushing: $tags"
+            docker buildx build \
+              --builder apollo-builder \
+              --target lambda \
+              --build-arg code_version=<< parameters.code_version >> \
+              --build-arg build_number=<< pipeline.number >> \
+              $tags \
+              --sbom=true \
+              --provenance=mode=max \
+              --push \
+              .
+      # ECR copy: rebuild with --provenance=false. AWS Lambda / CloudFormation
+      # reject the OCI image index that BuildKit emits when attestations are
+      # attached ("image manifest, config or layer media type ... is not
+      # supported"), so the ECR image must be a plain single-arch manifest.
+      # BuildKit cache means the second build is nearly free.
+      - build-lambda-ecr:
+          step_name: Build lambda image (ECR, no attestations)
+          aws_ecr_repository: << parameters.aws_ecr_repository >>
+          code_version: << parameters.code_version >>
+          push_latest: << parameters.push_latest >>
+      # The ECR build above is what gets pushed, so releases (check_image: false) skip only the checks.
+      - when:
+          condition: << parameters.check_image >>
+          steps:
+            - image-contract-checks:
+                image: ${AWS_ECR_ACCOUNT_URL}/<< parameters.aws_ecr_repository >>:<< parameters.code_version >>
+                target: lambda
+                version: << parameters.code_version >>,<< pipeline.number >>
+      - aws-cli/setup:
+          role_arn: "${AWS_ROLE_ARN}"
+      - aws-ecr/ecr_login
+      - push-lambda-ecr:
+          aws_ecr_repository: << parameters.aws_ecr_repository >>
+          code_version: << parameters.code_version >>
+          push_latest: << parameters.push_latest >>
+  push-lambda-legacy-repo:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      aws_ecr_repository:
+        type: string
+      code_version:
+        type: string
+      push_latest:
+        description: Also push the latest tag. False in the merge queue, whose builds have not been through dev and must never become "latest".
+        type: boolean
+        default: true
+    steps:
+      - checkout
+      # Build a fresh lambda image with --provenance=false for the legacy ECR.
+      # Previously this job pulled the Docker Hub image and re-pushed, but
+      # that image now ships as an OCI index with a provenance attestation
+      # manifest that AWS Lambda / CloudFormation reject. Rebuilding here
+      # keeps the ECR copy as a plain single-arch manifest.
+      - build-lambda-ecr:
+          step_name: Build lambda image (legacy ECR, no attestations)
+          aws_ecr_repository: << parameters.aws_ecr_repository >>
+          code_version: << parameters.code_version >>
+          push_latest: << parameters.push_latest >>
+      - aws-ecr/ecr_login
+      - push-lambda-ecr:
+          aws_ecr_repository: << parameters.aws_ecr_repository >>
+          code_version: << parameters.code_version >>
+          push_latest: << parameters.push_latest >>
+
+  # Signs one published image by digest with the KMS key in COSIGN_KMS_KEY (agent-publish-*
+  # contexts) and verifies it. With COSIGN_KMS_KEY unset, dev signs nothing and prod
+  # (expected_pub) fails; COSIGN_SIGNING_DISABLED=true turns signing off in either.
+  # Separate from the publish jobs so a failed signature can be re-run without re-pushing
+  # immutable tags.
+  # Its pre-steps check out the code and set the version, as for the publish jobs.
+  sign-image:
+    machine:
+      image: ubuntu-2204:current
+    parameters:
+      image:
+        description: Published image, by version tag
+        type: string
+      registry:
+        type: enum
+        enum: ["dockerhub", "ecr"]
+        default: dockerhub
+      recursive:
+        description: Also sign the index's child manifests (platforms and attestations)
+        type: boolean
+        default: true
+      expected_pub:
+        description: Committed public key the signing key must match; empty skips the check
+        type: string
+        default: ""
+    steps:
+      - run:
+          name: Only sign v* tags that are on main
+          command: |
+            if [ -n "${CIRCLE_TAG:-}" ]; then
+              git fetch --quiet origin main
+              if ! git merge-base --is-ancestor "$CIRCLE_SHA1" FETCH_HEAD; then
+                echo "$CIRCLE_TAG is not on main: refusing to sign"
+                exit 1
+              fi
+            fi
+      # KMS signing needs AWS credentials for Docker Hub images too.
+      - aws-cli/setup:
+          role_arn: "${AWS_ROLE_ARN}"
+          session_duration: "900"
+      - when:
+          condition:
+            equal: [dockerhub, << parameters.registry >>]
+          steps:
+            - docker/check:
+                use-docker-credentials-store: true
+      - when:
+          condition:
+            equal: [ecr, << parameters.registry >>]
+          steps:
+            - aws-ecr/ecr_login
+      - install-cosign
+      - run:
+          name: Sign and verify << parameters.image >>
+          command: |
+            args="--image << parameters.image >> --registry << parameters.registry >>"
+            if [ "<< parameters.recursive >>" = "true" ]; then args="$args --recursive"; fi
+            if [ -n "<< parameters.expected_pub >>" ]; then args="$args --expected-pub << parameters.expected_pub >>"; fi
+            python3 scripts/image_signing/sign_image.py $args
+      - store_artifacts:
+          path: signing.pub
+
+  build-and-push-docs:
+    docker:
+      - image: python:3.13
+    parameters:
+      code_version:
+        type: string
+    steps:
+      - checkout
+      - aws-cli/install
+      - aws-cli/setup:
+          profile_name: default
+      - run:
+          name: Install dependencies
+          command: |
+            pip install virtualenv==20.35.4
+            pip install --upgrade pip
+      - run:
+          name: Publish docs and invalidate the cloudfront cache
+          command: make VERSION=<< parameters.code_version >> publish-docs
+
+  update-and-validate-golden-agent:
+    executor:
+      name: aws-cli/default
+      tag: current-22.04
+    parameters:
+      use_aws_cli:
+        description: Use the AWS CLI to perform the update
+        type: boolean
+        default: false
+      agent_uuid:
+        description: UUID of the Agent
+        type: string
+      agent_version:
+        description: The agent version installed, to check after the upgrade is complete
+        type: string
+      initial_wait_seconds:
+        description: Seconds to wait before the first health poll (Azure upgrades are async)
+        type: integer
+        default: 0
+      version_wait_seconds:
+        description: How long to keep polling agent health for the new version after the update
+        type: integer
+        default: 300
+      image_repo:
+        description: The Docker Hub repository to upgrade the agent from (pre-release-agent, queue-agent or agent)
+        type: string
+        default: "agent"
+      image_host:
+        description: Registry host the agent pulls from (MCD_AGENT_IMAGE_HOST); empty uses the CLI default, docker.io
+        type: string
+        default: ""
+      image_variant:
+        description: Image tag suffix for the agent's platform; required unless use_aws_cli
+        type: enum
+        enum: ["", "azure", "cloudrun", "lambda"]
+        default: ""
+      ecr_repo_name:
+        description: The ECR repository to use for the AWS CLI update
+        type: string
+        default: "${AWS_AGENT_ECR_REPO_PROD}"
+      ecr_repo_account:
+        description: The AWS account to use for the ECR repo update
+        type: string
+        default: "${AWS_AGENT_ECR_ACCOUNT_PROD}"
+      upgrade_retry_minutes:
+        description: How long to keep retrying the upgrade while the new image tag isn't resolvable yet
+        type: integer
+        default: 0
+      skip_if_superseded:
+        description: Dev only. End the job successfully, without upgrading or validating, when the agent already runs a version newer than agent_version (a newer dev pipeline upgraded it first); see README "Dev golden agents"
+        type: boolean
+        default: false
+    steps:
+      - jq/install
+      - run:
+          name: Install dependencies
+          command: |
+            curl https://bootstrap.pypa.io/get-pip.py > get-pip.py
+            python get-pip.py
+            pip install --no-cache-dir --upgrade pip
+            pip install --no-cache-dir montecarlodata
+      - when:
+          condition: << parameters.skip_if_superseded >>
+          steps:
+            - run:
+                name: Skip if a newer version is already installed
+                # One health call, the same one the version check below polls. If the version
+                # can't be read or parsed, the script says proceed and the upgrade runs as usual.
+                # Only the version field is printed; health output can include secrets.
+                command: |
+                  export MCD_DEFAULT_API_ID=${MCD_SMOKE_TESTS_API_ID}
+                  export MCD_DEFAULT_API_TOKEN=${MCD_SMOKE_TESTS_API_TOKEN}
+                  if [ -z "<< parameters.agent_version >>" ]; then echo "agent_version is empty"; exit 1; fi
+                  running=$(timeout 120 montecarlo agents health --agent-id << parameters.agent_uuid >> 2>/dev/null \
+                    | grep -v "Agent health check" | jq -r '.version' 2>/dev/null) || running=""
+                  decision=$(python3 scripts/golden_agent/precheck.py --running "$running" \
+                    --target "<< parameters.agent_version >>" | tee /dev/stderr | tail -1) || decision=proceed
+                  if [ "$decision" = "superseded" ]; then circleci-agent step halt; fi
+      - when:
+          condition:
+            equal: [ true, << parameters.use_aws_cli >> ]
+          steps:
+            - aws-cli/setup:
+                role_arn: "${AWS_AGENT_ACCOUNT_ROLE_ARN}"
+                profile_name: mcd
+            - run:
+                name: Trigger AWS agent stack update
+                command: |
+                  aws cloudformation update-stack --profile mcd --stack-name "${AWS_AGENT_STACK_NAME}" --use-previous-template --parameters "ParameterKey=ImageUri,ParameterValue=<< parameters.ecr_repo_account >>.dkr.ecr.*.amazonaws.com/<< parameters.ecr_repo_name >>:<< parameters.agent_version >>" --region ${AWS_AGENT_REGION} --capabilities CAPABILITY_IAM
+            - run:
+                name: Wait for update to complete
+                command: |
+                  aws cloudformation wait stack-update-complete --profile mcd --stack-name "${AWS_AGENT_STACK_NAME}" --region ${AWS_AGENT_REGION}
+      - when:
+          condition:
+            not: << parameters.use_aws_cli >>
+          steps:
+            - run:
+                name: Update agent
+                # Pin the tag: without --image-tag the CLI installs the repo's most recently
+                # pushed tag, which may belong to a concurrent dev or merge-queue build.
+                # Cloud Run pulls Docker Hub images through mirror.gcr.io, which can take 20+
+                # minutes to resolve a freshly pushed tag, so any 404 (the message wording
+                # varies) and 429 (rate limited) are retried for upgrade_retry_minutes, matched
+                # on the HTTP code. A 400 "Container import failed" isn't: retrying the same
+                # image doesn't create a new revision, and the agent has never come up on the
+                # new version afterwards, so the step fails at once and says why (YET-3751)
+                # instead of failing the version check 5 minutes later.
+                # scripts/golden_agent/upgrade_failure.py makes that decision; if it can't
+                # run, the step fails. The mirror never has a tag right after the push, so
+                # jobs that retry wait 2 minutes first, unless image_host points at a proxy
+                # that fetches the tag on demand. Retries come every 2 minutes: fewer pulls
+                # while rate limited.
+                command: |
+                  if [ -z "<< parameters.image_variant >>" ]; then echo "image_variant is required"; exit 1; fi
+                  export MCD_DEFAULT_API_ID=${MCD_SMOKE_TESTS_API_ID}
+                  export MCD_DEFAULT_API_TOKEN=${MCD_SMOKE_TESTS_API_TOKEN}
+                  export MCD_AGENT_IMAGE_REPO=<< parameters.image_repo >>
+                  if [ -n "<< parameters.image_host >>" ]; then export MCD_AGENT_IMAGE_HOST=<< parameters.image_host >>; fi
+                  deadline=$((SECONDS + << parameters.upgrade_retry_minutes >> * 60))
+                  if [ << parameters.upgrade_retry_minutes >> -gt 0 ] && [ -z "<< parameters.image_host >>" ]; then sleep 120; fi
+                  tag="<< parameters.agent_version >>-<< parameters.image_variant >>"
+                  while true; do
+                    # Diagnostics for a silent hang (YET-3659): before upgrading, the CLI HEADs this
+                    # Docker Hub URL (no timeout) and on anything but 200 opens an interactive tag
+                    # prompt, which waits forever without a TTY. Print what CI gets; never fails.
+                    echo "Docker Hub tag check: $(curl -sS -o /dev/null -m 20 -w '%{http_code} in %{time_total}s' -I \
+                      "https://hub.docker.com/v2/namespaces/montecarlodata/repositories/<< parameters.image_repo >>/tags/$tag" 2>&1 || true)"
+                    # </dev/null: a prompt fails at once instead of waiting. timeout: fail with 124 inside
+                    # CircleCI's 10m no-output limit (green calls take under 2 minutes). tee: output shows
+                    # live; $out still gets it for the checks below.
+                    rc=0
+                    out=$(timeout 300 montecarlo agents upgrade --agent-id << parameters.agent_uuid >> \
+                        --image-tag "$tag" </dev/null 2>&1 | tee /dev/stderr; exit "${PIPESTATUS[0]}") || rc=$?
+                    if [ "$rc" -eq 0 ]; then exit 0; fi
+                    if [ "$rc" -eq 124 ]; then echo "montecarlo agents upgrade did not finish within 300s"; fi
+                    decision=$(printf '%s\n' "$out" \
+                      | python3 scripts/golden_agent/upgrade_failure.py) || decision=fail
+                    if [ "$decision" != "retry" ] || [ $SECONDS -ge $deadline ]; then
+                      exit 1
+                    fi
+                    echo "Image not resolvable yet; retrying in 120s"
+                    sleep 120
+                  done
+      - run:
+          name: Run Agent Health - Validate version
+          # Poll rather than sleep: a restarting agent (e.g. Azure) can report the old version or fail
+          # health for a while. Azure gets an initial wait because its upgrade is async. Only the
+          # version field is printed; health output can include secrets.
+          command: |
+            export MCD_DEFAULT_API_ID=${MCD_SMOKE_TESTS_API_ID}
+            export MCD_DEFAULT_API_TOKEN=${MCD_SMOKE_TESTS_API_TOKEN}
+            if [ -z "<< parameters.agent_version >>" ]; then echo "agent_version is empty"; exit 1; fi
+            sleep << parameters.initial_wait_seconds >>
+            err=$(mktemp)
+            deadline=$((SECONDS + << parameters.version_wait_seconds >>))
+            while true; do
+              AGENT_VERSION=$(montecarlo agents health --agent-id << parameters.agent_uuid >> 2>"$err" | grep -v "Agent health check" | jq -r '.version' 2>/dev/null) || AGENT_VERSION=""
+              echo "Agent Version: $AGENT_VERSION"
+              if [ -n "$AGENT_VERSION" ] && [ "$AGENT_VERSION" = "<< parameters.agent_version >>" ]; then exit 0; fi
+              if [ $SECONDS -ge $deadline ]; then
+                echo "Failed to find expected version (<< parameters.agent_version >>), found: $AGENT_VERSION"
+                echo "Last CLI error output:"; tail -5 "$err"; exit 1
+              fi
+              sleep 15
+            done
+      - run:
+          name: Run validations
+          command: |
+            export MCD_DEFAULT_API_ID=${MCD_SMOKE_TESTS_API_ID}
+            export MCD_DEFAULT_API_TOKEN=${MCD_SMOKE_TESTS_API_TOKEN}
+            montecarlo collectors run-validations --only-periodic --agent-id << parameters.agent_uuid >>
+
+workflows:
+  version: 2
+
+  build-and-deploy:
+    # A scheduled slim-nightly pipeline runs only the slim-nightly workflow below.
+    when:
+      not: << pipeline.parameters.slim_nightly >>
+    jobs:
+      - run-linter
+      # Slim builds (docs/slim-builds-ci.md). The setup keeps slim-extras and the slim image check
+      # on a feature branch that changes what slim installs depend on, slim-extras for the
+      # integrations whose client code or tests a branch changes, and every integration's
+      # slim-extras on main and in the merge queue.
+      - slim-core
+      # slim:begin extras
+      - slim-extras:
+          parallelism: << pipeline.parameters.slim_extras_parallelism >>
+          integrations: << pipeline.parameters.slim_extras_integrations >>
+          filters:
+            branches:
+              ignore:
+                - dev
+      # slim:end extras
+      # slim:begin image
+      # Oracle (Instant Client) and SQL Server (ODBC) need the most from the image, and two
+      # integrations at once exercise the selection's merge: one build covers all three. With
+      # no cloud, the image must ship no cloud SDK at all.
+      - image-check:
+          name: slim-image-check-proxied
+          target: proxied
+          integrations: oracle,sql-server
+          cloud: none
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+      # slim:end image
+      - run-test-docker:
+          # run for all tags and branches, we need to add this so the job is available for the prod build jobs
+          filters:
+            tags:
+              only: /.*/
+      - run-test-docker-azure:
+          # run for all tags and branches, we need to add this so the job is available for the prod build jobs
+          filters:
+            tags:
+              only: /.*/
+      # image-check:begin proxied
+      - image-check:
+          name: image-check-proxied
+          target: proxied
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+      # image-check:end proxied
+      # image-check:begin cloudrun
+      - image-check:
+          name: image-check-cloudrun
+          target: cloudrun
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+      # image-check:end cloudrun
+      # image-check:begin lambda
+      - image-check:
+          name: image-check-lambda
+          target: lambda
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+      # image-check:end lambda
+      # image-check:begin azure
+      - image-check:
+          name: image-check-azure
+          target: azure
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^gh-readonly-queue\/.*/
+      # image-check:end azure
+      # Layer 3 (docs/layer3.md). The setup keeps a platform's block only when
+      # layer3_enabled is true (its default) and the impact map selects the platform, or
+      # scripts/layer3/ changed, on a feature branch or a merge-queue branch
+      # (gh-readonly-queue/*).
+      # The branch filters repeat what the setup decides: pull/*, dependabot/* and the AI
+      # agents' branches (mcd-claude-orchestrator/*, tank/*, rybot/*) are the branches the
+      # Layer 3 roles' trust excludes. Same list as UNTRUSTED_BRANCH_PREFIXES in
+      # scripts/image_checks/pipeline_setup.py, on both jobs.
+      # These jobs build their own image and wait only for run-linter: nothing here depends
+      # on the queue's image builds or golden-agent jobs, and those don't wait for these.
+      # Where build-ok waits for layer3-run-aws: see its requires (the layer3-required line).
+      # layer3:begin aws
+      - layer3-build-push:
+          name: layer3-build-push-aws
+          platform: aws
+          target: lambda
+          build_role_env: L3_AWS_BUILD_ROLE_ARN
+          image_repository_env: L3_AWS_ECR_REPOSITORY
+          context:
+            - apollo-agent-layer3
+          requires:
+            - run-linter
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^pull\/.*/
+                - /^dependabot\/.*/
+                - /^mcd-claude-orchestrator\/.*/
+                - /^tank\/.*/
+                - /^rybot\/.*/
+      - layer3-run:
+          name: layer3-run-aws
+          platform: aws
+          run_role_env: L3_AWS_RUN_ROLE_ARN
+          image_variant: lambda
+          image_repository_env: L3_AWS_ECR_REPOSITORY
+          agent_id_env: L3_AWS_AGENT_ID
+          function_env: L3_AWS_FUNCTION_NAME
+          connection_ids_env: L3_AWS_CONNECTION_IDS
+          # Gate: only FAIL fails; set true to fail on WARN as well.
+          fail_on_warn: false
+          context:
+            - apollo-agent-layer3
+          requires:
+            - layer3-build-push-aws
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+                - /^pull\/.*/
+                - /^dependabot\/.*/
+                - /^mcd-claude-orchestrator\/.*/
+                - /^tank\/.*/
+                - /^rybot\/.*/
+      # layer3:end aws
+      # dev and the merge queue (gh-readonly-queue/*) build the same images into different
+      # repos. dev pushes to pre-release-agent (Docker Hub) and mcd-pre-release-agent (ECR),
+      # including the latest-* / latest tags. The merge queue pushes to queue-agent and
+      # mcd-queue-agent with versioned tags only (push_latest: false): its builds upgrade the
+      # prod golden agents before the change reaches main, but haven't been through dev, so
+      # they must never become "latest pre-release". Each image job comes in a -dev and a
+      # -queue instance; build-ok and the prod golden-agent jobs require the -queue ones.
+      - build-and-push-base-images:
+          name: build-and-push-dev-base-images
+          docker_hub_repository: pre-release-agent
+          code_version: ${NEXT_VERSION}
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-image:
+          name: build-and-push-dev-azure
+          docker_hub_repository: pre-release-agent
+          code_version: ${NEXT_VERSION}
+          target: azure
+          tag_suffix: azure
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-image:
+          name: build-and-push-queue-azure
+          docker_hub_repository: queue-agent
+          code_version: ${NEXT_VERSION}
+          push_latest: false
+          target: azure
+          tag_suffix: azure
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - build-and-push-image:
+          name: build-and-push-dev-cloudrun
+          docker_hub_repository: pre-release-agent
+          code_version: ${NEXT_VERSION}
+          target: cloudrun
+          tag_suffix: cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-image:
+          name: build-and-push-queue-cloudrun
+          docker_hub_repository: queue-agent
+          code_version: ${NEXT_VERSION}
+          push_latest: false
+          target: cloudrun
+          tag_suffix: cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - build-and-push-image:
+          name: build-and-push-dev-aws-proxied
+          docker_hub_repository: pre-release-agent
+          code_version: ${NEXT_VERSION}
+          target: aws_proxied
+          tag_suffix: aws-proxied
+          alias_tag_suffix: aws-generic
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-image:
+          name: build-and-push-queue-aws-proxied
+          docker_hub_repository: queue-agent
+          code_version: ${NEXT_VERSION}
+          push_latest: false
+          target: aws_proxied
+          tag_suffix: aws-proxied
+          alias_tag_suffix: aws-generic
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - update-and-validate-golden-agent:
+          # Serial group per platform so overlapping `dev` pipelines don't upgrade the same
+          # golden agent at once; see README "Dev golden agents" (YET-3662).
+          name: gcp-dev-update-and-validate-golden-agent
+          serial-group: << pipeline.project.slug >>/dev-golden-agent-gcp
+          image_variant: cloudrun
+          upgrade_retry_minutes: 30
+          agent_uuid: ${MCD_AGENT_UUID_WITH_GCP_AGENT}
+          agent_version: ${NEXT_VERSION}
+          skip_if_superseded: true
+          image_repo: pre-release-agent
+          # Artifact Registry remote repo proxying Docker Hub: fetches new tags directly
+          # instead of waiting on mirror.gcr.io. The agent only accepts upgrades from the
+          # registry it runs from, so its Cloud Run image must point here too.
+          image_host: us-east4-docker.pkg.dev/mc-dev-data-collector/dockerhub
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - mc-dev
+          requires:
+            - build-and-push-dev-cloudrun
+          filters:
+            branches:
+              only:
+                - dev
+      - update-and-validate-golden-agent:
+          name: az-dev-update-and-validate-golden-agent
+          serial-group: << pipeline.project.slug >>/dev-golden-agent-az
+          image_variant: azure
+          agent_uuid: ${MCD_AGENT_UUID_WITH_AZ_AGENT}
+          agent_version: ${NEXT_VERSION}
+          skip_if_superseded: true
+          initial_wait_seconds: 45
+          image_repo: pre-release-agent
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - mc-dev
+          requires:
+            - build-and-push-dev-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - update-and-validate-golden-agent:
+          name: gcp-prod-update-and-validate-golden-agent-merge-queue
+          image_variant: cloudrun
+          upgrade_retry_minutes: 30
+          agent_uuid: ${MCD_AGENT_UUID_WITH_GCP_AGENT}
+          agent_version: ${NEXT_VERSION}
+          image_repo: queue-agent
+          # Same Docker Hub proxy as the dev job, in the prod golden agent's project.
+          image_host: us-east4-docker.pkg.dev/mc-prod-data-collector/dockerhub
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - mc-prod
+          requires:
+            - build-and-push-queue-cloudrun
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - update-and-validate-golden-agent:
+          name: az-prod-update-and-validate-golden-agent-merge-queue
+          image_variant: azure
+          agent_uuid: ${MCD_AGENT_UUID_WITH_AZ_AGENT}
+          agent_version: ${NEXT_VERSION}
+          initial_wait_seconds: 45
+          image_repo: queue-agent
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - mc-prod
+          requires:
+            - build-and-push-queue-azure
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - build-and-push-lambda:
+          name: build-and-push-lambda-dev
+          docker_hub_repository: pre-release-agent
+          aws_ecr_repository: mcd-pre-release-agent
+          code_version: ${NEXT_VERSION}
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-lambda:
+          name: build-and-push-lambda-queue
+          docker_hub_repository: queue-agent
+          aws_ecr_repository: mcd-queue-agent
+          code_version: ${NEXT_VERSION}
+          push_latest: false
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      # Image scans: one per pushed image, each after its own push, required by nothing.
+      # Versioned tags, since a concurrent dev build can move latest-*.
+      - vuln-scan-image:
+          name: vuln-scan-dev-azure
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-azure
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-dev-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - vuln-scan-image:
+          name: vuln-scan-queue-azure
+          image: montecarlodata/queue-agent:${NEXT_VERSION}-azure
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-queue-azure
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - vuln-scan-image:
+          name: vuln-scan-dev-cloudrun
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-dev-cloudrun
+          filters:
+            branches:
+              only:
+                - dev
+      - vuln-scan-image:
+          name: vuln-scan-queue-cloudrun
+          image: montecarlodata/queue-agent:${NEXT_VERSION}-cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-queue-cloudrun
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - vuln-scan-image:
+          name: vuln-scan-dev-aws-proxied
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-aws-proxied
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-dev-aws-proxied
+          filters:
+            branches:
+              only:
+                - dev
+      - vuln-scan-image:
+          name: vuln-scan-queue-aws-proxied
+          image: montecarlodata/queue-agent:${NEXT_VERSION}-aws-proxied
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-queue-aws-proxied
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - vuln-scan-image:
+          name: vuln-scan-dev-lambda
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-lambda
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
+      - vuln-scan-image:
+          name: vuln-scan-queue-lambda
+          image: montecarlodata/queue-agent:${NEXT_VERSION}-lambda
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - docker
+            - vuln-image-scan
+          requires:
+            - build-and-push-lambda-queue
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - update-and-validate-golden-agent:
+          name: aws-dev-update-and-validate-golden-agent
+          serial-group: << pipeline.project.slug >>/dev-golden-agent-aws
+          image_variant: lambda
+          agent_uuid: ${MCD_AGENT_UUID_WITH_AWS_AGENT}
+          agent_version: ${NEXT_VERSION}
+          skip_if_superseded: true
+          image_repo: pre-release-agent
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - mc-dev
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
+      - update-and-validate-golden-agent:
+          name: aws-prod-update-and-validate-golden-agent-merge-queue
+          use_aws_cli: true
+          agent_uuid: ${MCD_AGENT_UUID_WITH_AWS_AGENT}
+          agent_version: ${NEXT_VERSION}
+          # Same account as before (from the mc-prod context); the repo is the queue's own.
+          ecr_repo_name: mcd-queue-agent
+          ecr_repo_account: "${AWS_AGENT_ECR_ACCOUNT_DEV}"
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - mc-prod
+          # Both ECR pushes: the image must be in the account the stack pulls from,
+          # the dev CaaS registry or the legacy aws-dev one, before the update.
+          requires:
+            - build-and-push-lambda-queue
+            - push-lambda-aws-queue
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      - push-lambda-legacy-repo:
+          name: push-lambda-aws-dev
+          aws_ecr_repository: mcd-pre-release-agent
+          code_version: ${NEXT_VERSION}
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - aws-dev
+            - docker
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
+      - push-lambda-legacy-repo:
+          name: push-lambda-aws-queue
+          aws_ecr_repository: mcd-queue-agent
+          code_version: ${NEXT_VERSION}
+          push_latest: false
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - aws-dev
+            - docker
+          requires:
+            - build-and-push-lambda-queue
+          filters:
+            branches:
+              only:
+                - /^gh-readonly-queue\/.*/
+      # Image signing: one sign job per published image, after its push, on dev and v* tags
+      # only (never the merge queue). Nothing waits on them, golden agents included.
+      - sign-image:
+          name: sign-dev-system-base
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-system-base
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-base-images
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-oracle-pki
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-oracle-pki
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-base-images
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-azure
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-azure
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-cloudrun
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-cloudrun
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-aws-proxied
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-aws-proxied
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-dev-aws-proxied
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-lambda
+          image: montecarlodata/pre-release-agent:${NEXT_VERSION}-lambda
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+            - docker
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
+      - sign-image:
+          name: sign-dev-lambda-ecr
+          image: ${AWS_ECR_ACCOUNT_URL}/mcd-pre-release-agent:${NEXT_VERSION}
+          registry: ecr
+          recursive: false
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - agent-publish-dev
+          requires:
+            - build-and-push-lambda-dev
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-base-images:
+          name: build-and-push-prod-base-images
+          docker_hub_repository: agent
+          code_version: ${VERSION_TAG}
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - build-and-push-image:
+          name: build-and-push-prod-azure
+          check_image: false
+          docker_hub_repository: agent
+          code_version: ${VERSION_TAG}
+          target: azure
+          tag_suffix: azure
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - docker
+          requires:
+            # On tags, publish base images first so a release never ships without them.
+            - build-and-push-prod-base-images
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - build-and-push-image:
+          name: build-and-push-prod-cloudrun
+          check_image: false
+          docker_hub_repository: agent
+          code_version: ${VERSION_TAG}
+          target: cloudrun
+          tag_suffix: cloudrun
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - docker
+          requires:
+            - build-and-push-prod-base-images
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - build-and-push-image:
+          name: build-and-push-prod-aws-proxied
+          check_image: false
+          docker_hub_repository: agent
+          code_version: ${VERSION_TAG}
+          target: aws_proxied
+          tag_suffix: aws-proxied
+          alias_tag_suffix: aws-generic
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - docker
+          requires:
+            - build-and-push-prod-base-images
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - build-and-push-lambda:
+          name: build-and-push-lambda-prod
+          check_image: false
+          docker_hub_repository: agent
+          aws_ecr_repository: mcd-agent
+          code_version: ${VERSION_TAG}
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - push-lambda-legacy-repo:
+          name: push-lambda-aws-prod
+          aws_ecr_repository: mcd-agent
+          code_version: ${VERSION_TAG}
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - aws-prod
+            - docker
+          requires:
+            - build-and-push-lambda-prod
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-system-base
+          image: montecarlodata/agent:${VERSION_TAG}-system-base
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-base-images
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-oracle-pki
+          image: montecarlodata/agent:${VERSION_TAG}-oracle-pki
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-base-images
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-azure
+          image: montecarlodata/agent:${VERSION_TAG}-azure
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-azure
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-cloudrun
+          image: montecarlodata/agent:${VERSION_TAG}-cloudrun
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-cloudrun
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-aws-proxied
+          image: montecarlodata/agent:${VERSION_TAG}-aws-proxied
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-prod-aws-proxied
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-lambda
+          image: montecarlodata/agent:${VERSION_TAG}-lambda
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+            - docker
+          requires:
+            - build-and-push-lambda-prod
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - sign-image:
+          name: sign-prod-lambda-ecr
+          image: ${AWS_ECR_ACCOUNT_URL}/mcd-agent:${VERSION_TAG}
+          registry: ecr
+          recursive: false
+          expected_pub: cosign.pub
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - agent-publish-prod
+          requires:
+            - build-and-push-lambda-prod
+          filters:
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - build-and-push-docs:
+          name: build-and-push-docs-dev
+          code_version: ${NEXT_VERSION}
+          pre-steps:
+            - checkout
+            - generate-version-number-dev
+          context:
+            - aws-dev
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters:
+            branches:
+              only:
+                - dev
+      - build-and-push-docs:
+          name: build-and-push-docs-prod
+          code_version: ${VERSION_TAG}
+          pre-steps:
+            - checkout
+            - generate-version-number-prod
+          context:
+            - aws-prod
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+          filters: # run only for tags starting with v, don't run for branches
+            tags:
+              only: /^v.*/
+            branches:
+              ignore: /.*/
+      - build-ok:
+          requires:
+            - run-linter
+            - run-test-docker
+            - run-test-docker-azure
+            - slim-core
+            - slim-extras  # slim:extras
+            - slim-image-check-proxied  # slim:image
+            - image-check-proxied  # image-check:proxied
+            - image-check-cloudrun  # image-check:cloudrun
+            - image-check-lambda  # image-check:lambda
+            - image-check-azure  # image-check:azure
+            # Layer 3 run job: required in the merge queue only. The setup drops its line
+            # on other branches, and in a queue build whose Layer 3 jobs it removed.
+            - layer3-run-aws  # layer3-required:aws
+            # no golden agent uses this image, so gate on it directly
+            - build-and-push-queue-aws-proxied
+            - gcp-prod-update-and-validate-golden-agent-merge-queue
+            - az-prod-update-and-validate-golden-agent-merge-queue
+            - aws-prod-update-and-validate-golden-agent-merge-queue
+          filters:
+            branches:
+              ignore:
+                - dev
+                - main
+
+  # Nightly slim coverage (docs/slim-builds-ci.md): a scheduled pipeline on main with
+  # slim_nightly=true. Every extra, and one slim image per shipped target: one integration, two
+  # integrations, Oracle, SQL Server (ODBC); each ships only its own cloud's SDK, the proxied one
+# GCP's (MCD_CLOUD). Nothing here needs a context or a secret.
+  slim-nightly:
+    when: << pipeline.parameters.slim_nightly >>
+    jobs:
+      - slim-core
+      - slim-extras
+      - image-check:
+          name: slim-image-check-lambda-snowflake
+          target: lambda
+          integrations: snowflake
+      - image-check:
+          name: slim-image-check-cloudrun-databricks-postgres
+          target: cloudrun
+          integrations: databricks,postgres
+      - image-check:
+          name: slim-image-check-proxied-oracle
+          target: proxied
+          integrations: oracle
+          cloud: gcp
+      - image-check:
+          name: slim-image-check-azure-sql-server
+          target: azure
+          integrations: sql-server

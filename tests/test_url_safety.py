@@ -12,6 +12,9 @@ from apollo.integrations.http.url_safety import (
     _policy,
     _safe_create_connection,
     assert_safe_destination,
+    is_blocked_ip,
+    iter_connectable_ips,
+    preflight_host,
     safe_request,
     safety_policy,
 )
@@ -796,3 +799,314 @@ class TestAssertSafeDestination(TestCase):
         rejected by the fe80::/10 IP-literal fast-path — no DNS call needed."""
         with self.assertRaises(HttpClientError):
             assert_safe_destination("fe80::1%eth0", 80)
+
+
+class TestIpv4EmbeddedInIpv6(TestCase):
+    """YET-2764: IPv6 encodings of a blocked IPv4 address must be judged as
+    that IPv4 address. `ipaddress` CIDR containment is False across address
+    families, so without normalization `::ffff:169.254.169.254` (IPv4-mapped),
+    `2002:a9fe:a9fe::1` (6to4) and `64:ff9b::169.254.169.254` (NAT64
+    well-known prefix) matched none of the default CIDRs and passed both the
+    connect-time hook and `assert_safe_destination`. Legitimate embedded IPv4
+    (RFC1918, public) must keep the same verdict as the plain IPv4 would."""
+
+    MAPPED_IMDS = "::ffff:169.254.169.254"
+    MAPPED_LOOPBACK = "::ffff:127.0.0.1"
+    SIXTOFOUR_IMDS = "2002:a9fe:a9fe::1"
+    NAT64_IMDS = "64:ff9b::169.254.169.254"
+    NAT64_LOOPBACK = "64:ff9b::7f00:1"
+    MAPPED_RFC1918 = "::ffff:10.0.0.5"
+    NAT64_PUBLIC = "64:ff9b::93.184.216.34"
+
+    def tearDown(self):
+        _policy.active = False
+        _policy.strict_ip_policy = False
+
+    # --- assert_safe_destination (IP literal path) --------------------------
+
+    def test_destination_rejects_mapped_imds(self):
+        with self.assertRaises(HttpClientError) as ctx:
+            assert_safe_destination(self.MAPPED_IMDS, 80)
+        self.assertIn("blocked address", str(ctx.exception))
+
+    def test_destination_rejects_mapped_loopback(self):
+        with self.assertRaises(HttpClientError):
+            assert_safe_destination(self.MAPPED_LOOPBACK, 443)
+
+    def test_destination_rejects_sixtofour_imds(self):
+        with self.assertRaises(HttpClientError):
+            assert_safe_destination(self.SIXTOFOUR_IMDS, 80)
+
+    def test_destination_rejects_nat64_imds(self):
+        with self.assertRaises(HttpClientError):
+            assert_safe_destination(self.NAT64_IMDS, 80)
+
+    def test_destination_rejects_nat64_loopback(self):
+        with self.assertRaises(HttpClientError):
+            assert_safe_destination(self.NAT64_LOOPBACK, 80)
+
+    def test_destination_rejects_bracketed_mapped_imds(self):
+        with self.assertRaises(HttpClientError):
+            assert_safe_destination(f"[{self.MAPPED_IMDS}]", 80)
+
+    def test_destination_default_tier_allows_mapped_rfc1918(self):
+        # The embedded IPv4 gets the IPv4 verdict: RFC1918 stays open by default.
+        self.assertEqual(
+            assert_safe_destination(self.MAPPED_RFC1918, 443), self.MAPPED_RFC1918
+        )
+
+    def test_destination_strict_tier_rejects_mapped_rfc1918(self):
+        with self.assertRaises(HttpClientError):
+            assert_safe_destination(self.MAPPED_RFC1918, 443, strict_ip_policy=True)
+
+    def test_destination_allows_nat64_public(self):
+        # NAT64 is how IPv6-only networks reach IPv4 services; only the
+        # embedded address decides, the prefix itself is not blocked. The
+        # return value is the normalized literal, so compare as addresses.
+        self.assertEqual(
+            ipaddress.ip_address(assert_safe_destination(self.NAT64_PUBLIC, 443)),
+            ipaddress.ip_address(self.NAT64_PUBLIC),
+        )
+
+    def test_destination_strict_tier_allows_nat64_public(self):
+        self.assertEqual(
+            ipaddress.ip_address(
+                assert_safe_destination(self.NAT64_PUBLIC, 443, strict_ip_policy=True)
+            ),
+            ipaddress.ip_address(self.NAT64_PUBLIC),
+        )
+
+    # --- assert_safe_destination (DNS path) ---------------------------------
+
+    @patch("apollo.integrations.http.url_safety.socket.getaddrinfo")
+    def test_destination_rejects_hostname_with_mapped_imds_aaaa(self, mock_gai):
+        mock_gai.return_value = [
+            _addrinfo(self.MAPPED_IMDS, port=80, family=socket.AF_INET6)
+        ]
+        with self.assertRaises(HttpClientError) as ctx:
+            assert_safe_destination("attacker.example.com", 80)
+        self.assertIn("blocked address resolved from hostname", str(ctx.exception))
+
+    # --- connect-time hook ---------------------------------------------------
+
+    def _connect_blocked(self, host: str, *, strict: bool = False):
+        _policy.active = True
+        _policy.strict_ip_policy = strict
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                _safe_create_connection((host, 443), timeout=1)
+        called.assert_not_called()
+
+    def test_hook_blocks_mapped_imds_literal(self):
+        self._connect_blocked(self.MAPPED_IMDS)
+
+    def test_hook_blocks_mapped_loopback_literal(self):
+        self._connect_blocked(self.MAPPED_LOOPBACK)
+
+    def test_hook_blocks_sixtofour_imds_literal(self):
+        self._connect_blocked(self.SIXTOFOUR_IMDS)
+
+    def test_hook_blocks_nat64_imds_literal(self):
+        self._connect_blocked(self.NAT64_IMDS)
+
+    @patch("apollo.integrations.http.url_safety.socket.getaddrinfo")
+    def test_hook_blocks_hostname_resolving_to_mapped_loopback(self, mock_gai):
+        mock_gai.return_value = [
+            _addrinfo(self.MAPPED_LOOPBACK, port=443, family=socket.AF_INET6)
+        ]
+        _policy.active = True
+        _policy.strict_ip_policy = False
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError) as ctx:
+                _safe_create_connection(("attacker.example.com", 443), timeout=1)
+        self.assertIn("blocked address resolved from hostname", str(ctx.exception))
+        called.assert_not_called()
+
+    def test_hook_default_tier_allows_mapped_rfc1918(self):
+        _policy.active = True
+        _policy.strict_ip_policy = False
+        with patch.object(url_safety, "_original_create_connection") as called:
+            _safe_create_connection((self.MAPPED_RFC1918, 443), timeout=1)
+        called.assert_called_once()
+
+    def test_hook_strict_tier_allows_nat64_public(self):
+        _policy.active = True
+        _policy.strict_ip_policy = True
+        with patch.object(url_safety, "_original_create_connection") as called:
+            _safe_create_connection((self.NAT64_PUBLIC, 443), timeout=1)
+        called.assert_called_once()
+
+
+class TestSharedChecks(TestCase):
+    """YET-3164: `preflight_host` and `iter_connectable_ips` are shared by the
+    urllib3 hook and the httpx backend (`httpx_safety`), so both enforcement
+    points apply the same pre-checks and the same connect-loop sequence."""
+
+    def tearDown(self):
+        _policy.active = False
+        _policy.strict_ip_policy = False
+
+    # --- preflight_host ------------------------------------------------------
+
+    def test_preflight_rejects_empty_and_localhost(self):
+        for host in ("", "localhost", "LOCALHOST", "localhost."):
+            with self.subTest(host=host):
+                with self.assertRaises(HttpClientError):
+                    preflight_host(host)
+
+    def test_preflight_parses_literals(self):
+        self.assertEqual(preflight_host("10.0.0.5"), ipaddress.ip_address("10.0.0.5"))
+        self.assertEqual(preflight_host("[::1]"), ipaddress.ip_address("::1"))
+        self.assertEqual(
+            preflight_host("fe80::1%eth0"), ipaddress.ip_address("fe80::1")
+        )
+
+    def test_preflight_returns_none_for_hostname(self):
+        self.assertIsNone(preflight_host("mcp.example.com"))
+
+    # --- iter_connectable_ips ------------------------------------------------
+
+    def test_iter_is_lazy(self):
+        # A blocked address after the first is not checked until pulled.
+        it = iter_connectable_ips(
+            [_addrinfo("93.184.216.34"), _addrinfo("169.254.169.254")],
+            strict_ip_policy=False,
+        )
+        self.assertEqual(next(it), "93.184.216.34")
+        with self.assertRaises(HttpClientError):
+            next(it)
+
+    def test_iter_raises_on_blocked_first(self):
+        # [blocked, allowed]: never skips past the blocked address.
+        it = iter_connectable_ips(
+            [_addrinfo("169.254.169.254"), _addrinfo("93.184.216.34")],
+            strict_ip_policy=False,
+        )
+        with self.assertRaises(HttpClientError):
+            next(it)
+
+    def test_iter_skips_unparseable(self):
+        infos = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 443)),
+            _addrinfo("93.184.216.34"),
+        ]
+        self.assertEqual(
+            list(iter_connectable_ips(infos, strict_ip_policy=False)),
+            ["93.184.216.34"],
+        )
+
+    def test_iter_applies_extra_cidrs_and_strict_tier(self):
+        with patch.object(
+            url_safety, "_EXTRA_NETWORKS", [ipaddress.ip_network("10.50.0.0/16")]
+        ):
+            with self.assertRaises(HttpClientError):
+                list(
+                    iter_connectable_ips(
+                        [_addrinfo("10.50.1.1")], strict_ip_policy=False
+                    )
+                )
+        with self.assertRaises(HttpClientError):
+            list(iter_connectable_ips([_addrinfo("10.0.0.5")], strict_ip_policy=True))
+
+    def test_is_blocked_ip(self):
+        self.assertTrue(is_blocked_ip(ipaddress.ip_address("::ffff:169.254.169.254")))
+        self.assertFalse(is_blocked_ip(ipaddress.ip_address("10.0.0.5")))
+        self.assertTrue(
+            is_blocked_ip(ipaddress.ip_address("10.0.0.5"), strict_ip_policy=True)
+        )
+
+    # --- hook uses the shared pre-checks --------------------------------------
+
+    def test_hook_rejects_localhost_trailing_dot(self):
+        _policy.active = True
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                _safe_create_connection(("localhost.", 443), timeout=1)
+        called.assert_not_called()
+
+    @patch("apollo.integrations.http.url_safety.socket.getaddrinfo")
+    def test_hook_rejects_zone_id_literal_without_dns(self, mock_gai):
+        _policy.active = True
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                _safe_create_connection(("fe80::1%eth0", 443), timeout=1)
+        called.assert_not_called()
+        mock_gai.assert_not_called()
+
+    @patch("apollo.integrations.http.url_safety.socket.getaddrinfo")
+    def test_hook_no_usable_address(self, mock_gai):
+        mock_gai.return_value = [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("not-an-ip", 443))
+        ]
+        _policy.active = True
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(OSError):
+                _safe_create_connection(("example.com", 443), timeout=1)
+        called.assert_not_called()
+
+
+class TestUnspecifiedAndIpv4CompatibleBlocked(TestCase):
+    """On Linux a connect to 0.0.0.0 (or ::) reaches the local host, so the
+    default tier must block 0.0.0.0/8 and the unspecified IPv6 address.
+    ::/96 also covers the deprecated IPv4-compatible form (::a.b.c.d),
+    which _embedded_ipv4 does not map and which a kernel with the sit
+    module routes to the IPv4 target."""
+
+    BLOCKED = (
+        "0.0.0.0",
+        "0.1.2.3",
+        "0.255.255.255",  # top of 0.0.0.0/8
+        "::",
+        "::ffff:0.0.0.0",  # IPv4-mapped
+        "2002::",  # 6to4 of 0.0.0.0
+        "64:ff9b::",  # NAT64 well-known prefix of 0.0.0.0
+        "::127.0.0.1",  # IPv4-compatible loopback
+        "::169.254.169.254",  # IPv4-compatible metadata
+        "::8.8.8.8",  # IPv4-compatible public: ::/96 blocks the whole form
+    )
+
+    def tearDown(self):
+        _policy.active = False
+        _policy.strict_ip_policy = False
+
+    def test_is_blocked_ip_default_tier(self):
+        for raw in self.BLOCKED:
+            with self.subTest(ip=raw):
+                self.assertTrue(is_blocked_ip(ipaddress.ip_address(raw)))
+
+    def test_is_blocked_ip_neighbours_still_allowed(self):
+        for raw in ("1.0.0.1", "10.0.0.5", "::ffff:10.0.0.5", "2606:4700::1111"):
+            with self.subTest(ip=raw):
+                self.assertFalse(is_blocked_ip(ipaddress.ip_address(raw)))
+
+    def test_hook_refuses_unspecified_at_connect(self):
+        _policy.active = True
+        _policy.strict_ip_policy = False
+        for host in ("0.0.0.0", "::", "::127.0.0.1"):
+            with self.subTest(host=host):
+                with patch.object(url_safety, "_original_create_connection") as called:
+                    with self.assertRaises(HttpClientError):
+                        _safe_create_connection((host, 9001), timeout=1)
+                called.assert_not_called()
+
+    @patch("apollo.integrations.http.url_safety.socket.getaddrinfo")
+    def test_hook_refuses_hostname_resolving_to_unspecified(self, mock_gai):
+        mock_gai.return_value = [_addrinfo("0.0.0.0", port=9001)]
+        _policy.active = True
+        _policy.strict_ip_policy = False
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                _safe_create_connection(("attacker.example.com", 9001), timeout=1)
+        called.assert_not_called()
+
+    def test_safe_request_refuses_unspecified_url(self):
+        with patch.object(url_safety, "_original_create_connection") as called:
+            with self.assertRaises(HttpClientError):
+                safe_request("GET", "http://0.0.0.0:9001/", timeout=1)
+        called.assert_not_called()
+
+    def test_destination_refuses_unspecified(self):
+        for host in ("0.0.0.0", "[::]", "[::127.0.0.1]"):
+            with self.subTest(host=host):
+                with self.assertRaises(HttpClientError):
+                    assert_safe_destination(host, 9001)

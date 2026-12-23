@@ -1,0 +1,11 @@
+# Integration `clickhouse` (connection types: clickhouse). Extra: mcd-agent[clickhouse].
+# clickhouse-connect declares `backports.zstd; python_version < "3.14"` (on 3.14 it uses the
+# stdlib compression.zstd instead), and backports-zstd itself is `requires_python <3.14`.
+# pip-compile runs under 3.13 and drops markers that are true for the compiling interpreter,
+# so the marker is restated here or the lock becomes uninstallable on the 3.14 azure image.
+
+clickhouse-connect>=0.10.0  # cp314 wheels first shipped in 0.10.0 (YET-2254, azure image on Python 3.14); we only use the stable clickhouse_connect.dbapi facade
+lz4>=4.4.3  # lowest release with a cp313 wheel (no compiler in the image); transitive
+backports-zstd>=1.7.0 ; python_version < "3.14"
+orjson>=3.11.6  # optional for clickhouse-connect, which parses JSON with it when installed, as in the full image; same floor as trino.in
+tzlocal  # optional for clickhouse-connect, which finds the local time zone with it when installed, as in the full image; version from the lock (trino pulls it too)

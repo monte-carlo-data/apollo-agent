@@ -96,9 +96,13 @@ class CustomEtlProxyClient(BaseProxyClient):
     Proxy client for custom ETL connectors loaded from
     /opt/custom-etl-connectors/{name}/.
 
-    The connector module is expected to define a Connector class
-    (inheriting from BaseEtlConnector) with methods: setup_connection,
-    close_connection, fetch_metadata, and fetch_run_details.
+    The connector module must define a standalone ``Connector`` class: no
+    base class is required, and the client does not check the class's
+    type, only calls the methods below. The client constructs it with no
+    arguments, sets ``credentials`` to the ``connect_args`` dict and calls
+    ``setup_connection()``; it calls ``fetch_metadata`` and
+    ``fetch_run_details`` on demand, and ``close_connection()`` when it
+    closes.
     """
 
     def __init__(

@@ -63,6 +63,7 @@ class HealthNetworkTests(TestCase):
             "MCD_CUSTOM_TOGGLE": "on",
             "MCD_SOME_SECRET": "shh",
             "MCD_STORAGE_ACCESS_KEY": "AKIAEXAMPLE",
+            "MCD_STORAGE_CONNECTION_STRING": "AccountName=a;AccountKey=sekrit",
             "MCD_API_TOKEN": "t0ken",
             "MCD_DB_PASSWORD": "pw",
             "NON_MCD_VAR": "x",
@@ -76,10 +77,27 @@ class HealthNetworkTests(TestCase):
         # Sensitive-looking names (secret/password/token/key/credential) excluded.
         self.assertNotIn("MCD_SOME_SECRET", env)
         self.assertNotIn("MCD_STORAGE_ACCESS_KEY", env)  # caught by "key"
+        self.assertNotIn("MCD_STORAGE_CONNECTION_STRING", env)  # embeds AccountKey=...
         self.assertNotIn("MCD_API_TOKEN", env)
         self.assertNotIn("MCD_DB_PASSWORD", env)
         # Non-MCD_ vars are not swept in.
         self.assertNotIn("NON_MCD_VAR", env)
+
+    @patch.dict(
+        os.environ,
+        {"AWS_SECRET_ACCESS_KEY": "shh", "AWS_REGION": "us-west-2"},
+    )
+    @patch(
+        "apollo.agent.agent.HEALTH_ENV_VARS",
+        ["AWS_SECRET_ACCESS_KEY", "AWS_REGION"],
+    )
+    def test_env_dictionary_filters_sensitive_names_from_the_allowlist(self):
+        # Being on HEALTH_ENV_VARS must not bypass the predicate. Non-MCD_ names
+        # isolate that path: the MCD_-prefixed sweep cannot reach either of these,
+        # so the allowlist is the only thing that could surface them.
+        env = Agent._env_dictionary()
+        self.assertEqual("us-west-2", env["AWS_REGION"])
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", env)
 
     @patch.dict(
         os.environ,

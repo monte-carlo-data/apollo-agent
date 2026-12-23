@@ -20,7 +20,21 @@ from apollo.agent.additional_env_vars import (
     is_sensitive_env_var_name,
     sanitized_blob_for_health,
 )
+from apollo.agent.custom_build import (
+    PLATFORM_INFO_KEY_CUSTOM_BUILD,
+    PLATFORM_INFO_KEY_CUSTOM_BUILD_INTEGRATIONS,
+    PLATFORM_INFO_KEY_CUSTOM_BUILD_CLOUD,
+    RemoteUpgradeNotSupportedError,
+    get_custom_build,
+)
 from apollo.agent.evaluation_utils import AgentEvaluationUtils
+from apollo.agent.clouds import cloud_warnings, get_image_cloud
+from apollo.agent.integrations import (
+    IntegrationNotAvailableError,
+    check_connection_type_allowed,
+    log_selection_warnings,
+    selection_warnings,
+)
 from apollo.agent.platform import AgentPlatformProvider
 from apollo.agent.log_context import AgentLogContext
 from apollo.agent.logging_utils import LoggingUtils
@@ -72,6 +86,9 @@ class Agent:
 
         # Setup AWS CA bundle if configured, ensuring all boto3/botocore operations use it
         self.setup_aws_ca_bundle()
+
+        # A typo in MCD_INTEGRATIONS selects nothing: say so in the logs, not only in health.
+        log_selection_warnings()
 
     @property
     def platform(self) -> str:
@@ -148,11 +165,37 @@ class Agent:
                     logger.warning(f"Failed to retrieve current image: {exc}")
                     platform_info[PLATFORM_INFO_KEY_IMAGE] = None
                     warnings.append(f"Failed to retrieve current image: {exc}")
+            # The selection itself is in env (MCD_INTEGRATIONS); report names it cannot use.
+            warnings.extend(selection_warnings())
+            env = self._env_dictionary()
+            custom_build = get_custom_build()
+            if custom_build:
+                platform_info[PLATFORM_INFO_KEY_CUSTOM_BUILD] = True
+                platform_info[PLATFORM_INFO_KEY_CUSTOM_BUILD_INTEGRATIONS] = list(
+                    custom_build.integrations
+                )
+                warnings.extend(custom_build.problems)
+                # The cloud a custom image serves (optional key, absent on a full image), and
+                # a cloud marker that cannot be read or names no known cloud.
+                image_cloud = get_image_cloud()
+                if image_cloud is not None:
+                    platform_info[PLATFORM_INFO_KEY_CUSTOM_BUILD_CLOUD] = (
+                        image_cloud.name
+                    )
+                warnings.extend(cloud_warnings())
+                if os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "").lower() == "true":
+                    warnings.append(
+                        f"{IS_REMOTE_UPGRADABLE_ENV_VAR} is true but ignored: "
+                        "remote upgrades are not supported for custom agent images"
+                    )
+                # A custom image refuses remote upgrades whatever the environment says; report
+                # it the way the existing flag is read, so callers that only know the flag see it.
+                env[IS_REMOTE_UPGRADABLE_ENV_VAR] = "false"
         return AgentHealthInformation(
             version=VERSION,
             build=BUILD_NUMBER,
             platform=self.platform,
-            env=self._env_dictionary(),
+            env=env,
             platform_info=platform_info,
             trace_id=trace_id,
             extra=self._extra_health_information() if full else None,
@@ -333,8 +376,10 @@ class Agent:
         """
         Updates the agent to the specified image, see AgentUpdater for more information about the supported
         parameters.
-        This method checks if there's an agent updater installed in `agent.updater` property and that
-        the env var `MCD_AGENT_IS_REMOTE_UPGRADABLE` is set to `true`.
+        A custom image (built with only some integrations, see `apollo.agent.custom_build`) refuses
+        every update request with `RemoteUpgradeNotSupportedError`, whatever the env vars say.
+        Otherwise this method checks if there's an agent updater installed in `agent.updater`
+        property and that the env var `MCD_AGENT_IS_REMOTE_UPGRADABLE` is set to `true`.
         When an image is specified it must pass `validate_upgrade_image`: it has to come from the same
         registry/namespace as the currently running image (widenable via `MCD_AGENT_UPGRADE_ALLOWED_REPOS`)
         and must not be older than the running version. This prevents the upgrade path from being used to
@@ -415,7 +460,7 @@ class Agent:
     def get_supported_connector_types(self, trace_id: Optional[str]) -> AgentResponse:
         """
         Returns the connector types this agent supports, split into
-        native (built-in), custom, and custom_etl categories.
+        native (built-in), custom, custom_etl, and custom_bi categories.
         """
         with self._inject_log_context("get_supported_connector_types", trace_id):
             try:
@@ -429,6 +474,9 @@ class Agent:
                 from apollo.integrations.custom_etl.custom_etl_proxy_client import (
                     CustomEtlProxyClient,
                 )
+                from apollo.integrations.custom_bi.custom_bi_proxy_client import (
+                    CustomBiProxyClient,
+                )
 
                 return AgentUtils.agent_ok_response(
                     {
@@ -436,6 +484,7 @@ class Agent:
                             "native": get_native_connection_types(),
                             "custom": CustomProxyClient.get_custom_connector_types(),
                             "custom_etl": CustomEtlProxyClient.get_custom_etl_connector_types(),
+                            "custom_bi": CustomBiProxyClient.get_custom_bi_connector_types(),
                         }
                     },
                     trace_id,
@@ -448,7 +497,7 @@ class Agent:
     def get_connection_manifests(self, trace_id: Optional[str]) -> AgentResponse:
         """
         Returns manifests, capabilities, and templates for all custom
-        connectors (warehouse and ETL) installed on this agent.
+        connectors (warehouse, ETL, and BI) installed on this agent.
         """
         with self._inject_log_context("get_connection_manifests", trace_id):
             try:
@@ -459,9 +508,13 @@ class Agent:
                 from apollo.integrations.custom_etl.custom_etl_proxy_client import (
                     CustomEtlProxyClient,
                 )
+                from apollo.integrations.custom_bi.custom_bi_proxy_client import (
+                    CustomBiProxyClient,
+                )
 
                 manifests = CustomProxyClient.get_connection_manifests()
                 manifests.update(CustomEtlProxyClient.get_connection_manifests())
+                manifests.update(CustomBiProxyClient.get_connection_manifests())
                 return AgentUtils.agent_ok_response(manifests, trace_id)
             except Exception:  # noqa
                 return AgentUtils.agent_response_for_last_exception(
@@ -480,6 +533,18 @@ class Agent:
         timeout_seconds: Optional[int],
         **kwargs,  # type: ignore
     ) -> Dict:
+        # Before every other check: a custom image refuses image, parameter and restart requests.
+        if get_custom_build():
+            logger.warning(
+                "Update refused: custom agent image",
+                extra=self._logging_utils.build_extra(
+                    trace_id=trace_id,
+                    operation_name="update",
+                    # Names only: parameter values (e.g. Azure env settings) are not logged.
+                    extra={"image": image, "arguments": sorted(kwargs)},
+                ),
+            )
+            raise RemoteUpgradeNotSupportedError()
         updater = self._check_updater()
         upgradable = os.getenv(IS_REMOTE_UPGRADABLE_ENV_VAR, "false").lower() == "true"
         if not upgradable:
@@ -523,11 +588,13 @@ class Agent:
             "PYTHON_SYS_VERSION": sys.version,
             "CPU_COUNT": str(os.cpu_count()),
         }
+        # Filtered as well, so a credential-named var added to agent-base's
+        # HEALTH_ENV_VARS cannot bypass the predicate by being on the allowlist.
         env.update(
             {
                 env_var: os.getenv(env_var)
                 for env_var in HEALTH_ENV_VARS
-                if os.getenv(env_var)
+                if os.getenv(env_var) and not is_sensitive_env_var_name(env_var)
             }
         )
         # Also surface any MCD_-prefixed env var not already covered by the
@@ -568,20 +635,24 @@ class Agent:
            the self-hosted flow specifically; ``CredentialsFactory`` would
            otherwise fall back to a passthrough service and the schema
            check would run without exercising the secret fetch.
-        2. **Fetch + decode** — exercise the same ``CredentialsFactory``
+        2. **Integration check** — a custom image built without the
+           connection type's integration refuses it (``IntegrationNotAvailableError``,
+           HTTP 400) before reading the secret, with the error ``execute_operation``
+           returns for it.
+        3. **Fetch + decode** — exercise the same ``CredentialsFactory``
            path ``execute_operation`` uses. Failures (permission denied,
            secret not found, JSON parse, KMS decrypt, env var missing,
            file not found) are wrapped with the same ``Failed to read
            self-hosted credentials:`` prefix so customers see identical
            messages across both transports.
-        3. **Schema validation** — run the per-connector cerberus schema
+        4. **Schema validation** — run the per-connector cerberus schema
            against the decoded JSON. Returns cerberus's native errors
            dict (empty iff valid) at HTTP 200.
 
         Returns:
             ``AgentResponse``. Body on success is
             ``{"valid": bool, "connection_type": str, "errors": dict}``;
-            on guard or fetch failure, the standard error envelope with
+            on guard, refusal or fetch failure, the standard error envelope with
             ``__mcd_error__`` at HTTP 400.
         """
         with self._inject_log_context(
@@ -606,10 +677,35 @@ class Agent:
                 )
 
             try:
+                # A custom image refuses a connection type it was built without before reading
+                # the secret, with the same error the connection test's operations get.
+                check_connection_type_allowed(connection_type)
+            except IntegrationNotAvailableError:
+                logger.exception("Connection type refused")
+                return AgentUtils.agent_response_for_last_exception(
+                    status_code=400, trace_id=trace_id
+                )
+            except Exception:  # noqa: BLE001 — e.g. the manifest cannot be read
+                # Its own branch: the secret was not read, so not a credentials error.
+                logger.exception("Failed to check the integrations this agent serves")
+                return AgentUtils.agent_response_for_last_exception(
+                    prefix="Failed to check the integrations this agent serves:",
+                    status_code=400,
+                    trace_id=trace_id,
+                )
+
+            try:
                 credential_service = CredentialsFactory.get_credentials_service(
                     credentials
                 )
                 decoded = credential_service.get_credentials(credentials)
+            except IntegrationNotAvailableError:
+                # A custom image's refusal (apollo.agent.clouds), already a whole sentence. No
+                # prefix: the redactor reads "credentials: <word>" as a secret.
+                logger.exception("Self-hosted credentials refused")
+                return AgentUtils.agent_response_for_last_exception(
+                    status_code=400, trace_id=trace_id
+                )
             except Exception:  # noqa: BLE001 — mirror execute_operation envelope
                 logger.exception("Failed to read self-hosted credentials")
                 return AgentUtils.agent_response_for_last_exception(
@@ -753,7 +849,9 @@ class Agent:
         if operation.can_use_pre_signed_url() or operation.can_compress_response():
             size = response.calculate_result_size()
 
-            if operation.must_use_pre_signed_url(size):
+            if client.allows_result_location and operation.must_use_pre_signed_url(
+                size
+            ):
                 key = f"responses/{operation.trace_id}"
                 storage_client = StorageProxyClient(self.platform)
                 contents = response.serialize_result(

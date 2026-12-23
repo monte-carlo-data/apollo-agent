@@ -7,14 +7,15 @@ from datetime import datetime
 from typing import List, Optional, Dict
 
 from apollo.common.agent.env_vars import CLIENT_CACHE_EXPIRATION_SECONDS_ENV_VAR
+from apollo.agent.integrations import (
+    check_connection_type_allowed,
+    filter_allowed_connection_types,
+    missing_driver_error,
+)
 from apollo.common.agent.models import AgentError
 from apollo.common.agent.serde import decode_dictionary
 from apollo.integrations.base_proxy_client import BaseProxyClient
 from apollo.integrations.ctp.registry import CtpRegistry
-from apollo.integrations.db.salesforce_data_cloud_proxy_client import (
-    SalesforceDataCloudProxyClient,
-    SalesforceDataCloudCredentials,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,14 @@ def _get_proxy_client_mulesoft(
     from apollo.integrations.http.mulesoft_proxy_client import MulesoftHttpProxyClient
 
     return MulesoftHttpProxyClient(credentials=credentials, platform=platform)
+
+
+def _get_proxy_client_mcp(
+    credentials: Optional[Dict], **kwargs  # type: ignore
+) -> BaseProxyClient:
+    from apollo.integrations.mcp.mcp_proxy_client import McpProxyClient
+
+    return McpProxyClient(credentials=credentials)
 
 
 def _get_proxy_client_s3(
@@ -214,6 +223,16 @@ def _get_proxy_client_power_bi(
     return PowerBiProxyClient(credentials=credentials, platform=platform)
 
 
+def _get_proxy_client_azure_data_factory(
+    credentials: Optional[Dict], platform: str, **kwargs  # type: ignore
+) -> BaseProxyClient:
+    from apollo.integrations.azure_data_factory.adf_proxy_client import (
+        AzureDataFactoryProxyClient,
+    )
+
+    return AzureDataFactoryProxyClient(credentials=credentials, platform=platform)
+
+
 def _get_proxy_client_glue(
     credentials: Optional[Dict], platform: str, **kwargs  # type: ignore
 ) -> BaseProxyClient:
@@ -294,6 +313,12 @@ def _get_proxy_client_salesforce_data_cloud(
     raw_credentials: dict | None,
     platform: str = "",
 ) -> BaseProxyClient:
+    # import driver modules only when needed
+    from apollo.integrations.db.salesforce_data_cloud_proxy_client import (
+        SalesforceDataCloudCredentials,
+        SalesforceDataCloudProxyClient,
+    )
+
     _ATTR_CONNECT_ARGS = "connect_args"
     if not raw_credentials or _ATTR_CONNECT_ARGS not in raw_credentials:
         raise ValueError(
@@ -307,8 +332,12 @@ def _get_proxy_client_salesforce_data_cloud(
     core_token = connect_args.get("core_token")
     refresh_token = connect_args.get("refresh_token")
     dataspace = connect_args.get("dataspace")
+    # JWT Bearer (YET-3269); SalesforceDataCloudCredentials picks the auth method
+    # and rejects a private key without a username.
+    private_key = connect_args.get("private_key")
+    username = connect_args.get("username")
 
-    if not all([domain, client_id, client_secret]):
+    if not all([domain, client_id]) or not (client_secret or private_key):
         raise ValueError("Missing required connection parameters")
 
     credentials = SalesforceDataCloudCredentials(
@@ -318,6 +347,8 @@ def _get_proxy_client_salesforce_data_cloud(
         core_token=core_token,
         refresh_token=refresh_token,
         dataspace=dataspace,
+        private_key=private_key,
+        username=username,
     )
     return SalesforceDataCloudProxyClient(credentials=credentials)
 
@@ -388,6 +419,16 @@ def _get_proxy_client_custom_etl(
     return CustomEtlProxyClient(credentials=credentials, connector_dir=connector_dir)
 
 
+def _get_proxy_client_custom_bi(
+    credentials: Optional[Dict], connector_dir: str, **kwargs  # type: ignore
+) -> BaseProxyClient:
+    from apollo.integrations.custom_bi.custom_bi_proxy_client import (
+        CustomBiProxyClient,
+    )
+
+    return CustomBiProxyClient(credentials=credentials, connector_dir=connector_dir)
+
+
 def _get_proxy_client_gcp_dataform(
     credentials: Optional[Dict], **kwargs  # type: ignore
 ) -> BaseProxyClient:
@@ -418,6 +459,7 @@ _CLIENT_FACTORY_MAPPING = {
     "databricks-rest": _get_proxy_client_databricks_rest,
     "db2": _get_proxy_client_db2,
     "http": _get_proxy_client_http,
+    "mcp": _get_proxy_client_mcp,
     "s3": _get_proxy_client_s3,
     "storage": _get_proxy_client_storage,
     "looker": _get_proxy_client_looker,
@@ -435,6 +477,7 @@ _CLIENT_FACTORY_MAPPING = {
     "sap-hana": _get_proxy_client_sap_hana,
     "motherduck": _get_proxy_client_motherduck,
     "power-bi": _get_proxy_client_power_bi,
+    "azure-data-factory": _get_proxy_client_azure_data_factory,
     "glue": _get_proxy_client_glue,
     "athena": _get_proxy_client_athena,
     "presto": _get_proxy_client_presto,
@@ -462,8 +505,11 @@ _CLIENT_FACTORY_MAPPING = {
 
 
 def get_native_connection_types() -> list[str]:
-    """Return a sorted list of all native (built-in) connection type identifiers."""
-    return sorted(_CLIENT_FACTORY_MAPPING.keys())
+    """
+    Return a sorted list of the native (built-in) connection type identifiers this agent serves:
+    all of them, or the ones its integration selection (MCD_INTEGRATIONS) allows.
+    """
+    return filter_allowed_connection_types(sorted(_CLIENT_FACTORY_MAPPING.keys()))
 
 
 class ProxyClientFactory:
@@ -539,6 +585,27 @@ class ProxyClientFactory:
         platform: str,
         ctp_config: Optional[Dict] = None,
     ) -> BaseProxyClient:
+        # Refuse integrations this agent was not built with before any client code runs.
+        check_connection_type_allowed(connection_type)
+        try:
+            return cls._build_proxy_client(
+                connection_type, credentials, platform, ctp_config=ctp_config
+            )
+        except ModuleNotFoundError as exc:
+            # A driver that is not installed: report the integration, not the module.
+            error = missing_driver_error(connection_type, exc)
+            if error:
+                raise error from exc
+            raise
+
+    @classmethod
+    def _build_proxy_client(
+        cls,
+        connection_type: str,
+        credentials: Optional[Dict],
+        platform: str,
+        ctp_config: Optional[Dict] = None,
+    ) -> BaseProxyClient:
         if credentials:
             credentials = decode_dictionary(credentials)
         # Filesystem paths the CTP pipeline materializes (cert/key/ini temp
@@ -590,6 +657,19 @@ class ProxyClientFactory:
                 connector_dir = custom_etl_registry.get(connection_type)
                 if connector_dir:
                     client = _get_proxy_client_custom_etl(
+                        credentials, connector_dir=connector_dir
+                    )
+                    client.register_temp_files(temp_files)
+                    return client
+
+                from apollo.integrations.custom_bi.custom_bi_connector_loader import (
+                    get_custom_bi_connector_registry,
+                )
+
+                custom_bi_registry = get_custom_bi_connector_registry()
+                connector_dir = custom_bi_registry.get(connection_type)
+                if connector_dir:
+                    client = _get_proxy_client_custom_bi(
                         credentials, connector_dir=connector_dir
                     )
                     client.register_temp_files(temp_files)

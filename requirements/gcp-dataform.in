@@ -1,0 +1,6 @@
+# Integration `gcp-dataform` (connection types: gcp-dataform). Extra: mcd-agent[gcp-dataform].
+
+google-cloud-dataform==0.6.2
+grpcio>=1.85.1  # VULN-2730: AIKIDO-2026-473995, AIKIDO-2026-652035; transitive via google-api-core[grpc]
+protobuf==5.29.6  # transitive via google-api-core
+pyasn1>=0.6.5  # CVE-2026-30922 (uncontrolled recursion), CVE-2026-23490, CVE-2026-59884/59885/59886, CVE-2026-119194..119197; transitive via google-auth

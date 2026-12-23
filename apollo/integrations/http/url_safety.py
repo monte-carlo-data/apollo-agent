@@ -9,15 +9,19 @@ single wrapper on that function covers every hop without any special
 ``assert_safe_destination`` for non-HTTP raw-socket / telnet callers
 (the network troubleshooting validators in ``apollo/validators/``) that
 manage their own TCP layer and need the same block-list enforcement
-without going through ``requests``.
+without going through ``requests``. httpx clients (which bypass urllib3) are
+covered by ``httpx_safety.SafeNetworkBackend``, which reuses
+``preflight_host`` / ``is_blocked_ip`` / ``iter_connectable_ips`` from this
+module.
 
 Two policy tiers share one implementation:
 
   * **Default policy** (used by ``do_request`` and similar integrations
     where the agent talks to customer-configured services): rejects
-    cloud metadata services and loopback, but allows RFC1918 so the
-    agent can reach databases and services in the customer's VPC/VNet
-    via private IP. Operator-extensible via ``MCD_HTTP_BLOCKED_CIDRS``.
+    cloud metadata services, loopback and unspecified addresses, but
+    allows RFC1918 so the agent can reach databases and services in the
+    customer's VPC/VNet via private IP. Operator-extensible via
+    ``MCD_HTTP_BLOCKED_CIDRS``.
 
   * **Strict policy** (used by streaming download endpoints whose URLs
     originate further upstream — e.g. pre-signed S3/GCS/Azure Blob URLs
@@ -35,6 +39,14 @@ addresses the agent never has a legitimate reason to reach:
   - 127.0.0.0/8     IPv4 loopback
   - ::1/128         IPv6 loopback
   - fd00:ec2::/64   AWS IMDSv2 IPv6 endpoint (fd00:ec2::254)
+  - 0.0.0.0/8       IPv4 "this network" (a connect to 0.0.0.0 reaches the local host on Linux)
+  - ::/96           IPv6 unspecified (::) and deprecated IPv4-compatible
+                    addresses (::a.b.c.d), which a kernel with sit loaded
+                    routes to the embedded IPv4 address
+
+IPv6 encodings of an IPv4 address (IPv4-mapped, 6to4, NAT64 well-known
+prefix) are judged as that IPv4 address under both tiers; the prefixes
+themselves are not blocked.
 
 Operators can extend the default block list via the
 ``MCD_HTTP_BLOCKED_CIDRS`` env var: a comma-separated list of CIDRs
@@ -69,7 +81,7 @@ import os
 import socket
 import threading
 from contextlib import contextmanager
-from typing import Any, Iterator, List, Tuple, Union
+from typing import Any, Iterable, Iterator, List, Tuple, Union
 from urllib.parse import urlsplit
 
 import requests
@@ -117,10 +129,36 @@ _DEFAULT_BLOCKED_CIDRS: Tuple[str, ...] = (
     "127.0.0.0/8",  # IPv4 loopback
     "::1/128",  # IPv6 loopback
     "fd00:ec2::/64",  # AWS IMDSv2 IPv6 endpoint (fd00:ec2::254)
+    "0.0.0.0/8",  # "this network"; a connect to 0.0.0.0 reaches the local host on Linux
+    "::/96",  # IPv6 unspecified (::) and deprecated IPv4-compatible (::a.b.c.d)
 )
+
+# RFC 6052 well-known NAT64 prefix: the low 32 bits carry an IPv4 address.
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
 
 _Network = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 _Address = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+
+
+def _embedded_ipv4(ip: _Address) -> _Address:
+    """Return the IPv4 address an IPv6 address encodes (IPv4-mapped, 6to4 or
+    NAT64 well-known prefix), or ``ip`` unchanged.
+
+    CIDR containment is False across address families, so a v4-mapped
+    ``::ffff:169.254.169.254`` would otherwise slip past every IPv4 entry in
+    the block list — and the kernel delivers it to the IPv4 target. Only the
+    embedded address is judged; the prefixes stay open so DNS64/NAT64 to
+    public IPv4 keeps working.
+    """
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip
+    if ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped
+    if ip.sixtofour is not None:
+        return ip.sixtofour
+    if ip in _NAT64_WELL_KNOWN_PREFIX:
+        return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip
 
 
 def _parse_cidrs(cidrs: Tuple[str, ...], *, source: str) -> List[_Network]:
@@ -185,12 +223,17 @@ def _log_startup_summary() -> None:
 _log_startup_summary()
 
 
-def _ip_is_rejected(ip: _Address, *, strict_ip_policy: bool) -> bool:
+def is_blocked_ip(ip: _Address, *, strict_ip_policy: bool = False) -> bool:
     """Return True if ``ip`` is disallowed by the active policy tier.
 
+    The shared check used by every enforcement point (including the httpx
+    backend in ``httpx_safety``).
+
     The env-var extra list applies under both tiers; the strict tier
-    adds the broader "non-public" rejection on top.
+    adds the broader "non-public" rejection on top. IPv6 encodings of an
+    IPv4 address are judged as that IPv4 address (see ``_embedded_ipv4``).
     """
+    ip = _embedded_ipv4(ip)
     if any(ip in net for net in _DEFAULT_NETWORKS):
         return True
     if any(ip in net for net in _EXTRA_NETWORKS):
@@ -203,6 +246,61 @@ def _ip_is_rejected(ip: _Address, *, strict_ip_policy: bool) -> bool:
         if (not ip.is_global) or ip.is_multicast:
             return True
     return False
+
+
+def preflight_host(host: str) -> Union[_Address, None]:
+    """Pre-resolution checks shared by every enforcement point.
+
+    Rejects an empty host and ``localhost`` / ``localhost.`` with a clearer
+    message than the IP block would produce, then parses IP literals —
+    brackets and IPv6 zone IDs (e.g. ``fe80::1%eth0``) stripped. Returns the
+    parsed literal, or ``None`` when ``host`` is a hostname that must be
+    resolved. The literal is returned unvalidated; callers check it with
+    ``is_blocked_ip``.
+
+    Raises:
+        HttpClientError: empty or ``localhost`` host.
+    """
+    if not host:
+        raise HttpClientError("destination refuses '<empty>' host")
+    host_lower = host.lower()
+    if host_lower.rstrip(".") == "localhost":
+        raise HttpClientError("destination refuses 'localhost' host")
+    # fe80::1%eth0 -> fe80::1, which the fe80::/10 CIDR rejects
+    try:
+        return ipaddress.ip_address(host_lower.strip("[]").split("%", 1)[0])
+    except ValueError:
+        return None
+
+
+def iter_connectable_ips(
+    infos: Iterable[Tuple[Any, ...]], *, strict_ip_policy: bool
+) -> Iterator[str]:
+    """Yield the IP literals from ``getaddrinfo`` results that a connect loop
+    may try, in order.
+
+    Validation is lazy: an address is only checked when the caller pulls it,
+    i.e. when it is about to be connected to. Unparseable entries are
+    skipped. Reaching a blocked address raises rather than skipping it — a
+    connect loop must never fall through to the next address past a blocked
+    one. Shared by ``_safe_create_connection`` (urllib3) and
+    ``httpx_safety.SafeNetworkBackend`` so both enforce the same sequence.
+
+    Raises:
+        HttpClientError: the next address to try is blocked.
+    """
+    for info in infos:
+        # info[4] is the sockaddr tuple; its first element is the IP literal.
+        ip_str = str(info[4][0])
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if is_blocked_ip(ip, strict_ip_policy=strict_ip_policy):
+            raise HttpClientError(
+                f"request refuses blocked address resolved from hostname: {ip}"
+            )
+        yield ip_str
 
 
 def assert_safe_destination(
@@ -244,10 +342,8 @@ def assert_safe_destination(
     See also:
         ``_safe_create_connection`` — the connection-time sibling that
         applies the same block list inside urllib3's TCP-connect path.
-        These two functions share ``_ip_is_rejected``, so any change to
-        the block list applies uniformly — but the policy structure
-        (e.g. adding a new early-exit check) must be kept in sync
-        manually.
+        Both share ``preflight_host`` and ``is_blocked_ip``, so pre-checks
+        and block-list changes apply uniformly.
 
         Note the two intentionally differ on mixed record sets: this
         function is strict and rejects if *any* resolved address is
@@ -260,25 +356,9 @@ def assert_safe_destination(
         behavior); don't "fix" the divergence by forcing either side to
         match the other.
     """
-    if not host:
-        raise HttpClientError("destination refuses '<empty>' host")
-    host_lower = host.lower()
-    # Normalize a trailing dot (valid FQDN form) so the fast-path catches
-    # both `localhost` and `localhost.` with the same clearer-message check.
-    if host_lower.rstrip(".") == "localhost":
-        raise HttpClientError("destination refuses 'localhost' host")
-
-    # Strip IPv6 zone IDs (e.g. `fe80::1%eth0`) before parsing — `ip_address`
-    # raises ValueError on `%`. The DNS path would catch zone-IDed link-locals
-    # via the `fe80::/10` CIDR anyway, but normalizing here keeps the
-    # fast-path comment accurate.
-    literal_candidate = host_lower.strip("[]").split("%", 1)[0]
-    try:
-        literal = ipaddress.ip_address(literal_candidate)
-    except ValueError:
-        literal = None
+    literal = preflight_host(host)
     if literal is not None:
-        if _ip_is_rejected(literal, strict_ip_policy=strict_ip_policy):
+        if is_blocked_ip(literal, strict_ip_policy=strict_ip_policy):
             raise HttpClientError(f"destination refuses blocked address: {literal}")
         return str(literal)
 
@@ -294,7 +374,7 @@ def assert_safe_destination(
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
-        if _ip_is_rejected(ip, strict_ip_policy=strict_ip_policy):
+        if is_blocked_ip(ip, strict_ip_policy=strict_ip_policy):
             raise HttpClientError(
                 f"destination refuses blocked address resolved from hostname: {ip}"
             )
@@ -335,10 +415,9 @@ def _assert_safe_url_scheme_and_host(url: str, *, https_only: bool) -> None:
 #
 # When a policy IS active (set via ``safety_policy``), the wrapper:
 #   1. Validates IP literals directly against the active tier.
-#   2. For hostnames, resolves and validates every A/AAAA record —
-#      rejecting the whole hostname if any record is blocked, then
-#      iterating through the validated list trying to connect. This
-#      preserves urllib3's native multi-IP fallback semantics.
+#   2. For hostnames, walks the resolved records with
+#      ``iter_connectable_ips`` (see there), preserving urllib3's native
+#      multi-IP fallback.
 #
 # Because the wrapper runs on every ``create_connection``, redirected
 # requests get the same guard as the initial request without any
@@ -355,10 +434,8 @@ _policy = threading.local()
 _original_create_connection = _urllib3_connection.create_connection
 
 
-# See `assert_safe_destination` for the no-connection sibling used by raw
-# socket / telnet callers — both share `_ip_is_rejected`, so block-list
-# changes propagate uniformly, but the check-sequence structure must be
-# kept in sync manually.
+# Siblings: `assert_safe_destination` (no connection) and
+# `httpx_safety.SafeNetworkBackend` (httpx).
 def _safe_create_connection(address: Tuple[str, int], *args: Any, **kwargs: Any) -> Any:
     if not getattr(_policy, "active", False):
         return _original_create_connection(address, *args, **kwargs)
@@ -368,12 +445,9 @@ def _safe_create_connection(address: Tuple[str, int], *args: Any, **kwargs: Any)
 
     # IP literal: validate, then delegate to the original (which is now
     # a cheap getaddrinfo on a literal + connect).
-    try:
-        literal = ipaddress.ip_address(host.strip("[]"))
-    except ValueError:
-        literal = None
+    literal = preflight_host(host)
     if literal is not None:
-        if _ip_is_rejected(literal, strict_ip_policy=strict):
+        if is_blocked_ip(literal, strict_ip_policy=strict):
             raise HttpClientError(f"request refuses blocked address: {literal}")
         # Pass the original `address` tuple through unchanged: when the IP is
         # not rejected, urllib3 sees exactly what it would have without the
@@ -393,19 +467,7 @@ def _safe_create_connection(address: Tuple[str, int], *args: Any, **kwargs: Any)
         raise HttpClientError(f"DNS resolution failed: {exc}") from None
 
     err: Union[BaseException, None] = None
-    for info in infos:
-        # info[4] is the sockaddr tuple; first element is the IP literal as
-        # a string (str() is a no-op typed-narrowing here, since getaddrinfo
-        # always returns IP literals as strings for AF_INET / AF_INET6).
-        ip_str = str(info[4][0])
-        try:
-            ip = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if _ip_is_rejected(ip, strict_ip_policy=strict):
-            raise HttpClientError(
-                f"request refuses blocked address resolved from hostname: {ip}"
-            )
+    for ip_str in iter_connectable_ips(infos, strict_ip_policy=strict):
         try:
             return _original_create_connection((ip_str, port), *args, **kwargs)
         except OSError as exc:

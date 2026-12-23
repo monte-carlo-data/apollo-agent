@@ -24,6 +24,15 @@ _SQL_PAT_CREDS = {
     "access_token": "dapi_pat_token",
 }
 
+_SQL_SELF_HOSTED_PAT_CREDS = {
+    "databricks_warehouse_id": "abc123",
+    "http_path": "/sql/1.0/warehouses/abc123",
+    "_use_arrow_native_complex_types": False,
+    "_user_agent_entry": "monte-carlo-data-collector",
+    "databricks_workspace_url": "https://adb-123.0.azuredatabricks.net",
+    "databricks_token": "dapi_customer_pat",
+}
+
 _SQL_OAUTH_CREDS = {
     "server_hostname": "workspace.azuredatabricks.net",
     "http_path": "/sql/1.0/warehouses/abc123",
@@ -88,12 +97,40 @@ class TestDatabricksSqlCtp(TestCase):
         args = _resolve_sql(creds)
         self.assertEqual("workspace.azuredatabricks.net", args["server_hostname"])
 
+    # ── Self-hosted PAT (customer-facing databricks_token) ────────────
+
+    def test_self_hosted_pat_maps_databricks_token_to_access_token(self):
+        # DC connect_args merged with a PAT-shaped self-hosted secret.
+        args = _resolve_sql(_SQL_SELF_HOSTED_PAT_CREDS)
+        self.assertEqual("dapi_customer_pat", args["access_token"])
+        self.assertEqual("adb-123.0.azuredatabricks.net", args["server_hostname"])
+        self.assertNotIn("credentials_provider", args)
+        self.assertNotIn("databricks_token", args)
+
+    def test_pat_used_when_oauth_incomplete(self):
+        # client_id without a matching client_secret means the OAuth step's own `when`
+        # predicate doesn't fire, so the self-hosted PAT should still be used.
+        args = _resolve_sql(
+            {**_SQL_SELF_HOSTED_PAT_CREDS, "databricks_client_id": "client-id"}
+        )
+        self.assertEqual("dapi_customer_pat", args["access_token"])
+        self.assertNotIn("credentials_provider", args)
+
+    def test_pre_shaped_access_token_takes_priority_over_databricks_token(self):
+        args = _resolve_sql({**_SQL_PAT_CREDS, "databricks_token": "other-pat"})
+        self.assertEqual("dapi_pat_token", args["access_token"])
+
+    @patch("databricks.sdk.core.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    def test_oauth_takes_priority_over_stale_pat(self, mock_provider, mock_config):
+        args = _resolve_sql({**_SQL_OAUTH_CREDS, "databricks_token": "stale-pat"})
+        self.assertIn("credentials_provider", args)
+        self.assertNotIn("access_token", args)
+
     # ── Databricks-managed OAuth ──────────────────────────────────────
 
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.oauth_service_principal"
-    )
+    @patch("databricks.sdk.core.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
     def test_databricks_oauth_produces_credentials_provider(
         self, mock_provider, mock_config
     ):
@@ -101,10 +138,8 @@ class TestDatabricksSqlCtp(TestCase):
         self.assertIn("credentials_provider", args)
         self.assertTrue(callable(args["credentials_provider"]))
 
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.oauth_service_principal"
-    )
+    @patch("databricks.sdk.core.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
     def test_databricks_oauth_client_id_not_in_connect_args(
         self, mock_provider, mock_config
     ):
@@ -114,20 +149,16 @@ class TestDatabricksSqlCtp(TestCase):
         self.assertNotIn("databricks_client_id", args)
         self.assertNotIn("databricks_client_secret", args)
 
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.oauth_service_principal"
-    )
+    @patch("databricks.sdk.core.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
     def test_databricks_oauth_no_access_token(self, mock_provider, mock_config):
         args = _resolve_sql(_SQL_OAUTH_CREDS)
         self.assertNotIn("access_token", args)
 
     # ── Azure-managed OAuth ───────────────────────────────────────────
 
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_oauth.Config")
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_oauth.azure_service_principal"
-    )
+    @patch("databricks.sdk.core.Config")
+    @patch("databricks.sdk.core.azure_service_principal")
     def test_azure_oauth_uses_azure_service_principal(self, mock_provider, mock_config):
         args = _resolve_sql(_SQL_AZURE_OAUTH_CREDS)
         self.assertIn("credentials_provider", args)
@@ -176,19 +207,15 @@ class TestDatabricksRestCtp(TestCase):
 
     # ── Databricks-managed OAuth ──────────────────────────────────────
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.oauth_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_databricks_oauth_resolves_token(self, mock_config, mock_provider):
         mock_provider.return_value = lambda: {"Authorization": "Bearer oauth-token-db"}
         args = _resolve_rest(_REST_OAUTH_CREDS)
         self.assertEqual("oauth-token-db", args["token"])
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.oauth_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_databricks_oauth_no_raw_cred_fields_in_output(
         self, mock_config, mock_provider
     ):
@@ -220,10 +247,8 @@ class TestDatabricksRestCtp(TestCase):
 
     # ── Azure-managed OAuth ───────────────────────────────────────────
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.azure_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.azure_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_azure_oauth_resolves_token(self, mock_config, mock_provider):
         mock_provider.return_value = lambda: {
             "Authorization": "Bearer oauth-token-azure"
@@ -231,10 +256,8 @@ class TestDatabricksRestCtp(TestCase):
         args = _resolve_rest(_REST_AZURE_OAUTH_CREDS)
         self.assertEqual("oauth-token-azure", args["token"])
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.azure_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.azure_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_azure_oauth_uses_azure_service_principal(self, mock_config, mock_provider):
         mock_provider.return_value = lambda: {"Authorization": "Bearer t"}
         _resolve_rest(_REST_AZURE_OAUTH_CREDS)
@@ -249,10 +272,8 @@ class TestDatabricksRestCtp(TestCase):
 
     # ── OAuth priority over PAT ───────────────────────────────────────
 
-    @patch(
-        "apollo.integrations.ctp.transforms.resolve_databricks_token.oauth_service_principal"
-    )
-    @patch("apollo.integrations.ctp.transforms.resolve_databricks_token.Config")
+    @patch("databricks.sdk.core.oauth_service_principal")
+    @patch("databricks.sdk.core.Config")
     def test_oauth_takes_priority_over_stale_pat(self, mock_config, mock_provider):
         mock_provider.return_value = lambda: {"Authorization": "Bearer oauth-wins"}
         args = _resolve_rest({**_REST_OAUTH_CREDS, "databricks_token": "stale-pat"})

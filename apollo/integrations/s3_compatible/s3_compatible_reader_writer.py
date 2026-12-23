@@ -14,13 +14,17 @@ from apollo.common.agent.env_vars import (
 from apollo.common.agent.models import AgentConfigurationError
 from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
 
+# Read the key from a file instead of the env var, e.g. a mounted Kubernetes Secret.
+STORAGE_ACCESS_KEY_FILE_ENV_VAR = f"{STORAGE_ACCESS_KEY_ENV_VAR}_FILE"
+STORAGE_SECRET_KEY_FILE_ENV_VAR = f"{STORAGE_SECRET_KEY_ENV_VAR}_FILE"
+
 
 class S3CompatibleReaderWriter(S3BaseReaderWriter):
     """
     The implementation of S3-compatible storage client used in the agent. This class
     supports any S3-compatible storage backend (MinIO, Ceph, DigitalOcean Spaces, etc.)
     by extending S3BaseReaderWriter and configuring boto3 clients with a custom endpoint
-    URL and credentials from environment variables.
+    URL and credentials from environment variables or the files they name (see `_read_key`).
     """
 
     def __init__(self, prefix: Optional[str] = None):
@@ -36,17 +40,12 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
                 f"S3-compatible storage endpoint not configured, {STORAGE_ENDPOINT_URL_ENV_VAR} env var expected"
             )
 
-        access_key = os.getenv(STORAGE_ACCESS_KEY_ENV_VAR)
-        if not access_key:
-            raise AgentConfigurationError(
-                f"S3-compatible storage access key not configured, {STORAGE_ACCESS_KEY_ENV_VAR} env var expected"
-            )
-
-        secret_key = os.getenv(STORAGE_SECRET_KEY_ENV_VAR)
-        if not secret_key:
-            raise AgentConfigurationError(
-                f"S3-compatible storage secret key not configured, {STORAGE_SECRET_KEY_ENV_VAR} env var expected"
-            )
+        access_key = _read_key(
+            "access key", STORAGE_ACCESS_KEY_ENV_VAR, STORAGE_ACCESS_KEY_FILE_ENV_VAR
+        )
+        secret_key = _read_key(
+            "secret key", STORAGE_SECRET_KEY_ENV_VAR, STORAGE_SECRET_KEY_FILE_ENV_VAR
+        )
 
         self._endpoint_url = endpoint_url
         self._access_key = access_key
@@ -58,7 +57,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
     def s3_client(self):
         """
         Creates a new S3-compatible client configured with the custom endpoint URL
-        and credentials from environment variables.
+        and the storage keys.
         """
         return boto3.client(
             "s3",
@@ -86,7 +85,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
     def s3_resource(self):
         """
         Creates a new S3-compatible resource configured with the custom endpoint URL
-        and credentials from environment variables.
+        and the storage keys.
         """
         return boto3.resource(
             "s3",
@@ -114,3 +113,40 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
             aws_secret_access_key=self._secret_key,
             config=config,
         )
+
+
+def _read_key(name: str, env_var: str, file_env_var: str) -> str:
+    """
+    Key from the file named by file_env_var (whitespace stripped), else from env_var.
+    Setting both is an error.
+    """
+    path = os.getenv(file_env_var)
+    if path:
+        if os.getenv(env_var):
+            raise AgentConfigurationError(
+                f"S3-compatible storage {name}: set {env_var} or {file_env_var}, not both"
+            )
+        try:
+            with open(path, encoding="utf-8") as f:
+                key = f.read().strip()
+        except OSError as exc:
+            raise AgentConfigurationError(
+                f"S3-compatible storage {name} file from {file_env_var} could not be read: {exc}"
+            ) from exc
+        except UnicodeDecodeError:
+            # The exception text quotes file bytes, so leave it out.
+            raise AgentConfigurationError(
+                f"S3-compatible storage {name} file from {file_env_var} is not valid UTF-8"
+            ) from None
+        if not key:
+            raise AgentConfigurationError(
+                f"S3-compatible storage {name} file from {file_env_var} is empty"
+            )
+        return key
+
+    key = os.getenv(env_var)
+    if not key:
+        raise AgentConfigurationError(
+            f"S3-compatible storage {name} not configured, {env_var} or {file_env_var} env var expected"
+        )
+    return key

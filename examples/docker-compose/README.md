@@ -64,6 +64,8 @@ This docker-compose file sets up Apollo Agent with MinIO as the storage backend.
 | `MCD_STORAGE_ENDPOINT_URL` | S3-compatible storage server endpoint | `http://minio:9000` |
 | `MCD_STORAGE_ACCESS_KEY` | S3-compatible storage access key | `minioadmin` |
 | `MCD_STORAGE_SECRET_KEY` | S3-compatible storage secret key | `minioadmin` |
+| `MCD_STORAGE_ACCESS_KEY_FILE` | File to read the access key from, instead of `MCD_STORAGE_ACCESS_KEY` | - |
+| `MCD_STORAGE_SECRET_KEY_FILE` | File to read the secret key from, instead of `MCD_STORAGE_SECRET_KEY` | - |
 | `PORT` | Gunicorn port | `8080` |
 | `MCD_AGENT_CLOUD_PLATFORM` | Platform type | `Generic` |
 

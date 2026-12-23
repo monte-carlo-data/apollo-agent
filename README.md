@@ -66,13 +66,11 @@ deployment options.
 #### Local execution using Docker
 You can also execute the agent building and running a Docker image:
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 docker run --rm --name local_agent -p8081:8081 -ePORT=8081 -it local_agent
 ```
-Or running the latest dev image from DockerHub:
-```shell
-docker run --rm --name dev_agent -p8081:8081 -ePORT=8081 -it montecarlodata/pre-release-agent:latest-generic
-```
+To build an image with only the integrations you use (for example `--build-arg MCD_INTEGRATIONS=snowflake`),
+see [docs/custom-images.md](docs/custom-images.md).
 
 And you can run the unit tests in Docker:
 ```shell
@@ -123,15 +121,69 @@ You can use `BqProxyClient` as a reference, basically you just need to:
     and there's no need to create an "extension" method for it.
   - You can return `None` in `wrapped_client` if there's no wrapped object and all operations are implemented as 
     methods in the proxy client class.
+  - If the Data Collector needs non-secret values resolved during client construction (e.g. a project id read from
+    the credentials), override `get_connection_metadata()` to return them — see `BqProxyClient` and
+    `GcpDataformProxyClient`. Return only the specific fields the caller needs.
 - Register the new client in `ProxyClientFactory`.
 
 ## Dev environment
 In order to test in our dev environment you need to merge your branch into `dev`, that will automatically trigger a 
 dev build and upload the image to our `pre-release-agent` repository in DockerHub.
 
+### Where CI pushes images
+| Pipeline | Docker Hub | ECR | Tags | Golden agents upgraded |
+|---|---|---|---|---|
+| `dev` | `montecarlodata/pre-release-agent` | `mcd-pre-release-agent` | `<version>-<platform>` and `latest-<platform>` (ECR: `<version>`, `latest`) | dev |
+| Merge queue (`gh-readonly-queue/*`) | `montecarlodata/queue-agent` | `mcd-queue-agent` | `<version>-<platform>` only (ECR: `<version>` only) | prod |
+| `v*` tags | `montecarlodata/agent` | `mcd-agent` | `<version>-<platform>` and `latest-<platform>` (ECR: `<version>`, `latest`) | none |
+
+Merge-queue builds upgrade the prod golden agents before a change reaches `main`, but they
+haven't been through `dev`, so they get their own repositories and never a `latest` tag:
+`pre-release-agent:latest-*` is always the newest `dev` build. Use `pre-release-agent` (or
+`mcd-pre-release-agent`) to test; `queue-agent` images are for the golden agents only.
+
 Then, you can follow the instructions in our public docs to update the agents:
 - AWS: https://docs.getmontecarlo.com/docs/create-and-register-an-aws-agent#how-do-i-upgrade-the-agent
 - GCP: https://docs.getmontecarlo.com/docs/create-and-register-a-gcp-agent#how-do-i-upgrade-the-agent
+
+### Dev golden agents
+Every `dev` pipeline upgrades the shared dev golden agents (one per platform: GCP, Azure, AWS) to the new
+image and validates them, in the `{gcp,az,aws}-dev-update-and-validate-golden-agent` jobs of
+`.circleci/continue_config.yml`. Each of these jobs is in a CircleCI
+[serial group](https://circleci.com/docs/guides/orchestrate/controlling-serial-execution-across-your-organization/)
+per platform (`<project slug>/dev-golden-agent-{gcp,az,aws}`), so when two `dev` pipelines overlap, only one
+of them upgrades a given agent at a time; platforms still run in parallel. Jobs waiting for a group start in the
+order they reached it. A golden job that reaches its group after a newer pipeline's job for the same platform is
+already waiting or running is skipped (**not run**): a not-run golden job with a green build before it means a
+newer `dev` build superseded it, not a failure. The serial group never skips the newest pipeline's job.
+
+The skip only happens while the newer job is waiting or running. In the rare case that an older pipeline's job
+reaches its group after the newer one has already upgraded the agent (for example its build was much slower), it
+would ask the agent for an older version: dev versions are `X.Y.(Z+1)rc<pipeline number>`, and the agent's version
+floor (`validate_upgrade_image` in `apollo/agent/upgrade_validation.py`) rejects any image older than the one it
+runs. So before upgrading, each dev golden job reads the agent's running version (one `montecarlo agents health`
+call) and compares it with its own target (`scripts/golden_agent/precheck.py`, numerically: `rc1701` < `rc1702`,
+`1.14.11rc9999` < `1.14.12rc5`). If the agent already runs a strictly newer version, the job logs a line with
+`golden-agent-superseded` and both versions, then ends **success** with `circleci-agent step halt` in its
+`Skip if a newer version is already installed` step, without upgrading or validating. An equal version (a rerun)
+upgrades and validates as usual, and so does a version that can't be read or parsed (the agent is unreachable,
+say), so a real problem still fails in the upgrade or the version check. The `*-prod-*-merge-queue` jobs don't
+run this check (`skip_if_superseded` defaults to off).
+
+On GCP the upgrade can fail with `Update failed: 400 Container import failed`. Cloud Run pulls Docker Hub images
+through Google's `mirror.gcr.io`, which throttles its reads from Docker Hub while it fetches a freshly pushed tag
+(YET-3751); the image itself is normally fine. The `Update agent` step then fails at once with a line marked
+`golden-agent-import-failed` (`scripts/golden_agent/upgrade_failure.py`). Rerunning the job doesn't help: it sends
+the same image, Cloud Run creates no new revision and returns the same error. A new pipeline does, because a new tag
+gets a new revision: a new `dev` pipeline (a new commit is one way to get it), or the PR put back in the merge
+queue (the `gcp-prod-*-merge-queue` job reports it the same way). The agent keeps running its previous version meanwhile.
+A `404` or `429` from the same step is the mirror not resolving the tag yet, and is retried for up to 30 minutes.
+
+CircleCI implements each group with two extra jobs in the workflow, `serial-start-N` (lock) before the golden
+job and `serial-end-N` (unlock) after it, so in the API the golden job depends on `serial-start-N`, not on the
+build job. While a job waits for its group, `serial-start-N` is `running` and the golden job is `blocked` (the
+workflow shows `queued` once that is all it is waiting on); when it is superseded, all three are `not_run` and
+the workflow still ends `success`.
 
 ### Deploying new agents
 You can also deploy new agents instead of using the existing dev agents, you can follow the instructions for each 
@@ -178,6 +230,13 @@ To release a new version:
   - Publish the release
 - This will trigger another build process that will publish the images to our `agent` repository in DockerHub and
   the ECR repo (for Lambda images only).
+- The tag must be on `main`: the `sign-prod-*` jobs refuse to sign a tag whose commit isn't on `main`.
+  Only signing is gated: the publish jobs still push that tag's images, unsigned.
+- Each published image is then signed by its own `sign-prod-*` job. If one fails, re-run that job only;
+  never re-run the publish job (version tags are immutable).
+- A release is done when every `sign-prod-*` job is green. To check it from outside:
+  `python3 scripts/image_signing/verify_image_signatures.py --version <version> --ecr-regions <region>,... --check-latest`
+  (see [Image signature verification](#image-signature-verification)).
 
 ## License
 
@@ -187,11 +246,43 @@ See [LICENSE](https://github.com/monte-carlo-data/apollo-agent/blob/main/LICENSE
 
 See [SECURITY](https://github.com/monte-carlo-data/apollo-agent/blob/main/SECURITY.md) for more information.
 
+### Image signature verification
+
+Release images are signed with [Cosign](https://github.com/sigstore/cosign) using the key in
+[`cosign.pub`](cosign.pub). [`cosign.README.md`](cosign.README.md) lists what is signed, the key
+fingerprint (check it after downloading the key) and the rotation policy. Signatures are stored as
+`sha256-<digest>.sig` tags next to each image and recorded in the public Rekor log.
+
+Docker Hub, no credentials needed:
+
+```shell
+cosign verify --key cosign.pub montecarlodata/agent:<version>-<target>
+```
+
+ECR (the Lambda image): the repository allows pulls from any AWS account but not anonymous ones,
+so log in first with any AWS identity:
+
+```shell
+aws ecr get-login-password --region <region> | \
+  cosign login 590183797493.dkr.ecr.<region>.amazonaws.com -u AWS --password-stdin
+cosign verify --key cosign.pub 590183797493.dkr.ecr.<region>.amazonaws.com/mcd-agent:<version>
+```
+
+- **Pin the digest** that verified (`<image>@sha256:...`) when you deploy, so the image you run is
+  the one you checked.
+- **Private registries:** verify first, then copy by digest; `cosign copy <image>@<digest> <yours>`
+  copies the signature too, so the copy verifies with the same key.
+- **No internet access to Rekor:** add `--insecure-ignore-tlog` to check the signature alone.
+- **A whole release:** `python3 scripts/image_signing/verify_image_signatures.py --version <version>
+  [--ecr-regions <region>,...]` verifies every image of a version and waits for ECR signatures to
+  replicate to each region.
+
 ### SSRF protection
 
-The agent's HTTP integrations include a built-in SSRF guard that blocks requests to link-local and
-loopback addresses (including cloud metadata endpoints such as `169.254.169.254`). Two environment
-variables allow operators to tune this behaviour:
+The agent's HTTP integrations include a built-in SSRF guard that blocks requests to link-local,
+loopback and unspecified addresses (including cloud metadata endpoints such as `169.254.169.254`,
+and `0.0.0.0`, which reaches the local host on Linux). These environment variables allow
+operators to tune this behaviour:
 
 - **`MCD_HTTP_BLOCKED_CIDRS`** — comma-separated list of additional CIDRs (IPv4 or IPv6) the agent
   should refuse to connect to, extending the default block list. Invalid entries are logged and
@@ -202,6 +293,87 @@ variables allow operators to tune this behaviour:
   rejects plain HTTP URLs, allowing only HTTPS. Defaults to `false` (both HTTP and HTTPS are
   permitted in the default tier). The strict download tier always requires HTTPS regardless of this
   setting.
+
+- **`MCD_MCP_ALLOWED_HOSTS`** — comma-separated host patterns of remote MCP servers the agent may
+  connect to, in addition to the built-in `aws-mcp.*.api.aws` (AWS MCP Server regional endpoints).
+  `*` matches exactly one DNS label. It also applies to OAuth token endpoints. Set it through
+  `MCD_ADDITIONAL_ENV_VARS`. Example:
+  `MCD_MCP_ALLOWED_HOSTS=mcp.example.com,*.mcp.corp.internal`
+
+### Additional CloudWatch log groups (AWS)
+
+The AWS log endpoints (`/api/v1/aws/logs/filter`, `/api/v1/aws/logs/start_query`) read the agent's
+own log group (`MCD_LOG_GROUP_ID`) by default. A caller can ask for another Monte Carlo component's
+logs with an optional `source` parameter, but never by log group name: each source maps to one fixed
+log group in the agent's own account and region.
+
+- **`MCD_ALLOWED_LOG_GROUPS`** — comma-separated log group names the agent may read in addition to
+  its own. Unset or empty (the default): only the agent's own logs. Entries are trimmed and matched
+  exactly (no wildcards or prefixes). Set it through `MCD_ADDITIONAL_ENV_VARS`. The agent role also
+  needs read access to the group, which the component's own stack grants. Example:
+  `MCD_ALLOWED_LOG_GROUPS=/montecarlo/sfdc-run-events`
+
+| `source` | Log group |
+|---|---|
+| `agent` (default) | the agent's own (`MCD_LOG_GROUP_ID`) |
+| `sfdc-run-events` | `/montecarlo/sfdc-run-events` (Salesforce Data Cloud run events collector) |
+
+A source whose group is not in `MCD_ALLOWED_LOG_GROUPS` returns HTTP 403, without calling
+CloudWatch: `<source> logs are not enabled on this agent: add <log group> to MCD_ALLOWED_LOG_GROUPS`.
+An unknown `source` returns HTTP 400.
+
+### MCP servers
+
+The `mcp` connection type is a generic client for remote MCP servers (streamable HTTP only; no
+stdio, and no legacy HTTP+SSE transport). It runs `tools/list` and `tools/call` and contains no
+server-specific logic. Every agent image includes it and lists it in
+`/api/v1/agent/connectors/types`. Agents built before it reject `mcp` calls with "Connection type
+not supported by this agent". The data collector gates MCP calls on the agent's build number
+(`image_version` compared as an integer, the CircleCI build of the release), not on semver: its
+`MCP_AGENT_MIN_VERSION` is the build number of the first production release (not an rc) that
+includes the MCP client. That number is set once the release ships; until then the data collector
+treats every agent as unsupported.
+
+- **Operations:** `list_tools(limits, session_id, protocol_version, keep_session)` and
+  `call_tool(tool, arguments, limits, session_id, protocol_version, keep_session)`, called through
+  `/api/v1/agent/execute/mcp/<operation>` like any other connection type.
+- **Server:** `connect_args.server` = `{"url", "transport": "streamable_http", "auth": {...}}`. The
+  URL must be https and match the allowlist (`MCD_MCP_ALLOWED_HOSTS`); the host also goes through the
+  SSRF check on every call, and every connection is checked again at connect time (when an HTTP(S)
+  proxy is configured, the proxy address is what's checked).
+- **Auth types:** `none`; `secret_header` (`header_name`, value from `header_value` in the
+  customer's secret store); `aws_sigv4` (`assumable_role` required, AWS MCP Server hosts only; the
+  agent never signs with its own role, but assumes it with its own AWS credentials, so in practice
+  an AWS agent); `oauth_client_credentials` (`token_url`, `client_id`,
+  `client_secret` from the secret store, optional `scope`/`audience`; `token_url` must be https and
+  its host must also match `MCD_MCP_ALLOWED_HOSTS`, since the token endpoint receives the client
+  secret; token redirects are not followed).
+- **Sessions:** with `keep_session: true` the result includes the server's `session_id` and
+  `protocol_version`; passing them back on a later call resumes the session (on the AWS MCP Server,
+  ~2 s instead of ~9 s, and required for `aws___get_tasks`). If the session expired, a new one is
+  started and `session_resumed` is `false`. Without `keep_session` the session is closed.
+- **Limits:** `timeout_seconds` (default 20, 1–300) for the whole call, including auth (assuming the role or fetching the OAuth
+  token), and `max_result_bytes`
+  (default 200 000, 1 000–1 000 000). Results over the cap are cut and marked `truncated`; they are
+  never written to the agent's storage for a pre-signed URL.
+- **Network:** the agent needs outbound HTTPS to the server, e.g. `aws-mcp.<region>.api.aws:443`
+  (AWS offers no PrivateLink endpoint for it).
+
+Internals and invariants: `apollo/integrations/mcp/CLAUDE.md`.
+
+### Response decompression limits
+
+Google API clients (currently BigQuery) reject a gzip'd response that decompresses to more than a
+set multiple of its compressed size, once the output passes httplib2's 10 MiB `safe_limit`.
+
+- **`HTTPLIB2_DECODE_LIMIT_RATIO`** — maximum amplification ratio. **Defaults to `500`**, which
+  raises httplib2's own default of `100`; that default rejected legitimate BigQuery responses, which
+  reach roughly 255x on highly repetitive result sets. Setting this **below 500 re-introduces those
+  failures**, so only lower it deliberately. Values that would switch the guard off entirely (`0`,
+  `inf`, `nan`) or break client construction (negative) are ignored with a logged warning, and the
+  default applies. httplib2 also reads the lowercase spelling `httplib2_decode_limit_ratio`, which
+  takes precedence if both are set. Resolved each time a client is built, so no restart is needed
+  beyond the one that picks up the new environment.
 
 ## Advanced deployment
 This section is intended only for troubleshooting and advanced scenarios, using templates (Terraform or CloudFormation)
@@ -239,7 +411,7 @@ You can build the Docker image for the Lambda agent using:
 ```shell
 docker build -t lambda_agent -f Dockerfile --target lambda --build-arg code_version=<version> --build-arg build_number=<build_number> --platform=linux/amd64 .
 ```
-With version being a semantic version like `0.0.2` and build_number just an integer number like `110`.
+With version being a semantic version like `0.0.2` and build_number the build number of that release, which Monte Carlo uses to decide which features the agent supports: a value too low makes connections fail with an "agent needs to be upgraded" error, and one too high makes Monte Carlo use features the agent does not have. The build checks only the values' shape, not that they are the release's. Both are required for a custom image; see [docs/custom-images.md](docs/custom-images.md#before-you-build) for how to get them.
 
 If you have your own ECR repo used for testing you'll need to login first:
 ```shell
@@ -261,21 +433,30 @@ aws lambda invoke --profile <aws_profile> --function-name <lambda_arn> --cli-bin
 ## Fixing Vulnerabilities and Verifying Library Upgrades
 
 ### 1. Updating Vulnerable Dependencies
-If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package in `requirements.in` to the latest secure version. For example, to update `teradatasql`:
+If a vulnerability is reported in a dependency (e.g., via Aikido, Snyk, or another scanner), update the affected package to the latest secure version in the file under `requirements/` that lists it: `requirements/core.in`, the file of the cloud (`requirements/cloud-gcp.in`, `requirements/cloud-azure.in`) or the file of the integration that needs it (`requirements.in` only includes them; see [docs/requirements.md](docs/requirements.md)). For example, to update `teradatasql`:
 
 ```shell
-# Edit requirements.in and set the desired version, e.g.:
+# Edit requirements/teradata.in and set the desired version, e.g.:
 teradatasql==20.0.0.30
 
-# Recompile requirements.txt:
-pip-compile requirements.in
+# Recompile the locks, requirements.txt first (the others are constrained by it).
+# Run on linux/amd64 with Python 3.13 so platform markers resolve like the images:
+docker run --rm --platform linux/amd64 -v "$PWD":/src -w /src python:3.13 sh -c '
+  pip install pip-tools==7.6.1 &&
+  pip-compile --output-file=requirements.txt --strip-extras requirements.in &&
+  pip-compile --output-file=requirements-lambda.txt --strip-extras requirements-lambda.in &&
+  pip-compile --max-rounds=30 --output-file=requirements-cloudrun.txt --strip-extras requirements-cloudrun.in &&
+  pip-compile --output-file=requirements-azure.txt --strip-extras requirements-azure.in &&
+  pip-compile --output-file=requirements-dev.txt --strip-extras requirements-dev.in'
 ```
+
+`requirements.txt` constrains the image-specific files (`requirements-lambda`, `-cloudrun`, `-azure`, `-dev`), so compile it first. pip-tools 7.6 also writes `--no-index` into each file's header comment; that line is cosmetic and can be left out of the diff. pip-compile keeps existing pins, so to bump a single package add `--upgrade-package <name>` to the relevant command. Don't compile on an arm64 host directly: platform markers such as `ibm-db`'s `platform_machine != "aarch64"` evaluate false there and silently drop the package from the lock.
 
 ### 2. Rebuilding the Docker Image
 After updating dependencies, rebuild the Docker image to ensure the new versions are installed:
 
 ```shell
-docker build -t local_agent --target generic --platform=linux/amd64 .
+docker build -t local_agent --target proxied --platform=linux/amd64 .
 ```
 
 ### 3. Verifying Library Versions in the Image

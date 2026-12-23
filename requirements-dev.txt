@@ -6,11 +6,11 @@
 #
 black==24.3.0
     # via -r requirements-dev.in
-blinker==1.8.2
+blinker==1.9.0
     # via
     #   -c requirements.txt
     #   flask
-certifi==2024.8.30
+certifi==2026.10.19
     # via
     #   -c requirements.txt
     #   requests
@@ -27,11 +27,12 @@ click==8.4.2
     #   flask
 distlib==0.3.8
     # via virtualenv
-filelock==3.20.3
+filelock==4.2.8
     # via
     #   -c requirements.txt
+    #   python-discovery
     #   virtualenv
-flask==2.3.3
+flask==3.1.3
     # via
     #   -c requirements.txt
     #   flask-swagger
@@ -56,6 +57,7 @@ jinja2==3.1.6
 markupsafe==3.0.3
     # via
     #   -c requirements.txt
+    #   flask
     #   jinja2
     #   werkzeug
 mypy-extensions==1.1.0
@@ -71,9 +73,10 @@ packaging==24.1
     #   -c requirements.txt
     #   black
     #   pytest
+    #   virtualenv
 pathspec==0.12.1
     # via black
-platformdirs==4.3.6
+platformdirs==4.14.9
     # via
     #   -c requirements.txt
     #   black
@@ -88,6 +91,8 @@ pytest==7.4.2
     # via -r requirements-dev.in
 python-box==7.1.1
     # via -r requirements-dev.in
+python-discovery==1.9.4
+    # via virtualenv
 pyyaml==6.0.1
     # via
     #   flask-swagger
@@ -101,18 +106,20 @@ responses==0.23.3
     # via -r requirements-dev.in
 types-pyyaml==6.0.12.20250516
     # via responses
-typing-extensions==4.12.2
+typing-extensions==4.16.0
     # via
     #   -c requirements.txt
     #   pyright
-urllib3==2.7.0
+urllib3==2.8.1
     # via
     #   -c requirements.txt
     #   requests
     #   responses
-virtualenv==20.36.1
-    # via pre-commit
-werkzeug==3.1.6
+virtualenv==21.14.5
+    # via
+    #   -r requirements-dev.in
+    #   pre-commit
+werkzeug==3.1.9
     # via
     #   -c requirements.txt
     #   flask

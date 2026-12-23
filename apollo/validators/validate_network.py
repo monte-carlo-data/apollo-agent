@@ -229,7 +229,7 @@ class ValidateNetwork:
         # Route through the SSRF guard so the troubleshooting endpoint can't
         # be used to reach cloud metadata services or other blocked targets.
         # safe_request applies the default policy tier (RFC1918 allowed for
-        # legitimate VPC troubleshooting; metadata/loopback blocked).
+        # legitimate VPC troubleshooting; metadata/loopback/unspecified blocked).
         try:
             response = safe_request("GET", url, timeout=timeout_in_seconds)
         except HttpClientError as err:

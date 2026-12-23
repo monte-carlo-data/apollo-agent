@@ -9,6 +9,7 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_NAME_RESULT,
 )
 from apollo.agent.logging_utils import LoggingUtils
+from apollo.credentials.schema import get_credentials_schema, validate
 from apollo.integrations.ctp.registry import CtpRegistry
 from apollo.integrations.db.fabric_proxy_client import MsFabricProxyClient
 
@@ -20,7 +21,7 @@ _CLIENT_ID = "my-client-id"
 _CLIENT_SECRET = "my-client-secret"
 _TENANT_ID = "my-tenant-id"
 
-# Flat credentials as the DC sends them — CTP transforms these into _CONNECT_ARGS_DICT.
+# Flat credentials using the `host` alias — CTP transforms these into _CONNECT_ARGS_DICT.
 _FLAT_CREDS = {
     "host": _HOST,
     "database": _DATABASE,
@@ -29,16 +30,39 @@ _FLAT_CREDS = {
     "tenant_id": _TENANT_ID,
 }
 
-# ODBC connect_args dict produced by CTP (used for direct proxy client tests).
+# Self-hosted connect_args in the shape the public docs show.
+_DOCUMENTED_CONNECT_ARGS = {
+    "server": _HOST,
+    "port": str(_PORT),
+    "database": _DATABASE,
+    "tenant_id": _TENANT_ID,
+    "client_id": _CLIENT_ID,
+    "client_secret": _CLIENT_SECRET,
+}
+
+# What the DC's Fabric plugin sends to the agent (server + port, port None when unset).
+_DC_CONNECT_ARGS = {
+    "server": _HOST,
+    "port": None,
+    "database": _DATABASE,
+    "client_id": _CLIENT_ID,
+    "tenant_id": _TENANT_ID,
+    "client_secret": _CLIENT_SECRET,
+}
+
+# ODBC connect_args dict produced by CTP (used for direct proxy client tests). Key order
+# matters only because the expected string below is literal: it follows the field map,
+# where Fabric's Encrypt/TrustServerCertificate override entries the shared base map
+# already declares, and a dict update keeps a key in its original position.
 _CONNECT_ARGS_DICT = {
     "DRIVER": "{ODBC Driver 17 for SQL Server}",
     "SERVER": _SERVER,
     "UID": f"{_CLIENT_ID}@{_TENANT_ID}",
     "PWD": _CLIENT_SECRET,
-    "DATABASE": _DATABASE,
-    "Authentication": "ActiveDirectoryServicePrincipal",
     "Encrypt": "yes",
     "TrustServerCertificate": "no",
+    "DATABASE": _DATABASE,
+    "Authentication": "ActiveDirectoryServicePrincipal",
 }
 
 # ODBC connection string produced by MsFabricProxyClient from _CONNECT_ARGS_DICT.
@@ -47,10 +71,10 @@ _EXPECTED_ODBC_STRING = (
     f"SERVER={_SERVER};"
     f"UID={_CLIENT_ID}@{_TENANT_ID};"
     f"PWD={_CLIENT_SECRET};"
-    f"DATABASE={_DATABASE};"
-    f"Authentication=ActiveDirectoryServicePrincipal;"
     f"Encrypt=yes;"
-    f"TrustServerCertificate=no"
+    f"TrustServerCertificate=no;"
+    f"DATABASE={_DATABASE};"
+    f"Authentication=ActiveDirectoryServicePrincipal"
 )
 
 
@@ -237,12 +261,68 @@ class MsFabricCtpRoundTripTests(TestCase):
         resolved = CtpRegistry.resolve("microsoft-fabric", creds)
         self.assertEqual(f"tcp:{_HOST},1234", resolved["connect_args"]["SERVER"])
 
+    def test_ctp_resolves_documented_server_key(self):
+        """Self-hosted credentials use `server`, as the docs show."""
+        creds = {"connect_args": {**_DOCUMENTED_CONNECT_ARGS, "port": "1434"}}
+        resolved = CtpRegistry.resolve("microsoft-fabric", creds)
+        self.assertEqual(f"tcp:{_HOST},1434", resolved["connect_args"]["SERVER"])
+
+    def test_ctp_resolves_dc_payload_with_none_port(self):
+        resolved = CtpRegistry.resolve(
+            "microsoft-fabric", {"connect_args": {**_DC_CONNECT_ARGS}}
+        )
+        self.assertEqual(_SERVER, resolved["connect_args"]["SERVER"])
+
+    def test_ctp_empty_server_falls_back_to_host(self):
+        creds = {**_FLAT_CREDS, "server": ""}
+        resolved = CtpRegistry.resolve("microsoft-fabric", creds)
+        self.assertEqual(_SERVER, resolved["connect_args"]["SERVER"])
+
+    def test_ctp_prefers_server_over_host(self):
+        creds = {**_FLAT_CREDS, "server": _HOST, "host": "other.example.com"}
+        resolved = CtpRegistry.resolve("microsoft-fabric", creds)
+        self.assertEqual(_SERVER, resolved["connect_args"]["SERVER"])
+
     def test_ctp_resolves_db_name_alias(self):
         """db_name is accepted as an alias for database."""
         creds = {**_FLAT_CREDS, "db_name": _DATABASE}
         creds.pop("database")
         resolved = CtpRegistry.resolve("microsoft-fabric", creds)
         self.assertEqual(_DATABASE, resolved["connect_args"]["DATABASE"])
+
+
+class MsFabricCredentialsSchemaTests(TestCase):
+    def _errors(self, connect_args: dict) -> dict:
+        schema = get_credentials_schema("microsoft-fabric")
+        return validate(schema, {"connect_args": connect_args})
+
+    def test_documented_server_key_is_valid(self):
+        self.assertEqual({}, self._errors(_DOCUMENTED_CONNECT_ARGS))
+
+    def test_host_key_is_valid(self):
+        connect_args = {**_DOCUMENTED_CONNECT_ARGS, "host": _HOST}
+        connect_args.pop("server")
+        self.assertEqual({}, self._errors(connect_args))
+
+    def test_both_keys_are_valid(self):
+        connect_args = {**_DOCUMENTED_CONNECT_ARGS, "host": _HOST}
+        self.assertEqual({}, self._errors(connect_args))
+
+    def test_missing_server_and_host_is_rejected(self):
+        connect_args = {**_DOCUMENTED_CONNECT_ARGS}
+        connect_args.pop("server")
+        errors = self._errors(connect_args)
+        self.assertNotEqual({}, errors)
+        # anyof nests errors per branch; the customer must still see `server` named.
+        self.assertIn("'server': ['required field']", str(errors))
+
+    def test_empty_server_with_host_is_rejected(self):
+        connect_args = {**_DOCUMENTED_CONNECT_ARGS, "server": "", "host": _HOST}
+        self.assertNotEqual({}, self._errors(connect_args))
+
+    def test_null_server_with_host_is_rejected(self):
+        connect_args = {**_DOCUMENTED_CONNECT_ARGS, "server": None, "host": _HOST}
+        self.assertNotEqual({}, self._errors(connect_args))
 
 
 class MsFabricDatetimeoffsetTests(TestCase):

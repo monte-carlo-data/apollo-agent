@@ -1,0 +1,3 @@
+# Integration `postgres` (connection types: postgres, redshift). Extra: mcd-agent[postgres].
+
+psycopg2-binary==2.9.12  # latest 2.9.x; bumped from 2.9.9 which had no Python 3.13 (cp313) wheels
