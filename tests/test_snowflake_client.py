@@ -429,6 +429,82 @@ class SnowflakeClientTests(TestCase):
         self.assertNotIn("tok-123", result["error"])
         self.assertIn("***", result["error"])
 
+    @patch("apollo.integrations.snowflake.snowflake_proxy_client.requests.request")
+    @patch("snowflake.connector.connect")
+    def test_rest_request_replaces_underscores_in_hostname_only(
+        self, mock_connect, mock_request
+    ):
+        mock_connect.return_value = self._mock_connection
+        self._mock_connection.rest.token = "tok-123"
+        self._mock_connection.rest.server_url = (
+            "https://org-my_dev_acct.snowflakecomputing.com:443"
+        )
+        mock_request.return_value = Mock(status_code=200, text="{}")
+
+        response = self._agent.execute_operation(
+            "snowflake",
+            "run_rest_request",
+            {
+                "trace_id": "t1",
+                "skip_cache": True,
+                "commands": [
+                    {
+                        "method": "execute_rest_request",
+                        "kwargs": {
+                            "method": "GET",
+                            "path": "/api/v2/databases/MY_DB?show_limit=1",
+                        },
+                    }
+                ],
+            },
+            {"connect_args": _SF_CREDENTIALS},
+        )
+        self.assertEqual(
+            response.result.get(ATTRIBUTE_NAME_RESULT),
+            {"status_code": 200, "response": {}},
+        )
+        self.assertEqual(
+            mock_request.call_args.args[1],
+            "https://org-my-dev-acct.snowflakecomputing.com:443"
+            "/api/v2/databases/MY_DB?show_limit=1",
+        )
+
+    @patch("apollo.integrations.snowflake.snowflake_proxy_client.requests.request")
+    @patch("snowflake.connector.connect")
+    def test_rest_request_delete_with_empty_reply(self, mock_connect, mock_request):
+        mock_connect.return_value = self._mock_connection
+        self._mock_connection.rest.token = "tok-123"
+        self._mock_connection.rest.server_url = (
+            "https://acct.snowflakecomputing.com:443"
+        )
+        mock_request.return_value = Mock(status_code=200, text="")
+        path = "/api/v2/lineage/external-lineage?sourceName=DB.SCHEMA.T&targetName=d1"
+
+        response = self._agent.execute_operation(
+            "snowflake",
+            "run_rest_request",
+            {
+                "trace_id": "t1",
+                "skip_cache": True,
+                "commands": [
+                    {
+                        "method": "execute_rest_request",
+                        "kwargs": {"method": "DELETE", "path": path},
+                    }
+                ],
+            },
+            {"connect_args": _SF_CREDENTIALS},
+        )
+        self.assertEqual(
+            response.result.get(ATTRIBUTE_NAME_RESULT),
+            {"status_code": 200, "response": ""},
+        )
+        args, kwargs = mock_request.call_args
+        self.assertEqual(
+            args, ("DELETE", f"https://acct.snowflakecomputing.com:443{path}")
+        )
+        self.assertIsNone(kwargs["json"])
+
     @patch("snowflake.connector.connect")
     def test_rest_request_token_none_errors(self, mock_connect):
         mock_connect.return_value = self._mock_connection
