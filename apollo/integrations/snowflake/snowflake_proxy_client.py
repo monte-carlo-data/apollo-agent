@@ -143,9 +143,13 @@ class SnowflakeProxyClient(BaseDbProxyClient):
                 "connection may use an auth mode without a session token"
             )
 
+        # Account names may contain underscores, but TLS hostname verification
+        # rejects them. Snowflake serves the same account with hyphens instead.
+        # server_url is only scheme, host and port, so nothing else changes.
+        base_url = server_url.replace("_", "-")
         response = requests.request(
             method,
-            f"{server_url}{path}",
+            f"{base_url}{path}",
             json=body,
             headers={"Authorization": f'Snowflake Token="{token}"'},
             timeout=timeout,
