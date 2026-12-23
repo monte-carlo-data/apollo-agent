@@ -534,6 +534,22 @@ RUN dnf remove -y jq || true
 
 RUN dnf clean all && rm -rf /var/cache/yum
 
+# Offer the hybrid post-quantum group X25519MLKEM768 first, keeping the AL2023 DEFAULT policy's
+# classical groups as fallback: the policy's OpenSSL back-end (a symlink) becomes a copy with only
+# its Groups line changed. An unexpected Groups line fails the build. The opt-in TLS 1.0 policy
+# (resources/lambda/openssl) has its own Groups line.
+RUN backend=/etc/crypto-policies/back-ends/opensslcnf.config; \
+    if [ "$(grep -c '^Groups = ' "$backend")" != 1 ]; then groups=unexpected; \
+    elif grep -q '^Groups = \*X25519MLKEM768:' "$backend"; then groups=done; \
+    elif grep -q '^Groups = \*X25519:' "$backend"; then groups=classical; \
+    else groups=unexpected; fi; \
+    if [ "$groups" = unexpected ]; then \
+        echo "ERROR: unexpected Groups line in $backend" >&2; cat "$backend" >&2; exit 1; fi; \
+    if [ "$groups" = classical ]; then \
+        sed 's/^Groups = /Groups = *X25519MLKEM768:/' "$backend" > "$backend.pq" \
+        && mv -f "$backend.pq" "$backend" \
+        && grep -q '^Groups = \*X25519MLKEM768:\*X25519:' "$backend"; fi
+
 COPY --chown=mcdagent:mcdagent apollo "${LAMBDA_TASK_ROOT}/apollo"
 COPY --chown=mcdagent:mcdagent resources/lambda/openssl ${LAMBDA_TASK_ROOT}
 # Custom build marker and selection, see the base stage, and the cloud marker (aws).
