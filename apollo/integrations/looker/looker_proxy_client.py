@@ -48,13 +48,14 @@ class LookerProxyClient(BaseProxyClient):
         """
         Perform login using the connection to Looker, this is used only by validators, there's no need to call
         `login` before other operations like `all_dashboards`.
+        Uses the SDK session login, which reads client_id/client_secret from the ini file and sends them in the
+        request body. The generated `Looker40SDK.login()` sends them as URL query parameters, which Looker 26.24+
+        rejects with a 404.
+        The session login returns the bearer token header, it's discarded because this method's result is sent
+        back to the caller.
         """
-        self._client.login(
-            client_id=self._client_id,
-            client_secret=self._client_secret,
-            transport_options=(
-                TransportOptions(**transport_options) if transport_options else None
-            ),
+        self._client.auth.authenticate(
+            TransportOptions(**transport_options) if transport_options else {}
         )
 
     @property
