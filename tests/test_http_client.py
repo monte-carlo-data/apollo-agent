@@ -75,7 +75,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.__bool__(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -228,7 +229,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.__bool__(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -269,7 +271,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.__bool__(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -300,7 +303,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.__bool__(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -788,6 +792,84 @@ class TestHttpClient(TestCase):
         client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
         with self.assertRaises(HttpClientError):
             client.do_request(url="https://test.com/path", http_method="POST")
+
+    @patch("requests.request")
+    def test_do_request_whitespace_only_body_json_returns_none(self, mock_request):
+        # A whitespace-only body has nothing to decode either: it counts as
+        # empty instead of raising a JSON decode error.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 200
+        mock_response.content = b"\n"
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        self.assertIsNone(
+            client.do_request(url="https://test.com/path", http_method="POST")
+        )
+        mock_response.json.assert_not_called()
+
+    @patch("requests.request")
+    def test_do_request_response_headers_deny_list(self, mock_request):
+        # Credential-bearing headers (Set-Cookie, Authorization,
+        # WWW-Authenticate) are never returned, even when requested by name.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict(
+            {
+                "Location": "https://test.com/x",
+                "Set-Cookie": "session=secret",
+                "Authorization": "Bearer secret",
+                "WWW-Authenticate": "Basic realm=secret",
+            }
+        )
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://test.com/path",
+            http_method="GET",
+            response_headers=["Location", "set-cookie", "Authorization"],
+        )
+
+        self.assertEqual(
+            {
+                "body": {"ok": True},
+                "headers": {"Location": "https://test.com/x"},
+            },
+            result,
+        )
+
+    @patch("requests.request")
+    def test_do_request_empty_body_over_agent_is_empty_dict(self, mock_request):
+        # Over the agent, an empty successful body reaches the caller as {} in
+        # every format: AgentResponse wraps a falsy result (None or "") in {}.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 204
+        mock_response.content = b""
+        mock_response.text = ""
+
+        operation = deepcopy(_HTTP_OPERATION)
+        response = self._agent.execute_operation(
+            "http",
+            "do_request",
+            operation,
+            _HTTP_CREDENTIALS,
+        )
+        self.assertTrue(ATTRIBUTE_NAME_RESULT in response.result)
+        self.assertEqual({}, response.result.get(ATTRIBUTE_NAME_RESULT))
+
+        operation = deepcopy(_HTTP_OPERATION)
+        operation["commands"][0]["kwargs"]["response_format"] = "text"
+        response = self._agent.execute_operation(
+            "http",
+            "do_request",
+            operation,
+            _HTTP_CREDENTIALS,
+        )
+        self.assertTrue(ATTRIBUTE_NAME_RESULT in response.result)
+        self.assertEqual({}, response.result.get(ATTRIBUTE_NAME_RESULT))
 
 
 class TestHttpClientSsrfGuard(TestCase):

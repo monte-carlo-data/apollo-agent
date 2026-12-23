@@ -99,7 +99,7 @@ class InformaticaProxyClient(BaseProxyClient):
         :param params: Optional query string parameters
         :param retry_status_code_ranges: Optional status code ranges that trigger retry
         :param data: Optional raw data for the request body
-        :return: JSON response (dict or list) or empty dict for empty responses
+        :return: JSON response (dict or list), or None for a successful response with an empty body
         """
         if not path.startswith("/"):
             path = f"/{path}"

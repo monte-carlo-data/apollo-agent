@@ -35,6 +35,13 @@ _HTTP_REDACTED_ATTRIBUTES = [
     "params",
 ]
 
+# Response headers never returned via response_headers: naming one would let a
+# remote operation pull session or credential material out of the agent's
+# environment.
+_RESTRICTED_RESPONSE_HEADERS = frozenset(
+    {"authorization", "set-cookie", "www-authenticate"}
+)
+
 _RRI = dict(
     tries=2,
     delay=2,
@@ -182,11 +189,14 @@ class HttpProxyClient(BaseProxyClient):
             the body. When set, the return value is a dict ``{"body": <parsed body>,
             "headers": {<name>: <value>}}`` where ``headers`` holds only the requested
             names, looked up case-insensitively (keys keep the caller's casing; a name
-            the server did not send is absent).
+            the server did not send is absent). A small set of credential-bearing
+            headers (Authorization, Set-Cookie, WWW-Authenticate) is never returned.
         :return: the JSON-decoded response (response_format="json") or the raw body string
             (response_format="text"); a successful response with an empty body (e.g. 202/204)
             yields ``None`` (json) / ``""`` (text). With ``response_headers`` set, that body
-            is wrapped in the dict described above.
+            is wrapped in the dict described above. Note: over the agent, an empty body
+            without ``response_headers`` reaches the caller as ``{}`` (the agent wraps
+            falsy operation results).
         """
 
         request_args = {}
@@ -242,8 +252,8 @@ class HttpProxyClient(BaseProxyClient):
         elif response_format == "json":
             # An empty successful body (e.g. 202/204) has nothing to decode: the
             # body is None, not a JSON decode error raised after the request
-            # already reached the server.
-            body = response.json() if response.content else None
+            # already reached the server. Whitespace-only bodies count as empty.
+            body = response.json() if response.content.strip() else None
         else:
             raise ValueError(
                 f"Unsupported response_format '{response_format}'; expected 'json' or 'text'"
@@ -252,13 +262,11 @@ class HttpProxyClient(BaseProxyClient):
             return body
         return {
             "body": body,
-            # requests' CaseInsensitiveDict makes the lookup case-insensitive;
-            # keys keep the caller's casing, a header the server did not send
-            # is absent.
             "headers": {
                 name: value
                 for name in response_headers
-                if (value := response.headers.get(name)) is not None
+                if name.lower() not in _RESTRICTED_RESPONSE_HEADERS
+                and (value := response.headers.get(name)) is not None
             },
         }
 
@@ -633,6 +641,8 @@ class HttpProxyClient(BaseProxyClient):
         `retry_status_code_args` defaults to 429 and 5xx errors
         `retry_args` defaults to: tries=2, delay=2, backoff=2, max_delay=10
         `data` (raw request body) and `response_format` ("json"|"text") are forwarded to `do_request`.
+        `response_headers` is not forwarded: retry callers get the bare body and the
+        empty-body None/"" behavior only.
         """
 
         retry_status_code_ranges = (
