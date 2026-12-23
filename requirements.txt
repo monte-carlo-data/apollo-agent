@@ -4,7 +4,7 @@
 #
 #    pip-compile --no-index --output-file=requirements.txt --strip-extras requirements.in
 #
-agent-base @ git+https://github.com/monte-carlo-data/agent-base.git@v0.0.7
+agent-base @ git+https://github.com/monte-carlo-data/agent-base.git@v0.0.8
     # via -r requirements/core.in
 annotated-types==0.8.0
     # via pydantic
