@@ -45,6 +45,11 @@ Rules, checked by `tests/test_requirements.py`:
 To change a version, edit the file that lists the package and recompile `requirements.txt` as
 the [README](../README.md#1-updating-vulnerable-dependencies) describes.
 
+boto3 comes from agent-base, which since v0.0.8 asks only for `boto3>=1.35.87`. Only the lock
+pins boto3, botocore and s3transfer, and an install without the lock gets the newest boto3.
+`tests/test_requirements.py` fails if the lock moves boto3 or botocore past 1.35, until that
+upgrade is made on purpose (YET-4263).
+
 ## Package extras
 
 `setup.py` reads the same files:
