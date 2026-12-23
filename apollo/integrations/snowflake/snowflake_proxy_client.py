@@ -1,5 +1,6 @@
 import json
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 import snowflake.connector
@@ -11,6 +12,7 @@ from apollo.integrations.db.base_db_proxy_client import BaseDbProxyClient
 from apollo.integrations.http.relative_path import validate_relative_rest_path
 
 _ATTR_CONNECT_ARGS = "connect_args"
+_SNOWFLAKE_DOMAINS = (".snowflakecomputing.com", ".snowflakecomputing.cn")
 
 # Just under the orchestrator's 14.5-minute operation timeout.
 DEFAULT_QUERY_TIMEOUT_SECONDS = 14 * 60
@@ -143,9 +145,16 @@ class SnowflakeProxyClient(BaseDbProxyClient):
                 "connection may use an auth mode without a session token"
             )
 
+        # Account names may contain underscores, but TLS hostname verification
+        # rejects them. Snowflake serves the same account with hyphens instead.
+        # Other hosts (a proxy or custom domain) have no such alias. server_url is
+        # only scheme, host and port, so nothing else changes.
+        base_url = server_url
+        if (urlsplit(server_url).hostname or "").endswith(_SNOWFLAKE_DOMAINS):
+            base_url = server_url.replace("_", "-")
         response = requests.request(
             method,
-            f"{server_url}{path}",
+            f"{base_url}{path}",
             json=body,
             headers={"Authorization": f'Snowflake Token="{token}"'},
             timeout=timeout,
