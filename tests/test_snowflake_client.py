@@ -471,6 +471,51 @@ class SnowflakeClientTests(TestCase):
 
     @patch("apollo.integrations.snowflake.snowflake_proxy_client.requests.request")
     @patch("snowflake.connector.connect")
+    def test_rest_request_rewrites_only_snowflake_hostnames(
+        self, mock_connect, mock_request
+    ):
+        mock_connect.return_value = self._mock_connection
+        self._mock_connection.rest.token = "tok-123"
+        mock_request.return_value = Mock(status_code=200, text="{}")
+        for server_url, expected in (
+            (
+                "https://ORG-MY_ACCT.snowflakecomputing.com:443",
+                "https://ORG-MY-ACCT.snowflakecomputing.com:443",
+            ),
+            (
+                "https://my_acct.snowflakecomputing.cn:443",
+                "https://my-acct.snowflakecomputing.cn:443",
+            ),
+            (
+                "https://my_proxy.example.com:443",
+                "https://my_proxy.example.com:443",
+            ),
+            (
+                "https://my_acct.snowflakecomputing.com.example.com:443",
+                "https://my_acct.snowflakecomputing.com.example.com:443",
+            ),
+        ):
+            with self.subTest(server_url=server_url):
+                self._mock_connection.rest.server_url = server_url
+                self._agent.execute_operation(
+                    "snowflake",
+                    "run_rest_request",
+                    {
+                        "trace_id": "t1",
+                        "skip_cache": True,
+                        "commands": [
+                            {
+                                "method": "execute_rest_request",
+                                "kwargs": {"method": "GET", "path": "/api/v2/x"},
+                            }
+                        ],
+                    },
+                    {"connect_args": _SF_CREDENTIALS},
+                )
+                self.assertEqual(mock_request.call_args.args[1], f"{expected}/api/v2/x")
+
+    @patch("apollo.integrations.snowflake.snowflake_proxy_client.requests.request")
+    @patch("snowflake.connector.connect")
     def test_rest_request_delete_with_empty_reply(self, mock_connect, mock_request):
         mock_connect.return_value = self._mock_connection
         self._mock_connection.rest.token = "tok-123"
