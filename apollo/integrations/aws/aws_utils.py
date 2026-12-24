@@ -24,24 +24,26 @@ class AwsSession(DataClassJsonMixin):
     session_token: str
 
 
-def create_botocore_session() -> botocore.session.Session:
+def create_botocore_session(**defaults: str) -> botocore.session.Session:
     """
     A botocore session with the agent's STS endpoint default. Build every session that uses
     the agent's own credentials on it: boto3 may call STS itself to get them (for example
-    from a web identity token on EKS). `AWS_STS_REGIONAL_ENDPOINTS` and the shared config's
-    `sts_regional_endpoints` still win over the default.
+    from a web identity token on EKS).
+    :param defaults: more botocore settings to change the default of, by their name in the
+    shared AWS config. Only the default changes: the customer's environment variable (such as
+    `AWS_STS_REGIONAL_ENDPOINTS`) or shared config still wins.
     """
-    name = "sts_regional_endpoints"
-    return botocore.session.Session(
-        session_vars={
-            name: (
-                name,
-                "AWS_STS_REGIONAL_ENDPOINTS",
-                _DEFAULT_STS_REGIONAL_ENDPOINTS,
-                None,
-            )
-        }
-    )
+    defaults = {
+        "sts_regional_endpoints": _DEFAULT_STS_REGIONAL_ENDPOINTS,
+        **defaults,
+    }
+    session_vars = {}
+    for name, default in defaults.items():
+        config_name, env_var, _, conversion = (
+            botocore.session.Session.SESSION_VARIABLES[name]
+        )
+        session_vars[name] = (config_name, env_var, default, conversion)
+    return botocore.session.Session(session_vars=session_vars)
 
 
 @lru_cache(maxsize=1)
@@ -109,7 +111,8 @@ def get_sts_client(region_name: Optional[str] = None, config: Optional[Config] =
 def get_boto_config(connect_timeout: int, max_attempts: int = 3) -> Config:
     """
     Returns a boto3 client configuration with the specified connection timeout and up to
-    `max_attempts` retries in standard mode.
+    `max_attempts` retries after the first attempt, in standard mode (botocore counts the
+    first attempt in `total_max_attempts` and `AWS_MAX_ATTEMPTS`, not in `max_attempts`).
     By default, connect_timeout is 60 seconds and boto3 makes 3 attempts, so it takes around
     3 minutes to fail if connectivity is not allowed (for example Lambda function configured
     with no external network access and no VPC endpoints).

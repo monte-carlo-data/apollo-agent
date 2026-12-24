@@ -1,5 +1,5 @@
 import os
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Optional
 
 import boto3
@@ -12,19 +12,32 @@ from apollo.common.agent.env_vars import (
     STORAGE_SECRET_KEY_ENV_VAR,
 )
 from apollo.common.agent.models import AgentConfigurationError
-from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
+from apollo.integrations.aws.aws_utils import create_botocore_session
+from apollo.integrations.s3.s3_base_reader_writer import (
+    S3BaseReaderWriter,
+    convert_s3_errors,
+)
 
 # Read the key from a file instead of the env var, e.g. a mounted Kubernetes Secret.
 STORAGE_ACCESS_KEY_FILE_ENV_VAR = f"{STORAGE_ACCESS_KEY_ENV_VAR}_FILE"
 STORAGE_SECRET_KEY_FILE_ENV_VAR = f"{STORAGE_SECRET_KEY_ENV_VAR}_FILE"
 
-# boto3 1.36+ adds a CRC32 to every upload by default, over HTTPS as an aws-chunked trailer,
-# and asks for a checksum on every read. Some S3-compatible storage rejects those requests, so
-# send checksums only where the API requires one. The SigV4 signature still covers the body.
-_CHECKSUM_CONFIG = Config(
-    request_checksum_calculation="when_required",
-    response_checksum_validation="when_required",
-)
+
+@lru_cache(maxsize=1)
+def _aws_session() -> boto3.Session:
+    """
+    boto3 1.36+ adds a CRC32 to every upload by default, over HTTPS as an aws-chunked trailer,
+    and asks for a checksum on every read. Some S3-compatible storage rejects those requests,
+    so by default send checksums only where the API requires one. The SigV4 signature still
+    covers the body. `AWS_REQUEST_CHECKSUM_CALCULATION` and `AWS_RESPONSE_CHECKSUM_VALIDATION`
+    (or the shared AWS config) win over this default.
+    """
+    return boto3.Session(
+        botocore_session=create_botocore_session(
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        )
+    )
 
 
 class S3CompatibleReaderWriter(S3BaseReaderWriter):
@@ -67,12 +80,11 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         Creates a new S3-compatible client configured with the custom endpoint URL
         and the storage keys.
         """
-        return boto3.client(
+        return _aws_session().client(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
-            config=_CHECKSUM_CONFIG,
         )
 
     @cached_property
@@ -81,8 +93,8 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         Creates a new S3-compatible client initialized with the custom endpoint URL,
         required for pre-signed urls. S3-compatible storage uses the same endpoint for all operations.
         """
-        config = _CHECKSUM_CONFIG.merge(Config(signature_version="s3v4"))
-        return boto3.client(
+        config = Config(signature_version="s3v4")
+        return _aws_session().client(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
@@ -96,13 +108,37 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         Creates a new S3-compatible resource configured with the custom endpoint URL
         and the storage keys.
         """
-        return boto3.resource(
+        return _aws_session().resource(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
-            config=_CHECKSUM_CONFIG,
         )
+
+    @convert_s3_errors
+    def download_file(self, key: str, download_path: str) -> None:
+        if self._is_empty(key):
+            _write_empty_file(download_path)
+        else:
+            super().download_file(key, download_path)
+
+    @convert_s3_errors
+    def managed_download(self, key: str, download_path: str):
+        if self._is_empty(key):
+            _write_empty_file(download_path)
+        else:
+            super().managed_download(key, download_path)
+
+    def _is_empty(self, key: str) -> bool:
+        """
+        Without response checksum validation, s3transfer starts every download with a ranged
+        GET. A range on an empty object is a 416, which s3transfer accepts only with AWS's own
+        error code (`InvalidRange`), so empty objects must not get that far.
+        """
+        response = self.s3_client.head_object(
+            Bucket=self._bucket_name, Key=self._apply_prefix(key)
+        )
+        return response["ContentLength"] == 0
 
     def is_bucket_private(self) -> bool:
         """
@@ -116,13 +152,18 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         with a different connect_timeout and max_attempts when testing connectivity to
         S3-compatible storage endpoints.
         """
-        return boto3.client(
+        return _aws_session().client(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
-            config=_CHECKSUM_CONFIG.merge(config),
+            config=config,
         )
+
+
+def _write_empty_file(path: str) -> None:
+    with open(path, "wb"):
+        pass
 
 
 def _read_key(name: str, env_var: str, file_env_var: str) -> str:

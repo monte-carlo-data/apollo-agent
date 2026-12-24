@@ -51,8 +51,9 @@ botocore and s3transfer, and an install without the lock gets the newest boto3.
 without a distrusted root in its vendored CA bundle. The three move together: pass
 `--upgrade-package` for each of boto3, botocore and s3transfer. The agent sets two boto3 defaults
 itself, so check them when boto3 moves: the S3 checksums of S3-compatible storage
-([README](../README.md#s3-compatible-storage-and-checksums)) and the STS endpoint
-(`create_botocore_session` in `apollo/integrations/aws/aws_utils.py`).
+([README](../README.md#s3-compatible-storage-and-checksums)) and the
+[STS endpoint](../README.md#sts-endpoint). Both go through `create_botocore_session` in
+`apollo/integrations/aws/aws_utils.py`.
 
 ## Package extras
 
