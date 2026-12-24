@@ -1,6 +1,6 @@
 import os
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 from apollo.integrations.aws.base_aws_proxy_client import AwsSession, BaseAwsProxyClient
 from apollo.integrations.aws.asm_proxy_client import SecretsManagerProxyClient
@@ -35,7 +35,7 @@ class TestBaseAwsProxyClientCredentialRouting(TestCase):
 
         GlueProxyClient(None)
 
-        mock_session.assert_called_once_with(region_name=None)
+        mock_session.assert_called_once_with(botocore_session=ANY, region_name=None)
 
     @patch("apollo.integrations.aws.base_aws_proxy_client.boto3.Session")
     @patch.object(BaseAwsProxyClient, "_assume_role")

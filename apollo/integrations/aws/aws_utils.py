@@ -1,5 +1,6 @@
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Dict, Optional
 
 import boto3
@@ -9,12 +10,47 @@ from dataclasses_json import DataClassJsonMixin
 
 from apollo.agent.utils import AgentUtils
 
+# Which STS endpoint the agent calls when neither the caller nor the customer chooses one.
+# "legacy" (botocore's default before 1.40) is the global sts.amazonaws.com for the older
+# regions; customers' egress rules may allow only that host. botocore's own default is now
+# "regional".
+_DEFAULT_STS_REGIONAL_ENDPOINTS = "legacy"
+
 
 @dataclass
 class AwsSession(DataClassJsonMixin):
     access_key_id: str
     secret_key: str
     session_token: str
+
+
+def create_botocore_session() -> botocore.session.Session:
+    """
+    A botocore session with the agent's STS endpoint default. Build every session that uses
+    the agent's own credentials on it: boto3 may call STS itself to get them (for example
+    from a web identity token on EKS). `AWS_STS_REGIONAL_ENDPOINTS` and the shared config's
+    `sts_regional_endpoints` still win over the default.
+    """
+    name = "sts_regional_endpoints"
+    return botocore.session.Session(
+        session_vars={
+            name: (
+                name,
+                "AWS_STS_REGIONAL_ENDPOINTS",
+                _DEFAULT_STS_REGIONAL_ENDPOINTS,
+                None,
+            )
+        }
+    )
+
+
+@lru_cache(maxsize=1)
+def default_aws_session() -> boto3.Session:
+    """
+    The agent's counterpart of boto3's default session, which `boto3.client` uses: shared, so
+    the agent's own credentials are resolved once, with the agent's STS endpoint default.
+    """
+    return boto3.Session(botocore_session=create_botocore_session())
 
 
 def assume_role(
@@ -31,7 +67,7 @@ def assume_role(
     :param config: botocore config for the STS client (e.g. timeouts), the boto3
     defaults if not set.
     :param region_name: call the regional STS endpoint of this region instead of the
-    global one (see `get_sts_client`).
+    default one (see `get_sts_client`).
     """
     params: Dict[str, Any] = {
         "RoleArn": role_arn,
@@ -55,13 +91,14 @@ def get_sts_client(region_name: Optional[str] = None, config: Optional[Config] =
     """
     Returns an STS client. With `region_name`, the client calls the regional endpoint
     (`sts.<region>.amazonaws.com`, or the partition's equivalent), which a VPC interface
-    endpoint with private DNS resolves privately. botocore's default ("legacy") resolves
-    STS to the global `sts.amazonaws.com` for most regions even when a region is set, and
-    that endpoint is unreachable from a network with no internet egress (PrivateLink).
-    Without `region_name` the boto3 default client is returned, unchanged.
+    endpoint with private DNS resolves privately.
+    Without `region_name` the client keeps the agent's default, "legacy": the global
+    `sts.amazonaws.com` for most regions even when the environment sets a region, which is
+    unreachable from a network with no internet egress (PrivateLink). The customer can choose
+    the regional endpoint with `AWS_STS_REGIONAL_ENDPOINTS=regional`.
     """
     if not region_name:
-        return boto3.client("sts", config=config)
+        return default_aws_session().client("sts", config=config)
     botocore_session = botocore.session.get_session()
     botocore_session.set_config_variable("sts_regional_endpoints", "regional")
     return boto3.Session(
@@ -71,10 +108,10 @@ def get_sts_client(region_name: Optional[str] = None, config: Optional[Config] =
 
 def get_boto_config(connect_timeout: int, max_attempts: int = 3) -> Config:
     """
-    Returns a boto3 client configuration with the specified connection timeout and a single
-    retry in standard mode.
-    By default, connect_timeout is 60 seconds and legacy retry mode uses 4 attempts, so it takes
-    around 5 minutes to fail if connectivity is not allowed (for example Lambda function configured
+    Returns a boto3 client configuration with the specified connection timeout and up to
+    `max_attempts` retries in standard mode.
+    By default, connect_timeout is 60 seconds and boto3 makes 3 attempts, so it takes around
+    3 minutes to fail if connectivity is not allowed (for example Lambda function configured
     with no external network access and no VPC endpoints).
     """
     return Config(

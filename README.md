@@ -106,6 +106,16 @@ with the following body:
 }
 ```
 
+#### S3-compatible storage and checksums
+With `MCD_STORAGE=S3_COMPATIBLE` (MinIO, Ceph and others) the agent sets boto3's `request_checksum_calculation`
+and `response_checksum_validation` to `when_required`. By default boto3 1.36 and later adds a CRC32 to every upload,
+over HTTPS as an `aws-chunked` trailer, and some S3-compatible storage rejects those requests.
+
+The trade-off: the storage gets no separate checksum to verify, and downloads are not checked against one. The request
+signature still covers the uploaded content. Uploads carry no `Content-MD5` either, so storage that insists on a
+checksum header (for example for Object Lock) can refuse them. The `AWS_REQUEST_CHECKSUM_CALCULATION` and
+`AWS_RESPONSE_CHECKSUM_VALIDATION` environment variables don't change this. `MCD_STORAGE=S3` keeps boto3's defaults.
+
 ## Adding new integrations
 You can use `BqProxyClient` as a reference, basically you just need to:
 - Create a new class extending `BaseProxyClient` that:
