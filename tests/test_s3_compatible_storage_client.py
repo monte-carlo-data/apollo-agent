@@ -3,7 +3,7 @@ import io
 import os
 import tempfile
 from unittest import TestCase
-from unittest.mock import patch, ANY
+from unittest.mock import patch, ANY, Mock
 from urllib.parse import urlparse
 
 from botocore.awsrequest import AWSResponse, HeadersDict
@@ -567,6 +567,16 @@ class S3CompatibleRequestsTests(_S3RequestsTestCase):
                             self._download(method, content),
                         )
 
+    def test_empty_download_uses_the_prefix(self):
+        store = _FakeStore({"mcd/key": b""})
+        with patch.object(
+            self, "reader_class", lambda: S3CompatibleReaderWriter("mcd")
+        ):
+            for method in _DOWNLOAD_METHODS:
+                with self.subTest(method):
+                    self._run(lambda rw: getattr(rw, method)("key", self._path), store)
+                    self.assertEqual(0, os.path.getsize(self._path))
+
     def test_empty_download_replaces_an_existing_file(self):
         with open(self._path, "wb") as f:
             f.write(b"old content")
@@ -612,6 +622,20 @@ class S3RequestsTests(_S3RequestsTestCase):
                     ],
                     self._download(method, os.urandom(17 * _MB)),
                 )
+
+    def test_downloads_with_a_botocore_without_checksum_settings(self):
+        # mcd-agent is also installed as a library, where botocore can be older than 1.36
+        client = Mock()
+        client.meta.config = Mock(spec=["connect_timeout"])
+        rw = S3ReaderWriter()
+        with patch.object(S3ReaderWriter, "s3_client", client), patch.object(
+            S3ReaderWriter, "s3_resource", Mock(meta=Mock(client=client))
+        ):
+            rw.download_file("key", self._path)
+            rw.managed_download("key", self._path)
+        client.head_object.assert_not_called()
+        client.download_file.assert_called_once()
+        client.download_fileobj.assert_called_once()
 
     def test_empty_download_without_validation(self):
         with patch.dict(os.environ, {_VALIDATION_CONFIG_ENV: "when_required"}):

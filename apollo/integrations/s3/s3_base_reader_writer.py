@@ -249,7 +249,9 @@ class S3BaseReaderWriter(BaseStorageClient):
         range on an empty object is a 416, which it accepts only with AWS's own error code
         (`InvalidRange`), and other storage may answer with another one.
         """
-        if client.meta.config.response_checksum_validation != "when_required":
+        # botocore < 1.36 (mcd-agent installed as a library) has no such setting
+        validation = getattr(client.meta.config, "response_checksum_validation", None)
+        if validation != "when_required":
             return False
         response = client.head_object(
             Bucket=self._bucket_name, Key=self._apply_prefix(key)
