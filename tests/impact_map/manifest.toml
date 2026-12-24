@@ -2,6 +2,7 @@
 # scripts/impact_map_manifest.toml.
 packaging_paths = ["requirements*.txt", "requirements*.in", "Dockerfile", "resources/*"]
 fail_open_paths = ["Dockerfile", "resources/*"]
+shared_requirements = ["requirements/core.in"]
 
 [targets]
 proxied = []
@@ -13,6 +14,11 @@ azure = ["azure"]
 "requirements.txt" = ["proxied", "cloudrun", "lambda", "azure"]
 "requirements-azure.txt" = ["azure"]
 "requirements-dev.txt" = []
+
+[integration_requirements]
+"requirements/db2.in" = ["db2"]
+"requirements/glue.in" = ["glue"]
+"requirements/mcp.in" = []
 
 [connection_types]
 db2 = ["metadata_collection", "monitors"]

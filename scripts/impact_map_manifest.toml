@@ -28,6 +28,47 @@ fail_open_paths = [
   "scripts/select_requirements.py",
 ]
 
+# Requirements files whose packages every integration depends on. A changed pin that one of these
+# lists, or that such a package pulls in, selects every connection type.
+shared_requirements = ["requirements/core.in"]
+
+# Every other requirements/<name>.in -> the connection types of that integration. A changed pin
+# that one of these lists, or that such a package pulls in, selects them. [] when no connection
+# type uses the file's packages: the MCP client, Azure Data Factory (no REST v2 type), and the
+# GCP and Azure SDKs of the agent's own storage and credentials.
+[integration_requirements]
+"requirements/aws-services.in" = ["athena", "glue", "hive-s3", "s3"]
+"requirements/azure-data-factory.in" = []
+"requirements/bigquery.in" = ["bigquery"]
+"requirements/clickhouse.in" = ["clickhouse"]
+"requirements/cloud-azure.in" = []
+"requirements/cloud-gcp.in" = []
+"requirements/databricks.in" = ["databricks-metastore-sql-warehouse", "databricks-sql-warehouse"]
+"requirements/db2.in" = ["db2"]
+"requirements/dremio.in" = ["dremio"]
+"requirements/fivetran.in" = ["fivetran"]
+"requirements/gcp-dataform.in" = ["gcp-dataform"]
+"requirements/hive.in" = ["hive"]
+"requirements/informatica.in" = ["informatica-v2"]
+"requirements/looker-git.in" = ["looker-git-clone"]
+"requirements/looker.in" = ["looker"]
+"requirements/mcp.in" = []
+"requirements/motherduck.in" = ["motherduck"]
+"requirements/mulesoft.in" = ["mulesoft"]
+"requirements/mysql.in" = ["hive-mysql", "mariadb", "mysql"]
+"requirements/oracle.in" = ["oracle"]
+"requirements/postgres.in" = ["postgres", "redshift"]
+"requirements/power-bi.in" = ["power-bi"]
+"requirements/presto.in" = ["presto"]
+"requirements/salesforce-crm.in" = ["salesforce-crm"]
+"requirements/salesforce-data-cloud.in" = ["salesforce-data-cloud"]
+"requirements/sap-hana.in" = ["sap-hana"]
+"requirements/snowflake.in" = ["snowflake"]
+"requirements/sql-server.in" = ["azure-dedicated-sql-pool", "azure-sql-database", "microsoft-fabric", "sql-server"]
+"requirements/tableau.in" = ["tableau"]
+"requirements/teradata.in" = ["teradata"]
+"requirements/trino.in" = ["starburst-enterprise", "starburst-galaxy"]
+
 # Image target -> platforms its standing test agent runs on. `aws_proxied` is `proxied` with a
 # different CMD and is checked inside the `proxied` image, so it is never listed. `proxied` has
 # no standing test agent.
@@ -173,11 +214,12 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 # Every package named in a requirements*.in file. Keys are PEP 503 names.
 #   scope            direct     - apollo uses it for specific connection types or paths
 #                    runtime    - platform/runtime-wide (web server, framework, agent base);
-#                                 the image checks and each agent's health check cover it
+#                                 a change selects every connection type
 #                    transitive - pinned only to force a version (security, wheels); the
 #                                 mapping comes from the packages that pull it in (`# via`)
 #                    dev        - tests/lint only, never in a shipped image
-#   connection_types REST v2 connection types it serves (on top of what import scanning finds)
+#   connection_types REST v2 connection types it serves (on top of what import scanning and
+#                    [integration_requirements] find)
 #   imports          module names to look for in apollo/ (default: the name with - -> _);
 #                    [] turns scanning off
 #   areas            when THIS package's pin changes, add a manual check per affected
