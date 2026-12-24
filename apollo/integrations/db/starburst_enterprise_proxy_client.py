@@ -110,7 +110,7 @@ class StarburstEnterpriseProxyClient(BaseDbProxyClient):
         :param params: Optional query string parameters
         :param retry_status_code_ranges: Optional status codes that trigger retry
         :param data: Optional raw data for the request body
-        :return: JSON response (dict or list) or empty dict for empty responses
+        :return: JSON response (dict or list), or None for a successful response with an empty body
         """
         url = self._build_url(path)
 
