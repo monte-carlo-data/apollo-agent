@@ -109,7 +109,7 @@ and what it validates:
 | a package in `requirements/core.in`, or one that a core package pulls in (`boto3` through `agent-base`, `certifi` through `requests`) | all |
 | a `runtime` package of one image (`apig-wsgi` in `requirements-lambda.txt`) | all, on that image's platform |
 | a package that only integrations list in their `requirements/<integration>.in` or pull in | those integrations', plus those of the integration modules that import it |
-| a package that only the MCP client or the GCP/Azure SDKs of the agent's own storage and credentials list or pull in (`requirements/mcp.in`, `requirements/cloud-*.in`) | none: no connection type uses it |
+| a package that only the MCP client or the GCP/Azure SDKs of the agent's own storage and credentials list or pull in (`requirements/mcp.in`, `requirements/cloud-*.in`), or only Azure Data Factory (`requirements/azure-data-factory.in`, whose one package, `msal`, is also Power BI's) | none: no connection type uses it |
 | a package that can't be attributed | all (fail-open) |
 
 **Lock-only changes** (a Dependabot bump in `requirements.txt` with no `.in` change) follow the
@@ -121,7 +121,13 @@ What counts is the pins that changed in the lock, because that is what the image
 changed requirement in `requirements/core.in` (or any other `.in`) with an unchanged lock fails
 open, so it selects everything, even when the locked version already meets it. An edit to a
 comment there selects nothing, and neither does moving a package from one `.in` file to another
-at the same version: the images have the same packages as before.
+at the same version: the full images have the same packages as before. (A custom image can
+change when a package moves, because its selection follows the `.in` files; the slim jobs cover
+that.)
+
+**Removing or renaming an integration's `.in` file** is not a fail-open. A package that is gone
+from the lock selects nothing for that integration, which no longer exists. A package that is
+still installed selects whoever needs it in the new lock, like any other.
 
 ### Known limitations
 
@@ -130,9 +136,11 @@ at the same version: the images have the same packages as before.
   connections, a one-line Dockerfile tweak means a full run, and vulnerability fixes touch the
   Dockerfile often. A stage-aware mapping (which stages a Dockerfile hunk is in, and which
   targets build on them) would narrow it; it isn't built yet.
-- The packages of `requirements/cloud-gcp.in` and `requirements/cloud-azure.in` serve every
-  connection on their own cloud's agent, but select none. That is right while Layer 3 runs on AWS
-  only; revisit it when GCP or Azure is wired.
+- Some packages serve every connection on one cloud's agent but select none: those of
+  `requirements/cloud-gcp.in` and `requirements/cloud-azure.in`, and many of those that only
+  `requirements-cloudrun.in` or `requirements-azure.in` brings in (`google-cloud-logging`,
+  `google-cloud-run`, `azure-monitor-opentelemetry` and the OpenTelemetry instrumentations).
+  That is right while Layer 3 runs on AWS only; revisit it when GCP or Azure is wired.
 - Import scanning counts every import, including ones under `if TYPE_CHECKING:`. That can add
   connection types but never drops one.
 

@@ -134,8 +134,19 @@ def test_integration_requirements_match_the_integration_catalog():
         # The catalog has client types; most, but not all, are named like the REST v2 type.
         same_name = set(entry["connection_types"]) & set(MANIFEST.connection_types)
         assert same_name <= set(types), name
-    covered = set().union(*MANIFEST.integration_requirements.values())
-    assert covered == set(MANIFEST.connection_types)
+    # Every type is in exactly one row.
+    rows = [t for types in MANIFEST.integration_requirements.values() for t in types]
+    assert sorted(rows) == sorted(MANIFEST.connection_types)
+
+
+def test_integration_requirements_match_the_packages():
+    # Covers the types the catalog names differently (hive-mysql, looker-git-clone, ...): a
+    # package's own connection types belong to the files that list it. Only hive-s3 is out of
+    # reach of both tests, because aws-services.in lists no package.
+    for name, pin in LOCKS["requirements.txt"].items():
+        own = MANIFEST.packages.get(name, {}).get("connection_types", [])
+        listed = (MANIFEST.integration_requirements.get(s, []) for s in pin.sources)
+        assert set(own) <= set().union(*listed), name
 
 
 # ----------------------------------------------- selection on the repo's own locks

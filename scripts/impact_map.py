@@ -500,19 +500,24 @@ class ImpactMap:
         self,
         package: ChangedPackage,
         chain: set[str],
-        graphs: list[dict[str, Pin]],
+        locks: list[tuple[dict[str, Pin], dict[str, Pin]]],
         result: Result,
     ) -> None:
         """Who needs the package, by the requirements files that list it or an ancestor.
 
         Every integration does when one of them is a `shared_requirements` file, or when the
         manifest says the agent's runtime needs one of the packages."""
-        sources = {
-            source
-            for graph in graphs
-            for name in chain & graph.keys()
-            for source in graph[name].sources
-        }
+
+        def listed_in(graphs: list[dict[str, Pin]]) -> set[str]:
+            return {
+                source
+                for graph in graphs
+                for name in chain & graph.keys()
+                for source in graph[name].sources
+            }
+
+        head_sources = listed_in([head for _, head in locks])
+        sources = head_sources | listed_in([base for base, _ in locks])
         if sources & set(self.manifest.shared_requirements) or any(
             self.manifest.packages.get(name, {}).get("scope") == "runtime"
             for name in chain
@@ -522,7 +527,11 @@ class ImpactMap:
             types = self.manifest.integration_requirements.get(source)
             if types is not None:
                 result.connection_types.update(types)
-            elif source.startswith(f"{SPLIT_REQUIREMENTS_DIR}/"):
+            elif source in head_sources and source.startswith(
+                f"{SPLIT_REQUIREMENTS_DIR}/"
+            ):
+                # Not for a file only the base lock names: it was removed or renamed, and so
+                # was its manifest entry. The head lock says who still needs the package.
                 self._fail_open_unmapped(
                     result,
                     package.name,
@@ -563,7 +572,7 @@ class ImpactMap:
                 f"`{package.name}`{via} has no entry in the impact-map manifest",
             )
 
-        self._map_sources(package, chain, graphs, result)
+        self._map_sources(package, chain, locks, result)
 
         own_types: set[str] = set()
         for name in sorted(chain):

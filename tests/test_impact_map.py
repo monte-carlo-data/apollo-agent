@@ -363,6 +363,42 @@ def test_unknown_integration_file_in_the_lock_fails_open(repo: FixtureRepo):
     assert "requirements/new.in" in check["reason"]
 
 
+def _remove_an_integration(repo: FixtureRepo) -> None:
+    """Base has requirements/old.in, which lists cryptography and goldlib; at head the file
+    and goldlib are gone. The manifest, read at head, no longer has a row for the file.
+    """
+    _list_cryptography_in(repo, "requirements/old.in", "requirements/db2.in")
+    repo.edit("requirements/old.in", lambda _: "cryptography\ngoldlib\n")
+    repo.edit(
+        "requirements.txt",
+        lambda t: t + "goldlib==1.0\n    # via -r requirements/old.in\n",
+    )
+    repo.commit_base()
+    (repo.path / "requirements/old.in").unlink()
+    repo.replace(
+        "requirements.txt", "goldlib==1.0\n    # via -r requirements/old.in\n", ""
+    )
+    repo.replace("requirements.txt", "    #   -r requirements/old.in\n", "")
+
+
+def test_removed_integration_selects_nothing_for_its_own_packages(repo: FixtureRepo):
+    _remove_an_integration(repo)
+    report = repo.analyze()
+    assert [p["name"] for p in report["changed_packages"]] == ["goldlib"]
+    assert report["connection_types"] == []
+    assert report["unmapped_packages"] == []
+    assert report["manual_checks"] == []
+
+
+def test_removed_integration_keeps_the_others_that_need_a_package(repo: FixtureRepo):
+    # Still installed at head: whoever needs it there is selected.
+    _remove_an_integration(repo)
+    repo.replace("requirements.txt", "cryptography==50.0.0", "cryptography==50.0.1")
+    report = repo.analyze()
+    assert report["connection_types"] == ["db2", "snowflake"]
+    assert report["unmapped_packages"] == []
+
+
 @pytest.mark.parametrize(
     "package, expected", [("ibm-db", ["db2"]), ("cryptography", ALL_TYPES)]
 )
