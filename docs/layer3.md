@@ -33,8 +33,11 @@ Layer 3 jobs of a platform only when all of these hold:
   see [In the merge queue](#in-the-merge-queue)), one of:
   - packaging (`requirements*`, `Dockerfile`, `.dockerignore`, `resources/`,
     `scripts/select_integrations.py`, `scripts/select_requirements.py`). The run is then
-    for the platforms the impact map lists in `platforms`. If the impact map is missing or
-    fails, every wired platform runs and every connection type is validated (fail-open);
+    for the platforms the impact map lists in `platforms`, and validates its
+    `connection_types`: all of them for a core package or the `Dockerfile`, one integration's
+    for its own package
+    ([which changes validate which connections](impact-map.md#which-changes-validate-which-connections)).
+    If the impact map is missing or fails, every wired platform runs and every connection type is validated (fail-open);
   - Layer 3's own code: anything under `scripts/layer3/` except its `.md` files (the job
     scripts and the [expected-warning lists](#expected-warnings)). Every wired platform
     then runs and every connection type is validated, whatever else the branch changes, so

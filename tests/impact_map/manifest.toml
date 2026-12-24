@@ -2,6 +2,7 @@
 # scripts/impact_map_manifest.toml.
 packaging_paths = ["requirements*.txt", "requirements*.in", "Dockerfile", "resources/*"]
 fail_open_paths = ["Dockerfile", "resources/*"]
+shared_requirements = ["requirements/core.in"]
 
 [targets]
 proxied = []

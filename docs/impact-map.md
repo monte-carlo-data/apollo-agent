@@ -74,17 +74,47 @@ are no manual checks. The checklist never fails CI.
      counts as importing `a` and `a.b`) are looked up in `[modules]`, which
      adds that module's `connection_types` and turns its `manual` text into an `other` check.
      This catches packages apollo imports directly but only gets transitively, like `boto3`.
-6. **Per-area checks.** When the changed package's own entry has `areas` (drivers do), each of
+6. **Shared packages.** When the changed package or one of its ancestors is listed in a
+   `shared_requirements` file (`requirements/core.in`; pip-compile writes it in the lock as
+   `# via -r requirements/core.in`) or has `scope = "runtime"`, every integration depends on it:
+   `connection_types` is all of them. It is not a fail-open: the image targets and platforms are
+   still those that install the package, and nothing is reported as unmapped. See
+   [Which changes validate which connections](#which-changes-validate-which-connections).
+7. **Per-area checks.** When the changed package's own entry has `areas` (drivers do), each of
    its own connection types gets one manual check per area that type supports
    (`[connection_types]`). Connection validation only proves the client connects; metadata
    collection, query logs and monitors run other queries and result handling.
-7. **Fail-open on unknowns.** A package whose top-level ancestor has no `[packages]` entry, a
+8. **Fail-open on unknowns.** A package whose top-level ancestor has no `[packages]` entry, a
    pin with no `# via` path to a known package, a `.in` change whose `.txt` wasn't recompiled,
    or a `.in` with no mapped `.txt` → every target, platform and connection type, with the
    package in `unmapped_packages` and an `other` check saying what to add.
 
 A change to apollo code alone is not a packaging change. The script answers "what can this
 dependency change break", not "what does this code change touch".
+
+### Which changes validate which connections
+
+`connection_types` decides whether [Layer 3](layer3.md) runs (an empty list means it doesn't)
+and what it validates:
+
+| change | `connection_types` |
+|---|---|
+| `Dockerfile`, `.dockerignore`, `resources/`, `scripts/select_*.py` | all |
+| a package in `requirements/core.in`, or one that a core package pulls in (`boto3` through `agent-base`, `certifi` through `requests`) | all |
+| a `runtime` package of one image (`apig-wsgi` in `requirements-lambda.txt`) | all, on that image's platform |
+| a package only integrations pull in | those integrations' |
+| a package only the MCP client or the GCP/Azure SDKs of the agent's own storage and credentials pull in (`requirements/mcp.in`, `requirements/cloud-*.in`) | none: no connection type uses it |
+| a package that can't be attributed | all (fail-open) |
+
+**Lock-only changes** (a Dependabot bump in `requirements.txt` with no `.in` change) follow the
+same table. The lock's `# via` lines say who needs each pin, so a bump of one integration's
+package validates that integration, and a bump of a core package, or of one shared with core,
+validates everything.
+
+What counts is the pins that changed in the lock, because that is what the images install. A
+changed requirement in `requirements/core.in` (or any other `.in`) with an unchanged lock fails
+open, so it selects everything, even when the locked version already meets it. An edit to a
+comment there selects nothing: the images have the same packages as before.
 
 ### Known limitations
 
@@ -93,6 +123,9 @@ dependency change break", not "what does this code change touch".
   connections, a one-line Dockerfile tweak means a full run, and vulnerability fixes touch the
   Dockerfile often. A stage-aware mapping (which stages a Dockerfile hunk is in, and which
   targets build on them) would narrow it; it isn't built yet.
+- The packages of `requirements/cloud-gcp.in` and `requirements/cloud-azure.in` serve every
+  connection on their own cloud's agent, but select none. That is right while Layer 3 runs on AWS
+  only; revisit it when GCP or Azure is wired.
 - Import scanning counts every import, including ones under `if TYPE_CHECKING:`. That can add
   connection types but never drops one.
 
@@ -103,6 +136,7 @@ dependency change break", not "what does this code change touch".
 | Section | What it holds |
 |---|---|
 | `packaging_paths`, `fail_open_paths` | Globs (`fnmatch`, `*` crosses `/`) for packaging files and for files that affect every image. |
+| `shared_requirements` | Requirements files whose packages every integration depends on (`requirements/core.in`). |
 | `[targets]` | Image target → platforms of its standing test agent. |
 | `[requirements_files]` | Compiled requirements file → image targets that install it, as the `Dockerfile` does it. |
 | `[connection_types]` | The connection-type vocabulary, with the areas each supports (from the type's REST v2 `job_types`: metadata/etl/reports → `metadata_collection`, `query_logs` → `query_logs`, `sql_query` → `monitors`). |
@@ -113,7 +147,7 @@ A `[packages]` entry:
 
 | Key | Meaning |
 |---|---|
-| `scope` | `direct` (apollo uses it for specific connections or paths), `runtime` (platform/runtime-wide: web server, framework, agent base; the image checks and health checks cover it), `transitive` (pinned only to force a version; its mapping comes from what pulls it in), `dev` (tests/lint only). |
+| `scope` | `direct` (apollo uses it for specific connections or paths), `runtime` (platform/runtime-wide: web server, framework, agent base; a change selects every connection type), `transitive` (pinned only to force a version; its mapping comes from what pulls it in), `dev` (tests/lint only). |
 | `connection_types` | Types it serves, on top of what import scanning finds. |
 | `imports` | Module names to scan `apollo/` for. Default: the name with `-` → `_`. Set it when they differ (`psycopg2-binary` → `psycopg2`, `pyjwt` → `jwt`); `[]` turns scanning off (e.g. `agent-base`, which provides `apollo.common`). |
 | `areas` | For drivers: when this package's pin changes, which collection areas need a manual check. |

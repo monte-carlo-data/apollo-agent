@@ -12,6 +12,7 @@ import importlib.util
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -103,6 +104,129 @@ def test_package_entries_are_valid():
             assert check["area"] in impact_map.AREAS, f"{name}: {check}"
             assert check["reason"], f"{name}: manual check needs a reason"
             assert check.get("connection_type") in (None, *MANIFEST.connection_types)
+
+
+def test_shared_requirements_exist():
+    # A renamed core.in would otherwise quietly stop selecting every connection type.
+    assert MANIFEST.shared_requirements
+    lock = impact_map.parse_requirements_txt((ROOT / "requirements.txt").read_text())
+    for path in MANIFEST.shared_requirements:
+        assert (ROOT / path).is_file(), path
+        assert any(path in pin.sources for pin in lock.values()), path
+
+
+# ----------------------------------------------- selection on the repo's own locks
+
+
+class _BumpedCheckout:
+    """Stands in for impact_map.Git: head is the working tree, base is the same files with
+    ``package`` at another version."""
+
+    def __init__(self, package: str, files: list[str]):
+        self.files = files
+        self.pin = re.compile(
+            rf"(?m)^({re.escape(package)}(?![\w.-]).*?(?:==|\.git@))[^\s;#]+"
+        )
+
+    def verify_ref(self, ref: str) -> None:
+        pass
+
+    def merge_base(self, base: str, head: str) -> str:
+        return base
+
+    def changed_files(self, base: str, head: str) -> list[str]:
+        return self.files
+
+    def show(self, ref: str, path: str) -> str:
+        text = (ROOT / path).read_text()
+        if ref == "head":
+            return text
+        before, count = self.pin.subn(r"\g<1>0.0.1", text)
+        assert count == 1, f"{path}: {count} pins"
+        return before
+
+    def python_sources(self, ref: str, path: str) -> dict[str, str]:
+        return {
+            str(f.relative_to(ROOT)): f.read_text() for f in (ROOT / path).rglob("*.py")
+        }
+
+
+def _bump(package: str, *files: str) -> dict[str, Any]:
+    git = _BumpedCheckout(package, list(files))
+    return impact_map.ImpactMap(git, MANIFEST, "base", "head").analyze()
+
+
+ALL_TYPES = sorted(MANIFEST.connection_types)
+
+
+@pytest.mark.parametrize(
+    "package, files",
+    [
+        # The files of apollo-agent#576, for which Layer 3 did not run (YET-4265).
+        ("agent-base", ["requirements.txt", "requirements/core.in"]),
+        # Pulled in by agent-base, and by some drivers.
+        ("boto3", ["requirements.txt"]),
+        ("botocore", ["requirements.txt"]),
+        ("flask", ["requirements.txt", "requirements/core.in"]),
+        ("jinja2", ["requirements.txt"]),
+        ("urllib3", ["requirements.txt"]),
+    ],
+)
+def test_core_bump_selects_every_connection_type(package: str, files: list[str]):
+    report = _bump(package, *files)
+    assert [p["name"] for p in report["changed_packages"]] == [package]
+    assert report["platforms"] == list(impact_map.ALL_PLATFORMS)
+    assert report["connection_types"] == ALL_TYPES
+    assert report["unmapped_packages"] == []
+
+
+def test_runtime_package_of_one_image_selects_its_platform_only():
+    report = _bump("apig-wsgi", "requirements-lambda.txt", "requirements-lambda.in")
+    assert report["image_targets"] == ["lambda"]
+    assert report["platforms"] == ["aws"]
+    assert report["connection_types"] == ALL_TYPES
+
+
+@pytest.mark.parametrize(
+    "package, expected",
+    [
+        ("teradatasql", ["teradata"]),
+        ("oracledb", ["oracle"]),
+        (
+            "thrift",  # shared by two integrations
+            ["databricks-metastore-sql-warehouse", "databricks-sql-warehouse", "hive"],
+        ),
+        ("starlette", []),  # the MCP client: no connection type
+    ],
+)
+def test_lock_only_bump_of_an_integration_selects_that_integration(
+    package: str, expected: list[str]
+):
+    assert _bump(package, "requirements.txt")["connection_types"] == expected
+
+
+def test_only_mcp_and_cloud_sdk_pins_select_no_connection_type():
+    """Layer 3 does not run for a pin that selects nothing, so only pins no connection can
+    need may do that. A new one here belongs to core.in, to an integration with
+    connection_types, or (if really none applies) to this list."""
+    no_connection = {
+        "requirements/mcp.in",
+        "requirements/cloud-gcp.in",
+        "requirements/cloud-azure.in",
+    }
+    lock = impact_map.parse_requirements_txt((ROOT / "requirements.txt").read_text())
+    git = _BumpedCheckout("", [])
+    impact = impact_map.ImpactMap(git, MANIFEST, "base", "head")
+    for name, pin in lock.items():
+        result = impact_map.Result()
+        changed = impact_map.ChangedPackage(name, "0.0.1", pin.version)
+        impact._map_package(changed, [lock, lock], result)
+        if result.shared_packages or result.connection_types:
+            continue
+        owners = set().union(
+            *(lock[a].sources for a in impact._ancestors(name, [lock]) if a in lock)
+        )
+        assert owners and owners <= no_connection, f"{name}: {sorted(owners)}"
 
 
 def test_connection_types_are_rest_v2_style():

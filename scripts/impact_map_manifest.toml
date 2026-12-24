@@ -28,6 +28,10 @@ fail_open_paths = [
   "scripts/select_requirements.py",
 ]
 
+# Requirements files whose packages every integration depends on. A changed pin that one of these
+# lists, or that such a package pulls in, selects every connection type.
+shared_requirements = ["requirements/core.in"]
+
 # Image target -> platforms its standing test agent runs on. `aws_proxied` is `proxied` with a
 # different CMD and is checked inside the `proxied` image, so it is never listed. `proxied` has
 # no standing test agent.
@@ -173,7 +177,7 @@ teradata = ["metadata_collection", "query_logs", "monitors"]
 # Every package named in a requirements*.in file. Keys are PEP 503 names.
 #   scope            direct     - apollo uses it for specific connection types or paths
 #                    runtime    - platform/runtime-wide (web server, framework, agent base);
-#                                 the image checks and each agent's health check cover it
+#                                 a change selects every connection type
 #                    transitive - pinned only to force a version (security, wheels); the
 #                                 mapping comes from the packages that pull it in (`# via`)
 #                    dev        - tests/lint only, never in a shipped image
