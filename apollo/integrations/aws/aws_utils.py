@@ -31,7 +31,9 @@ def create_botocore_session(**defaults: str) -> botocore.session.Session:
     from a web identity token on EKS).
     :param defaults: more botocore settings to change the default of, by their name in the
     shared AWS config. Only the default changes: the customer's environment variable (such as
-    `AWS_STS_REGIONAL_ENDPOINTS`) or shared config still wins.
+    `AWS_STS_REGIONAL_ENDPOINTS`) or shared config still wins. A setting the installed
+    botocore doesn't have is skipped: mcd-agent installed as a library can run with an older
+    botocore, which has no such behaviour to change.
     """
     defaults = {
         "sts_regional_endpoints": _DEFAULT_STS_REGIONAL_ENDPOINTS,
@@ -39,6 +41,8 @@ def create_botocore_session(**defaults: str) -> botocore.session.Session:
     }
     session_vars = {}
     for name, default in defaults.items():
+        if name not in botocore.session.Session.SESSION_VARIABLES:
+            continue
         config_name, env_var, _, conversion = (
             botocore.session.Session.SESSION_VARIABLES[name]
         )

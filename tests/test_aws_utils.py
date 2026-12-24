@@ -6,11 +6,13 @@ from unittest.mock import Mock, patch
 
 from botocore.config import Config
 from botocore.httpsession import URLLib3Session
+from botocore.session import Session
 
 from apollo.common.agent.env_vars import STORAGE_BUCKET_NAME_ENV_VAR
 from apollo.integrations.aws.aws_utils import (
     AwsSession,
     assume_role,
+    create_botocore_session,
     default_aws_session,
     get_sts_client,
 )
@@ -212,6 +214,19 @@ class TestGetStsClient(TestCase):
             mock_get.return_value.assume_role.return_value = _STS_RESPONSE
             assume_role(_ROLE, region_name="ca-central-1")
         mock_get.assert_called_once_with("ca-central-1", config=None)
+
+
+class TestCreateBotocoreSession(TestCase):
+    def test_settings_this_botocore_lacks_are_skipped(self):
+        # mcd-agent is also installed as a library, where botocore can be older than 1.36
+        name = "request_checksum_calculation"
+        known = {k: v for k, v in Session.SESSION_VARIABLES.items() if k != name}
+        with _aws_env(), patch.object(Session, "SESSION_VARIABLES", known):
+            session = create_botocore_session(**{name: "when_required"})
+            self.assertNotIn(name, session.session_var_map)
+            self.assertEqual(
+                "legacy", session.get_config_variable("sts_regional_endpoints")
+            )
 
 
 class TestAmbientCredentialsStsEndpoint(TestCase):
