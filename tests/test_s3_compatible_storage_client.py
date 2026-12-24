@@ -24,7 +24,9 @@ from apollo.common.agent.env_vars import (
 )
 from apollo.agent.logging_utils import LoggingUtils
 from apollo.common.agent.models import AgentConfigurationError
-from apollo.integrations.aws.aws_utils import get_boto_config
+from apollo.integrations.aws.aws_utils import default_aws_session, get_boto_config
+from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
+from apollo.integrations.s3.s3_reader_writer import S3ReaderWriter
 from apollo.integrations.storage.base_storage_client import BaseStorageClient
 from apollo.integrations.s3_compatible.s3_compatible_reader_writer import (
     STORAGE_ACCESS_KEY_FILE_ENV_VAR,
@@ -332,6 +334,7 @@ class S3CompatibleKeysFromFilesTests(TestCase):
 _MB = 1024 * 1024
 _CHECKSUM_CONFIG_ENV = "AWS_REQUEST_CHECKSUM_CALCULATION"
 _VALIDATION_CONFIG_ENV = "AWS_RESPONSE_CHECKSUM_VALIDATION"
+_DOWNLOAD_METHODS = ("download_file", "managed_download")
 
 
 class _RawBody(io.BytesIO):
@@ -387,34 +390,73 @@ def _headers(request) -> dict[str, str]:
     }
 
 
-class S3CompatibleRequestsTests(TestCase):
-    """
-    boto3 1.36+ sends a CRC32 with every upload, over HTTPS as an aws-chunked trailer, and
-    some S3-compatible storage rejects it. These build real clients: a mocked boto3 can't
-    show what goes on the wire.
-    """
+class _S3RequestsTestCase(TestCase):
+    """Builds real clients: a mocked boto3 can't show what goes on the wire."""
+
+    reader_class: type[S3BaseReaderWriter]
+    env: dict[str, str]
 
     def setUp(self):
         env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
         env.update(
             {
                 STORAGE_BUCKET_NAME_ENV_VAR: "test-bucket",
-                STORAGE_ENDPOINT_URL_ENV_VAR: "https://storage.example.test",
-                STORAGE_ACCESS_KEY_ENV_VAR: "fake-access-key",
-                STORAGE_SECRET_KEY_ENV_VAR: "fake-secret-key",
                 "AWS_DEFAULT_REGION": "us-east-1",
                 "AWS_CONFIG_FILE": os.devnull,
                 "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+                **self.env,
             }
         )
         env_patch = patch.dict(os.environ, env, clear=True)
         env_patch.start()
         self.addCleanup(env_patch.stop)
-        _aws_session.cache_clear()
-        self.addCleanup(_aws_session.cache_clear)
+        for session in (_aws_session, default_aws_session):
+            session.cache_clear()
+            self.addCleanup(session.cache_clear)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self._path = os.path.join(tmp.name, "file")
+
+    def _run(self, call, store: _FakeStore) -> list:
+        with patch.object(
+            URLLib3Session, "send", lambda _, request: store.send(request)
+        ):
+            call(self.reader_class())
+        return store.requests
+
+    def _download(self, method: str, content: bytes) -> list[tuple]:
+        """
+        Downloads an object with `content`, checks the file, and returns the method, Range
+        and checksum mode of each request (sorted: parts are fetched in parallel).
+        """
+        requests = self._run(
+            lambda rw: getattr(rw, method)("key", self._path),
+            _FakeStore({"key": content}),
+        )
+        with open(self._path, "rb") as f:
+            self.assertEqual(content, f.read())
+        return sorted(
+            (
+                request.method,
+                _headers(request).get("range", ""),
+                _headers(request).get("x-amz-checksum-mode", ""),
+            )
+            for request in requests
+        )
+
+
+class S3CompatibleRequestsTests(_S3RequestsTestCase):
+    """
+    boto3 1.36+ sends a CRC32 with every upload, over HTTPS as an aws-chunked trailer, and
+    some S3-compatible storage rejects it.
+    """
+
+    reader_class = S3CompatibleReaderWriter
+    env = {
+        STORAGE_ENDPOINT_URL_ENV_VAR: "https://storage.example.test",
+        STORAGE_ACCESS_KEY_ENV_VAR: "fake-access-key",
+        STORAGE_SECRET_KEY_ENV_VAR: "fake-secret-key",
+    }
 
     @staticmethod
     def _clients() -> dict:
@@ -462,14 +504,6 @@ class S3CompatibleRequestsTests(TestCase):
         with patch.dict(os.environ, {"AWS_CONFIG_FILE": self._path}):
             self._assert_checksum_settings("when_supported", "when_supported")
 
-    @staticmethod
-    def _run(call, store: _FakeStore) -> list:
-        with patch.object(
-            URLLib3Session, "send", lambda _, request: store.send(request)
-        ):
-            call(S3CompatibleReaderWriter())
-        return store.requests
-
     def _assert_plain_upload(self, request, content: bytes):
         headers = _headers(request)
         self.assertNotIn("content-encoding", headers)
@@ -506,21 +540,32 @@ class S3CompatibleRequestsTests(TestCase):
         self.assertNotIn("x-amz-checksum-mode", _headers(request))
 
     def test_downloads(self):
-        for method in ("download_file", "managed_download"):
-            for name, content in (
-                ("empty", b""),
-                ("small", b"content"),
-                ("ranged", os.urandom(17 * _MB)),
-            ):
-                with self.subTest(method=method, object=name):
-                    store = _FakeStore({"key": content})
-                    requests = self._run(
-                        lambda rw: getattr(rw, method)("key", self._path), store
-                    )
-                    with open(self._path, "rb") as f:
-                        self.assertEqual(content, f.read())
-                    for request in requests:
-                        self.assertNotIn("x-amz-checksum-mode", _headers(request))
+        for method in _DOWNLOAD_METHODS:
+            with self.subTest(method):
+                self.assertEqual([("HEAD", "", "")], self._download(method, b""))
+                self.assertEqual(
+                    [("GET", "bytes=0-8388607", ""), ("HEAD", "", "")],
+                    self._download(method, b"content"),
+                )
+                self.assertEqual(
+                    [
+                        ("GET", "bytes=0-8388607", ""),
+                        ("GET", "bytes=16777216-", ""),
+                        ("GET", "bytes=8388608-16777215", ""),
+                        ("HEAD", "", ""),
+                    ],
+                    self._download(method, os.urandom(17 * _MB)),
+                )
+
+    def test_downloads_with_validation_leave_the_head_to_s3transfer(self):
+        with patch.dict(os.environ, {_VALIDATION_CONFIG_ENV: "when_supported"}):
+            for method in _DOWNLOAD_METHODS:
+                for content in (b"", b"content"):
+                    with self.subTest(method=method, content=content):
+                        self.assertEqual(
+                            [("GET", "", "ENABLED"), ("HEAD", "", "")],
+                            self._download(method, content),
+                        )
 
     def test_empty_download_replaces_an_existing_file(self):
         with open(self._path, "wb") as f:
@@ -531,10 +576,45 @@ class S3CompatibleRequestsTests(TestCase):
         self.assertEqual(0, os.path.getsize(self._path))
 
     def test_download_of_a_missing_object(self):
-        for method in ("download_file", "managed_download"):
+        for method in _DOWNLOAD_METHODS:
             with self.subTest(method), self.assertRaises(
                 BaseStorageClient.NotFoundError
             ):
                 self._run(
                     lambda rw: getattr(rw, method)("key", self._path), _FakeStore()
                 )
+
+
+class S3RequestsTests(_S3RequestsTestCase):
+    """`MCD_STORAGE=S3`, which can also point at other storage through AWS_ENDPOINT_URL."""
+
+    reader_class = S3ReaderWriter
+    env = {
+        "AWS_ENDPOINT_URL": "https://storage.example.test",
+        "AWS_ACCESS_KEY_ID": "fake-access-key",
+        "AWS_SECRET_ACCESS_KEY": "fake-secret-key",
+    }
+
+    def test_downloads_are_boto3s_own_by_default(self):
+        for method in _DOWNLOAD_METHODS:
+            with self.subTest(method):
+                for content in (b"", b"content"):
+                    self.assertEqual(
+                        [("GET", "", "ENABLED"), ("HEAD", "", "")],
+                        self._download(method, content),
+                    )
+                self.assertEqual(
+                    [
+                        ("GET", "bytes=0-8388607", "ENABLED"),
+                        ("GET", "bytes=16777216-", "ENABLED"),
+                        ("GET", "bytes=8388608-16777215", "ENABLED"),
+                        ("HEAD", "", ""),
+                    ],
+                    self._download(method, os.urandom(17 * _MB)),
+                )
+
+    def test_empty_download_without_validation(self):
+        with patch.dict(os.environ, {_VALIDATION_CONFIG_ENV: "when_required"}):
+            for method in _DOWNLOAD_METHODS:
+                with self.subTest(method):
+                    self.assertEqual([("HEAD", "", "")], self._download(method, b""))

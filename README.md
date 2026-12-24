@@ -117,6 +117,7 @@ storage requires one of those headers, for example for Object Lock, turn boto3's
 AWS_REQUEST_CHECKSUM_CALCULATION=when_supported
 AWS_RESPONSE_CHECKSUM_VALIDATION=when_supported
 ```
+Uploads then carry a CRC32, over HTTPS as a trailer, not the `Content-MD5` header the agent sent with boto3 1.35.
 
 `MCD_STORAGE=S3` keeps boto3's defaults, as Amazon S3 supports them. If you use it with other storage, through
 `AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_S3`, and that storage rejects the checksums, set both variables to

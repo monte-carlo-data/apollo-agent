@@ -210,9 +210,11 @@ class S3BaseReaderWriter(BaseStorageClient):
         :param key: path to the file, for example /dir/name.ext
         :param download_path: local path to the file where the contents of `key` will be stored.
         """
-        self.s3_resource.meta.client.download_file(
-            self._bucket_name, self._apply_prefix(key), download_path
-        )
+        client = self.s3_resource.meta.client
+        if self._needs_empty_file(client, key):
+            _write_empty_file(download_path)
+            return
+        client.download_file(self._bucket_name, self._apply_prefix(key), download_path)
 
     def upload_file(self, key: str, local_file_path: str) -> None:
         """
@@ -232,10 +234,27 @@ class S3BaseReaderWriter(BaseStorageClient):
         :param key: path to the file, for example /dir/name.ext
         :param download_path: local path to the file where the contents of `key` will be stored.
         """
+        if self._needs_empty_file(self.s3_client, key):
+            _write_empty_file(download_path)
+            return
         with open(download_path, "wb") as data:
             self.s3_client.download_fileobj(
                 self._bucket_name, self._apply_prefix(key), data
             )
+
+    def _needs_empty_file(self, client: BaseClient, key: str) -> bool:
+        """
+        Whether `key` is an empty object that s3transfer may fail to download. Without
+        response checksum validation it skips its HeadObject and starts with a ranged GET. A
+        range on an empty object is a 416, which it accepts only with AWS's own error code
+        (`InvalidRange`), and other storage may answer with another one.
+        """
+        if client.meta.config.response_checksum_validation != "when_required":
+            return False
+        response = client.head_object(
+            Bucket=self._bucket_name, Key=self._apply_prefix(key)
+        )
+        return response["ContentLength"] == 0
 
     @convert_s3_errors
     def delete(self, key: str) -> None:
@@ -441,3 +460,8 @@ class S3BaseReaderWriter(BaseStorageClient):
         if grant.grantee.type == _ACL_GRANTEE_TYPE_GROUP:
             return grant.grantee.uri in _ACL_GRANTEE_PUBLIC_GROUPS
         return False
+
+
+def _write_empty_file(path: str) -> None:
+    with open(path, "wb"):
+        pass
