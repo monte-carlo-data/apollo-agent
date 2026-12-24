@@ -6,6 +6,7 @@ there; CI runs them with a bare Python (see docs/impact-map.md).
 
 import importlib.util
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -180,7 +181,7 @@ def test_marker_and_url_pins_parse(repo: FixtureRepo):
     names = {p["name"]: (p["from"], p["to"]) for p in report["changed_packages"]}
     assert names["ibm-db"] == ("3.2.8", "3.2.9")
     assert names["agent-base"][1].endswith("@v0.0.8")
-    assert report["connection_types"] == ["db2"]
+    assert report["connection_types"] == ALL_TYPES  # agent-base is runtime-wide
     assert report["unmapped_packages"] == []
 
 
@@ -194,7 +195,8 @@ def test_bump_in_only_one_requirements_file(repo: FixtureRepo):
     report = repo.analyze()
     assert report["image_targets"] == ["azure"]
     assert report["platforms"] == ["azure"]
-    assert report["connection_types"] == []
+    # azure-functions is runtime-wide: every connection type, on this platform only
+    assert report["connection_types"] == ALL_TYPES
     assert report["manual_checks"] == [
         {"area": "other", "connection_type": None, "reason": "Azure host start"}
     ]
@@ -272,6 +274,162 @@ def test_split_in_file_compiles_into_requirements_txt(repo: FixtureRepo):
     assert report["changed_files"] == ["requirements.txt", "requirements/sql-server.in"]
     assert report["unmapped_packages"] == []
     assert report["connection_types"] == ["sql-server"]
+
+
+def _split_out_core(repo: FixtureRepo) -> None:
+    """Move cryptography to requirements/core.in, the way the real files are laid out."""
+    repo.edit("requirements/core.in", lambda _: "cryptography>=50.0.0\n")
+    repo.replace(
+        "requirements.txt",
+        "    #   -r requirements.in\n    #   snowflake-connector-python",
+        "    #   -r requirements/core.in\n    #   snowflake-connector-python",
+    )
+    repo.commit_base()
+
+
+@pytest.mark.parametrize("package", ["cryptography", "cffi"])
+def test_core_package_or_its_dependency_selects_every_connection_type(
+    repo: FixtureRepo, package: str
+):
+    # cryptography has `direct` scope and a driver that pulls it in: being in core.in decides.
+    _split_out_core(repo)
+    repo.edit(
+        "requirements.txt",
+        lambda text: re.sub(rf"(?m)^{package}==\S+", f"{package}==99.0", text),
+    )
+    report = repo.analyze()
+    assert report["connection_types"] == ALL_TYPES
+    assert report["image_targets"] == ALL_TARGETS
+    assert report["platforms"] == ALL_PLATFORMS
+    # Known packages: not a fail-open, nothing to add to the manifest.
+    assert report["unmapped_packages"] == []
+    assert report["manual_checks"] == []
+
+
+def test_runtime_package_selects_every_connection_type(repo: FixtureRepo):
+    repo.replace("requirements.txt", "agent-base.git@v0.0.7", "agent-base.git@v0.0.8")
+    report = repo.analyze()
+    assert report["connection_types"] == ALL_TYPES
+    assert report["platforms"] == ALL_PLATFORMS
+    assert report["unmapped_packages"] == []
+
+
+def test_core_requirement_changed_with_the_same_lock_fails_open(repo: FixtureRepo):
+    _split_out_core(repo)
+    repo.replace("requirements/core.in", ">=50.0.0", ">=49.0.0")
+    report = repo.analyze()
+    assert report["changed_files"] == ["requirements/core.in"]
+    assert report["connection_types"] == ALL_TYPES
+    assert report["platforms"] == ALL_PLATFORMS
+
+
+def _list_cryptography_in(repo: FixtureRepo, *files: str) -> None:
+    """In the lock, have these .in files list cryptography, which only snowflake's driver
+    pulls in."""
+    listed = "".join(f"    #   -r {f}\n" for f in files)
+    repo.replace(
+        "requirements.txt",
+        "    #   -r requirements.in\n    #   snowflake-connector-python",
+        f"{listed}    #   snowflake-connector-python",
+    )
+    repo.commit_base()
+
+
+@pytest.mark.parametrize("package", ["cryptography", "cffi"])
+def test_integration_that_lists_a_package_or_an_ancestor_is_selected(
+    repo: FixtureRepo, package: str
+):
+    # Like an optional dependency: no driver of db2 or glue pulls cryptography in.
+    _list_cryptography_in(
+        repo, "requirements/db2.in", "requirements/glue.in", "requirements/mcp.in"
+    )
+    repo.edit(
+        "requirements.txt",
+        lambda text: re.sub(rf"(?m)^{package}==\S+", f"{package}==99.0", text),
+    )
+    report = repo.analyze()
+    assert report["connection_types"] == ["db2", "glue", "snowflake"]
+    assert report["unmapped_packages"] == []
+    assert report["manual_checks"] == []
+
+
+def test_unknown_integration_file_in_the_lock_fails_open(repo: FixtureRepo):
+    _list_cryptography_in(repo, "requirements/new.in")
+    repo.replace("requirements.txt", "cryptography==50.0.0", "cryptography==50.0.1")
+    report = repo.analyze()
+    assert report["unmapped_packages"] == ["cryptography"]
+    assert report["connection_types"] == ALL_TYPES
+    [check] = report["manual_checks"]
+    assert "requirements/new.in" in check["reason"]
+
+
+def _remove_an_integration(repo: FixtureRepo) -> None:
+    """Base has requirements/old.in, which lists cryptography and goldlib; at head the file
+    and goldlib are gone. The manifest, read at head, no longer has a row for the file.
+    """
+    _list_cryptography_in(repo, "requirements/old.in", "requirements/db2.in")
+    repo.edit("requirements/old.in", lambda _: "cryptography\ngoldlib\n")
+    repo.edit(
+        "requirements.txt",
+        lambda t: t + "goldlib==1.0\n    # via -r requirements/old.in\n",
+    )
+    repo.commit_base()
+    (repo.path / "requirements/old.in").unlink()
+    repo.replace(
+        "requirements.txt", "goldlib==1.0\n    # via -r requirements/old.in\n", ""
+    )
+    repo.replace("requirements.txt", "    #   -r requirements/old.in\n", "")
+
+
+def test_removed_integration_selects_nothing_for_its_own_packages(repo: FixtureRepo):
+    _remove_an_integration(repo)
+    report = repo.analyze()
+    assert [p["name"] for p in report["changed_packages"]] == ["goldlib"]
+    assert report["connection_types"] == []
+    assert report["unmapped_packages"] == []
+    assert report["manual_checks"] == []
+
+
+def test_removed_integration_keeps_the_others_that_need_a_package(repo: FixtureRepo):
+    # Still installed at head: whoever needs it there is selected.
+    _remove_an_integration(repo)
+    repo.replace("requirements.txt", "cryptography==50.0.0", "cryptography==50.0.1")
+    report = repo.analyze()
+    assert report["connection_types"] == ["db2", "snowflake"]
+    assert report["unmapped_packages"] == []
+
+
+@pytest.mark.parametrize(
+    "package, expected", [("ibm-db", ["db2"]), ("cryptography", ALL_TYPES)]
+)
+def test_target_lock_is_read_with_the_main_lock(
+    repo: FixtureRepo, package: str, expected: list[str]
+):
+    # A target's lock only says `-c requirements.txt`; who needs the package is in that file.
+    _split_out_core(repo)
+    lock = "{package}=={version}\n    # via -c requirements.txt\n"
+    repo.edit(
+        "requirements-azure.txt", lambda _: lock.format(package=package, version="1.0")
+    )
+    repo.commit_base()
+    repo.edit(
+        "requirements-azure.txt", lambda _: lock.format(package=package, version="2.0")
+    )
+    report = repo.analyze()
+    assert report["connection_types"] == expected
+    assert report["platforms"] == ["azure"]
+    assert report["unmapped_packages"] == []
+
+
+def test_driver_bump_next_to_core_selects_only_the_driver(repo: FixtureRepo):
+    # The driver pulls a core package in; that doesn't make the driver core.
+    _split_out_core(repo)
+    repo.replace(
+        "requirements.txt",
+        "snowflake-connector-python==4.8.1",
+        "snowflake-connector-python==4.8.2",
+    )
+    assert repo.analyze()["connection_types"] == ["snowflake"]
 
 
 def test_split_in_file_changed_without_recompile_fails_open(repo: FixtureRepo):
