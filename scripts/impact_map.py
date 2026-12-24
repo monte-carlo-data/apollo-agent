@@ -3,8 +3,9 @@
 
 Compares two git refs. For every pin that changed in a ``requirements*.txt`` it walks the
 ``# via`` annotations pip-compile writes up to the packages that pulled it in, then maps
-those packages to connection types through ``impact_map_manifest.toml`` and through the
-``apollo/`` modules that import them. A package every integration depends on (listed in
+those packages to connection types through ``impact_map_manifest.toml``, through the
+``requirements/<integration>.in`` files that list them and through the ``apollo/`` modules that
+import them. A package every integration depends on (listed in
 ``requirements/core.in``, or ``runtime`` in the manifest) maps to every connection type, and so
 does whatever it pulls in. Requirements files map to the image targets that
 install them. Anything it can't resolve fails open: every image target and platform.
@@ -36,6 +37,8 @@ DEFAULT_MANIFEST = Path(__file__).with_name("impact_map_manifest.toml")
 SCANNED_SOURCE_DIR = "apollo"
 # Per-integration requirement files (core.in, <integration>.in), all included by requirements.in.
 SPLIT_REQUIREMENTS_DIR = "requirements"
+# The lock those files compile into. Every image installs it.
+MAIN_LOCK = "requirements.txt"
 
 AREA_LABELS = {
     "metadata_collection": "metadata collection",
@@ -262,6 +265,7 @@ class Manifest:
     packaging_paths: list[str]
     fail_open_paths: list[str]
     shared_requirements: list[str]
+    integration_requirements: dict[str, list[str]]
     connection_types: dict[str, list[str]]
     modules: dict[str, dict[str, Any]]
     packages: dict[str, dict[str, Any]]
@@ -279,6 +283,7 @@ class Manifest:
                 packaging_paths=data["packaging_paths"],
                 fail_open_paths=data["fail_open_paths"],
                 shared_requirements=data["shared_requirements"],
+                integration_requirements=data["integration_requirements"],
                 connection_types=data["connection_types"],
                 modules=data.get("modules", {}),
                 packages={normalize(k): v for k, v in data.get("packages", {}).items()},
@@ -414,7 +419,7 @@ class ImpactMap:
         ``requirements/`` are all included by ``requirements.in``, so they compile into
         ``requirements.txt``; any other ``x.in`` compiles into ``x.txt``."""
         if path.startswith(f"{SPLIT_REQUIREMENTS_DIR}/"):
-            return "requirements.txt"
+            return MAIN_LOCK
         return path[: -len(".in")] + ".txt"
 
     def _analyze_in(self, path: str, changed: set[str], result: Result) -> None:
@@ -448,6 +453,16 @@ class ImpactMap:
         targets = self.manifest.requirements_files.get(path)
         base_pins = parse_requirements_txt(self.git.show(self.base, path))
         head_pins = parse_requirements_txt(self.git.show(self.head, path))
+        graphs = [(base_pins, head_pins)]
+        if targets and path != MAIN_LOCK:
+            # Installed on top of the main lock, and for a package they share it only says
+            # `# via -c requirements.txt`: who needs the package is in the main lock.
+            graphs.append(
+                (
+                    parse_requirements_txt(self.git.show(self.base, MAIN_LOCK)),
+                    parse_requirements_txt(self.git.show(self.head, MAIN_LOCK)),
+                )
+            )
         for name in sorted(base_pins.keys() | head_pins.keys()):
             old = base_pins[name].version if name in base_pins else None
             new = head_pins[name].version if name in head_pins else None
@@ -465,7 +480,7 @@ class ImpactMap:
                 continue
             result.image_targets.update(targets)
             if targets:
-                self._map_package(package, [base_pins, head_pins], result)
+                self._map_package(package, graphs, result)
 
     def _ancestors(self, name: str, graphs: list[dict[str, Pin]]) -> set[str]:
         seen = {name}
@@ -481,24 +496,55 @@ class ImpactMap:
                     stack.append(parent)
         return seen
 
-    def _is_shared(self, name: str, graphs: list[dict[str, Pin]]) -> bool:
-        """Whether every integration depends on the package: a `shared_requirements` file
-        lists it, or the manifest says the agent's runtime needs it."""
-        if self.manifest.packages.get(name, {}).get("scope") == "runtime":
-            return True
-        shared = set(self.manifest.shared_requirements)
-        return any(name in g and g[name].sources & shared for g in graphs)
+    def _map_sources(
+        self,
+        package: ChangedPackage,
+        chain: set[str],
+        graphs: list[dict[str, Pin]],
+        result: Result,
+    ) -> None:
+        """Who needs the package, by the requirements files that list it or an ancestor.
+
+        Every integration does when one of them is a `shared_requirements` file, or when the
+        manifest says the agent's runtime needs one of the packages."""
+        sources = {
+            source
+            for graph in graphs
+            for name in chain & graph.keys()
+            for source in graph[name].sources
+        }
+        if sources & set(self.manifest.shared_requirements) or any(
+            self.manifest.packages.get(name, {}).get("scope") == "runtime"
+            for name in chain
+        ):
+            result.shared_packages.add(package.name)
+        for source in sorted(sources - set(self.manifest.shared_requirements)):
+            types = self.manifest.integration_requirements.get(source)
+            if types is not None:
+                result.connection_types.update(types)
+            elif source.startswith(f"{SPLIT_REQUIREMENTS_DIR}/"):
+                self._fail_open_unmapped(
+                    result,
+                    package.name,
+                    f"`{source}`, which needs `{package.name}`, is not in the manifest's "
+                    "`[integration_requirements]`",
+                )
 
     def _map_package(
-        self, package: ChangedPackage, graphs: list[dict[str, Pin]], result: Result
+        self,
+        package: ChangedPackage,
+        locks: list[tuple[dict[str, Pin], dict[str, Pin]]],
+        result: Result,
     ) -> None:
+        """``locks`` holds the (base, head) pins of each lock the image installs."""
+        graphs = [graph for lock in locks for graph in lock]
+        head_names = {name for _, head in locks for name in head}
         chain = self._ancestors(package.name, graphs)
-        head_graph = graphs[-1]
         unresolved = []
         for name in sorted(chain):
             # Only what ships at head must be mapped: a removed dependency's entry is
             # (rightly) gone from the manifest too.
-            if name not in head_graph and any(name in g for g in graphs):
+            if name not in head_names and any(name in g for g in graphs):
                 continue
             pins = [g[name] for g in graphs if name in g]
             is_top = any(p.top_level for p in pins)
@@ -517,8 +563,7 @@ class ImpactMap:
                 f"`{package.name}`{via} has no entry in the impact-map manifest",
             )
 
-        if any(self._is_shared(name, graphs) for name in chain):
-            result.shared_packages.add(package.name)
+        self._map_sources(package, chain, graphs, result)
 
         own_types: set[str] = set()
         for name in sorted(chain):

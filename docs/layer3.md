@@ -37,7 +37,8 @@ Layer 3 jobs of a platform only when all of these hold:
     `connection_types`: all of them for a core package or the `Dockerfile`, one integration's
     for its own package
     ([which changes validate which connections](impact-map.md#which-changes-validate-which-connections)).
-    If the impact map is missing or fails, every wired platform runs and every connection type is validated (fail-open);
+    If the impact map is missing or fails, every wired platform runs and every connection
+    type is validated (fail-open);
   - Layer 3's own code: anything under `scripts/layer3/` except its `.md` files (the job
     scripts and the [expected-warning lists](#expected-warnings)). Every wired platform
     then runs and every connection type is validated, whatever else the branch changes, so

@@ -69,6 +69,9 @@ are no manual checks. The checklist never fails CI.
    pull it in.
 5. **Mapping.** For the changed package and each ancestor:
    - its `[packages]` entry adds `connection_types` and any `manual` checks;
+   - the `requirements/<integration>.in` files that list it (`# via -r <file>` in the lock) add
+     that integration's connection types (`[integration_requirements]`). This catches optional
+     dependencies, which no driver pulls in (`tzlocal` for ClickHouse);
    - **import scanning**: the `apollo/` files that import it at the head ref (read with one `git
      cat-file --batch` and parsed with `ast`, so multi-line imports count; `from a import b`
      counts as importing `a` and `a.b`) are looked up in `[modules]`, which
@@ -78,7 +81,9 @@ are no manual checks. The checklist never fails CI.
    `shared_requirements` file (`requirements/core.in`; pip-compile writes it in the lock as
    `# via -r requirements/core.in`) or has `scope = "runtime"`, every integration depends on it:
    `connection_types` is all of them. It is not a fail-open: the image targets and platforms are
-   still those that install the package, and nothing is reported as unmapped. See
+   still those that install the package, and nothing is reported as unmapped. A per-target lock
+   (`requirements-azure.txt`) is read together with `requirements.txt`, which its image also
+   installs and which says who needs the packages they share. See
    [Which changes validate which connections](#which-changes-validate-which-connections).
 7. **Per-area checks.** When the changed package's own entry has `areas` (drivers do), each of
    its own connection types gets one manual check per area that type supports
@@ -86,7 +91,8 @@ are no manual checks. The checklist never fails CI.
    collection, query logs and monitors run other queries and result handling.
 8. **Fail-open on unknowns.** A package whose top-level ancestor has no `[packages]` entry, a
    pin with no `# via` path to a known package, a `.in` change whose `.txt` wasn't recompiled,
-   or a `.in` with no mapped `.txt` → every target, platform and connection type, with the
+   a `.in` with no mapped `.txt`, or a pin listed by a `requirements/*.in` file that is not in
+   `[integration_requirements]` → every target, platform and connection type, with the
    package in `unmapped_packages` and an `other` check saying what to add.
 
 A change to apollo code alone is not a packaging change. The script answers "what can this
@@ -102,8 +108,8 @@ and what it validates:
 | `Dockerfile`, `.dockerignore`, `resources/`, `scripts/select_*.py` | all |
 | a package in `requirements/core.in`, or one that a core package pulls in (`boto3` through `agent-base`, `certifi` through `requests`) | all |
 | a `runtime` package of one image (`apig-wsgi` in `requirements-lambda.txt`) | all, on that image's platform |
-| a package only integrations pull in | those integrations' |
-| a package only the MCP client or the GCP/Azure SDKs of the agent's own storage and credentials pull in (`requirements/mcp.in`, `requirements/cloud-*.in`) | none: no connection type uses it |
+| a package that only integrations list in their `requirements/<integration>.in` or pull in | those integrations', plus those of the integration modules that import it |
+| a package that only the MCP client or the GCP/Azure SDKs of the agent's own storage and credentials list or pull in (`requirements/mcp.in`, `requirements/cloud-*.in`) | none: no connection type uses it |
 | a package that can't be attributed | all (fail-open) |
 
 **Lock-only changes** (a Dependabot bump in `requirements.txt` with no `.in` change) follow the
@@ -114,7 +120,8 @@ validates everything.
 What counts is the pins that changed in the lock, because that is what the images install. A
 changed requirement in `requirements/core.in` (or any other `.in`) with an unchanged lock fails
 open, so it selects everything, even when the locked version already meets it. An edit to a
-comment there selects nothing: the images have the same packages as before.
+comment there selects nothing, and neither does moving a package from one `.in` file to another
+at the same version: the images have the same packages as before.
 
 ### Known limitations
 
@@ -137,6 +144,7 @@ comment there selects nothing: the images have the same packages as before.
 |---|---|
 | `packaging_paths`, `fail_open_paths` | Globs (`fnmatch`, `*` crosses `/`) for packaging files and for files that affect every image. |
 | `shared_requirements` | Requirements files whose packages every integration depends on (`requirements/core.in`). |
+| `[integration_requirements]` | Every other `requirements/*.in` → the connection types of that integration (`[]` when no connection type uses its packages). |
 | `[targets]` | Image target → platforms of its standing test agent. |
 | `[requirements_files]` | Compiled requirements file → image targets that install it, as the `Dockerfile` does it. |
 | `[connection_types]` | The connection-type vocabulary, with the areas each supports (from the type's REST v2 `job_types`: metadata/etl/reports → `metadata_collection`, `query_logs` → `query_logs`, `sql_query` → `monitors`). |
@@ -148,7 +156,7 @@ A `[packages]` entry:
 | Key | Meaning |
 |---|---|
 | `scope` | `direct` (apollo uses it for specific connections or paths), `runtime` (platform/runtime-wide: web server, framework, agent base; a change selects every connection type), `transitive` (pinned only to force a version; its mapping comes from what pulls it in), `dev` (tests/lint only). |
-| `connection_types` | Types it serves, on top of what import scanning finds. |
+| `connection_types` | Types it serves, on top of what import scanning and `[integration_requirements]` find. |
 | `imports` | Module names to scan `apollo/` for. Default: the name with `-` → `_`. Set it when they differ (`psycopg2-binary` → `psycopg2`, `pyjwt` → `jwt`); `[]` turns scanning off (e.g. `agent-base`, which provides `apollo.common`). |
 | `areas` | For drivers: when this package's pin changes, which collection areas need a manual check. |
 | `manual` | Extra checks, `[{ area = "other", reason = "..." }]`, reported whenever the package is in the `# via` chain. |
@@ -162,7 +170,8 @@ A `[packages]` entry:
   script fails open on any change to it and the test fails.
 - **Dependency removed**: delete its entry (the test flags stale entries).
 - **New connection type or integration module**: add the type to `[connection_types]` with its
-  REST v2 name, and map the new module under `[modules]`.
+  REST v2 name, map the new module under `[modules]`, and list the type under the integration's
+  file in `[integration_requirements]`.
 - **New requirements file or Dockerfile stage**: update `[requirements_files]` (and `[targets]`
   for a new shipped target). The test parses the `Dockerfile` (`FROM ... AS`, `COPY
   requirements*.txt`, `COPY --from=`) and checks the mapping matches.

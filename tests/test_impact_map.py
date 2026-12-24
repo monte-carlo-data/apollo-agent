@@ -181,6 +181,7 @@ def test_marker_and_url_pins_parse(repo: FixtureRepo):
     names = {p["name"]: (p["from"], p["to"]) for p in report["changed_packages"]}
     assert names["ibm-db"] == ("3.2.8", "3.2.9")
     assert names["agent-base"][1].endswith("@v0.0.8")
+    assert report["connection_types"] == ALL_TYPES  # agent-base is runtime-wide
     assert report["unmapped_packages"] == []
 
 
@@ -320,6 +321,68 @@ def test_core_requirement_changed_with_the_same_lock_fails_open(repo: FixtureRep
     assert report["changed_files"] == ["requirements/core.in"]
     assert report["connection_types"] == ALL_TYPES
     assert report["platforms"] == ALL_PLATFORMS
+
+
+def _list_cryptography_in(repo: FixtureRepo, *files: str) -> None:
+    """In the lock, have these .in files list cryptography, which only snowflake's driver
+    pulls in."""
+    listed = "".join(f"    #   -r {f}\n" for f in files)
+    repo.replace(
+        "requirements.txt",
+        "    #   -r requirements.in\n    #   snowflake-connector-python",
+        f"{listed}    #   snowflake-connector-python",
+    )
+    repo.commit_base()
+
+
+@pytest.mark.parametrize("package", ["cryptography", "cffi"])
+def test_integration_that_lists_a_package_or_an_ancestor_is_selected(
+    repo: FixtureRepo, package: str
+):
+    # Like an optional dependency: no driver of db2 or glue pulls cryptography in.
+    _list_cryptography_in(
+        repo, "requirements/db2.in", "requirements/glue.in", "requirements/mcp.in"
+    )
+    repo.edit(
+        "requirements.txt",
+        lambda text: re.sub(rf"(?m)^{package}==\S+", f"{package}==99.0", text),
+    )
+    report = repo.analyze()
+    assert report["connection_types"] == ["db2", "glue", "snowflake"]
+    assert report["unmapped_packages"] == []
+    assert report["manual_checks"] == []
+
+
+def test_unknown_integration_file_in_the_lock_fails_open(repo: FixtureRepo):
+    _list_cryptography_in(repo, "requirements/new.in")
+    repo.replace("requirements.txt", "cryptography==50.0.0", "cryptography==50.0.1")
+    report = repo.analyze()
+    assert report["unmapped_packages"] == ["cryptography"]
+    assert report["connection_types"] == ALL_TYPES
+    [check] = report["manual_checks"]
+    assert "requirements/new.in" in check["reason"]
+
+
+@pytest.mark.parametrize(
+    "package, expected", [("ibm-db", ["db2"]), ("cryptography", ALL_TYPES)]
+)
+def test_target_lock_is_read_with_the_main_lock(
+    repo: FixtureRepo, package: str, expected: list[str]
+):
+    # A target's lock only says `-c requirements.txt`; who needs the package is in that file.
+    _split_out_core(repo)
+    lock = "{package}=={version}\n    # via -c requirements.txt\n"
+    repo.edit(
+        "requirements-azure.txt", lambda _: lock.format(package=package, version="1.0")
+    )
+    repo.commit_base()
+    repo.edit(
+        "requirements-azure.txt", lambda _: lock.format(package=package, version="2.0")
+    )
+    report = repo.analyze()
+    assert report["connection_types"] == expected
+    assert report["platforms"] == ["azure"]
+    assert report["unmapped_packages"] == []
 
 
 def test_driver_bump_next_to_core_selects_only_the_driver(repo: FixtureRepo):

@@ -3,14 +3,18 @@
 - every package in a requirements*.in file has a [packages] entry (a new dependency can't go
   unmapped);
 - every requirements*.txt maps to exactly the image targets the Dockerfile installs it into;
+- every requirements/<integration>.in maps to that integration's connection types, and a bump of
+  any pin in the lock selects the connection types of the integrations that need it;
 - every connection type, area, scope and module path the manifest uses is valid.
 
 Skips in the Docker `tests` image, which has neither scripts/ nor the .in files.
 """
 
+import functools
 import importlib.util
 import re
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -109,24 +113,51 @@ def test_package_entries_are_valid():
 def test_shared_requirements_exist():
     # A renamed core.in would otherwise quietly stop selecting every connection type.
     assert MANIFEST.shared_requirements
-    lock = impact_map.parse_requirements_txt((ROOT / "requirements.txt").read_text())
     for path in MANIFEST.shared_requirements:
         assert (ROOT / path).is_file(), path
-        assert any(path in pin.sources for pin in lock.values()), path
+        assert any(path in pin.sources for pin in LOCKS["requirements.txt"].values())
+
+
+def test_every_integration_requirements_file_is_mapped():
+    on_disk = {str(p.relative_to(ROOT)) for p in ROOT.glob("requirements/*.in")}
+    mapped = set(MANIFEST.integration_requirements)
+    assert mapped == on_disk - set(MANIFEST.shared_requirements)
+
+
+def test_integration_requirements_match_the_integration_catalog():
+    catalog = tomllib.loads(
+        (ROOT / "apollo" / "integrations" / "integrations.toml").read_text()
+    )["integrations"]
+    for name, entry in catalog.items():
+        types = MANIFEST.integration_requirements[f"requirements/{name}.in"]
+        assert set(types) <= set(MANIFEST.connection_types), name
+        # The catalog has client types; most, but not all, are named like the REST v2 type.
+        same_name = set(entry["connection_types"]) & set(MANIFEST.connection_types)
+        assert same_name <= set(types), name
+    covered = set().union(*MANIFEST.integration_requirements.values())
+    assert covered == set(MANIFEST.connection_types)
 
 
 # ----------------------------------------------- selection on the repo's own locks
 
+LOCKS = {
+    name: impact_map.parse_requirements_txt((ROOT / name).read_text())
+    for name, targets in MANIFEST.requirements_files.items()
+    if targets
+}
+ALL_TYPES = sorted(MANIFEST.connection_types)
+APOLLO = {
+    str(f.relative_to(ROOT)): f.read_text() for f in (ROOT / "apollo").rglob("*.py")
+}
+
 
 class _BumpedCheckout:
-    """Stands in for impact_map.Git: head is the working tree, base is the same files with
-    ``package`` at another version."""
+    """Stands in for impact_map.Git: head is the working tree, base is the same with
+    ``package`` at another version in ``files``."""
 
-    def __init__(self, package: str, files: list[str]):
+    def __init__(self, package: str, files: tuple[str, ...]):
+        self.package = package
         self.files = files
-        self.pin = re.compile(
-            rf"(?m)^({re.escape(package)}(?![\w.-]).*?(?:==|\.git@))[^\s;#]+"
-        )
 
     def verify_ref(self, ref: str) -> None:
         pass
@@ -135,46 +166,47 @@ class _BumpedCheckout:
         return base
 
     def changed_files(self, base: str, head: str) -> list[str]:
-        return self.files
+        return list(self.files)
 
     def show(self, ref: str, path: str) -> str:
         text = (ROOT / path).read_text()
-        if ref == "head":
+        if ref == "head" or path not in self.files:
             return text
-        before, count = self.pin.subn(r"\g<1>0.0.1", text)
-        assert count == 1, f"{path}: {count} pins"
-        return before
+        lines = text.splitlines()
+        bumped = [
+            f"{self.package}==0.0.1" if self._is_package(line) else line
+            for line in lines
+        ]
+        assert bumped != lines, f"{path} does not list {self.package}"
+        return "\n".join(bumped)
+
+    def _is_package(self, line: str) -> bool:
+        name = re.match(r"[A-Za-z0-9][\w.-]*", line)
+        return bool(name) and impact_map.normalize(name.group()) == self.package
 
     def python_sources(self, ref: str, path: str) -> dict[str, str]:
-        return {
-            str(f.relative_to(ROOT)): f.read_text() for f in (ROOT / path).rglob("*.py")
-        }
+        return APOLLO
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _parse_apollo_once():
+    # The tests below analyze one bump per pin, each of which scans the same apollo/ files.
+    original = impact_map.source_imports
+    impact_map.source_imports = functools.lru_cache(maxsize=None)(original)
+    yield
+    impact_map.source_imports = original
+
+
+@functools.lru_cache(maxsize=None)
 def _bump(package: str, *files: str) -> dict[str, Any]:
-    git = _BumpedCheckout(package, list(files))
+    git = _BumpedCheckout(package, files)
     return impact_map.ImpactMap(git, MANIFEST, "base", "head").analyze()
 
 
-ALL_TYPES = sorted(MANIFEST.connection_types)
-
-
-@pytest.mark.parametrize(
-    "package, files",
-    [
-        # The files of apollo-agent#576, for which Layer 3 did not run (YET-4265).
-        ("agent-base", ["requirements.txt", "requirements/core.in"]),
-        # Pulled in by agent-base, and by some drivers.
-        ("boto3", ["requirements.txt"]),
-        ("botocore", ["requirements.txt"]),
-        ("flask", ["requirements.txt", "requirements/core.in"]),
-        ("jinja2", ["requirements.txt"]),
-        ("urllib3", ["requirements.txt"]),
-    ],
-)
-def test_core_bump_selects_every_connection_type(package: str, files: list[str]):
-    report = _bump(package, *files)
-    assert [p["name"] for p in report["changed_packages"]] == [package]
+def test_agent_base_bump_selects_every_connection_type():
+    # The files of apollo-agent#576, for which Layer 3 did not run (YET-4265).
+    report = _bump("agent-base", "requirements.txt", "requirements/core.in")
+    assert [p["name"] for p in report["changed_packages"]] == ["agent-base"]
     assert report["platforms"] == list(impact_map.ALL_PLATFORMS)
     assert report["connection_types"] == ALL_TYPES
     assert report["unmapped_packages"] == []
@@ -190,43 +222,56 @@ def test_runtime_package_of_one_image_selects_its_platform_only():
 @pytest.mark.parametrize(
     "package, expected",
     [
+        ("boto3", ALL_TYPES),  # agent-base pulls it in
         ("teradatasql", ["teradata"]),
-        ("oracledb", ["oracle"]),
-        (
-            "thrift",  # shared by two integrations
-            ["databricks-metastore-sql-warehouse", "databricks-sql-warehouse", "hive"],
-        ),
+        ("tzlocal", ["clickhouse", "starburst-enterprise", "starburst-galaxy"]),
         ("starlette", []),  # the MCP client: no connection type
     ],
 )
-def test_lock_only_bump_of_an_integration_selects_that_integration(
-    package: str, expected: list[str]
-):
+def test_lock_only_bump(package: str, expected: list[str]):
     assert _bump(package, "requirements.txt")["connection_types"] == expected
+
+
+def test_every_pin_selects_the_integrations_that_need_it():
+    """The rule docs/impact-map.md states, for a lock-only bump of each pin of
+    requirements.txt: the connection types of every file that lists it (all of them for
+    core.in), and of every package that pulls it in."""
+    lock = LOCKS["requirements.txt"]
+    for name, pin in lock.items():
+        report = _bump(name, "requirements.txt")
+        selected = set(report["connection_types"])
+        assert report["unmapped_packages"] == [], name
+        for source in pin.sources:
+            if source in MANIFEST.shared_requirements:
+                assert selected == set(ALL_TYPES), f"{name} is in {source}"
+            else:
+                missing = set(MANIFEST.integration_requirements[source]) - selected
+                assert not missing, f"{name} is in {source}: {missing}"
+        for parent in pin.parents:
+            types = _bump(parent, "requirements.txt")["connection_types"]
+            assert set(types) <= selected, f"{parent} pulls {name} in"
 
 
 def test_only_mcp_and_cloud_sdk_pins_select_no_connection_type():
     """Layer 3 does not run for a pin that selects nothing, so only pins no connection can
-    need may do that. A new one here belongs to core.in, to an integration with
-    connection_types, or (if really none applies) to this list."""
+    need may do that. A new one here belongs to core.in, to an integration with connection
+    types, or (if really none applies) to this list."""
     no_connection = {
         "requirements/mcp.in",
         "requirements/cloud-gcp.in",
         "requirements/cloud-azure.in",
     }
-    lock = impact_map.parse_requirements_txt((ROOT / "requirements.txt").read_text())
-    git = _BumpedCheckout("", [])
-    impact = impact_map.ImpactMap(git, MANIFEST, "base", "head")
-    for name, pin in lock.items():
-        result = impact_map.Result()
-        changed = impact_map.ChangedPackage(name, "0.0.1", pin.version)
-        impact._map_package(changed, [lock, lock], result)
-        if result.shared_packages or result.connection_types:
-            continue
-        owners = set().union(
-            *(lock[a].sources for a in impact._ancestors(name, [lock]) if a in lock)
-        )
-        assert owners and owners <= no_connection, f"{name}: {sorted(owners)}"
+    for name, pin in LOCKS["requirements.txt"].items():
+        if not _bump(name, "requirements.txt")["connection_types"]:
+            assert pin.sources <= no_connection, name
+
+
+@pytest.mark.parametrize("path", sorted(LOCKS.keys() - {"requirements.txt"}))
+def test_target_lock_bump_selects_what_the_same_bump_in_the_main_lock_does(path: str):
+    # The target's lock says only `-c requirements.txt` for these, not who needs them.
+    for name in LOCKS[path].keys() & LOCKS["requirements.txt"].keys():
+        main = set(_bump(name, "requirements.txt")["connection_types"])
+        assert main <= set(_bump(name, path)["connection_types"]), name
 
 
 def test_connection_types_are_rest_v2_style():

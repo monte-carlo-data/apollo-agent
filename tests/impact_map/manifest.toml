@@ -15,6 +15,11 @@ azure = ["azure"]
 "requirements-azure.txt" = ["azure"]
 "requirements-dev.txt" = []
 
+[integration_requirements]
+"requirements/db2.in" = ["db2"]
+"requirements/glue.in" = ["glue"]
+"requirements/mcp.in" = []
+
 [connection_types]
 db2 = ["metadata_collection", "monitors"]
 glue = ["metadata_collection"]
