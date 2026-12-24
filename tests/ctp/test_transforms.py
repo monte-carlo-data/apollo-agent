@@ -191,7 +191,7 @@ class TestLoadPrivateKeyTransform(TestCase):
 
 
 import base64
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from apollo.integrations.ctp.transforms.oauth import OAuthTransform
 
@@ -816,7 +816,9 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
     def test_ambient_session_uses_region_and_no_sts(self, mock_boto3, mock_assume):
         self._mock_clients(mock_boto3)
         self._execute(_REDSHIFT_RAW)
-        mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
+        mock_boto3.Session.assert_called_once_with(
+            botocore_session=ANY, region_name="us-east-1"
+        )
         mock_assume.assert_not_called()
 
     def test_client_has_a_connect_timeout(self, mock_boto3, mock_assume):
