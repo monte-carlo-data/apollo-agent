@@ -18,6 +18,14 @@ from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
 STORAGE_ACCESS_KEY_FILE_ENV_VAR = f"{STORAGE_ACCESS_KEY_ENV_VAR}_FILE"
 STORAGE_SECRET_KEY_FILE_ENV_VAR = f"{STORAGE_SECRET_KEY_ENV_VAR}_FILE"
 
+# boto3 1.36+ adds a CRC32 to every upload by default, over HTTPS as an aws-chunked trailer,
+# and asks for a checksum on every read. Some S3-compatible storage rejects those requests, so
+# send checksums only where the API requires one. The SigV4 signature still covers the body.
+_CHECKSUM_CONFIG = Config(
+    request_checksum_calculation="when_required",
+    response_checksum_validation="when_required",
+)
+
 
 class S3CompatibleReaderWriter(S3BaseReaderWriter):
     """
@@ -64,6 +72,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
+            config=_CHECKSUM_CONFIG,
         )
 
     @cached_property
@@ -72,7 +81,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         Creates a new S3-compatible client initialized with the custom endpoint URL,
         required for pre-signed urls. S3-compatible storage uses the same endpoint for all operations.
         """
-        config = Config(signature_version="s3v4")
+        config = _CHECKSUM_CONFIG.merge(Config(signature_version="s3v4"))
         return boto3.client(
             "s3",
             endpoint_url=self._endpoint_url,
@@ -92,6 +101,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
+            config=_CHECKSUM_CONFIG,
         )
 
     def is_bucket_private(self) -> bool:
@@ -111,7 +121,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
             aws_secret_access_key=self._secret_key,
-            config=config,
+            config=_CHECKSUM_CONFIG.merge(config),
         )
 
 

@@ -1,7 +1,11 @@
+import hashlib
 import os
 import tempfile
 from unittest import TestCase
-from unittest.mock import patch, ANY
+from unittest.mock import patch, ANY, Mock
+
+from botocore.awsrequest import AWSResponse, HeadersDict
+from botocore.httpsession import URLLib3Session
 
 from apollo.agent.agent import Agent
 from apollo.common.agent.constants import (
@@ -18,6 +22,7 @@ from apollo.common.agent.env_vars import (
 )
 from apollo.agent.logging_utils import LoggingUtils
 from apollo.common.agent.models import AgentConfigurationError
+from apollo.integrations.aws.aws_utils import get_boto_config
 from apollo.integrations.s3_compatible.s3_compatible_reader_writer import (
     STORAGE_ACCESS_KEY_FILE_ENV_VAR,
     STORAGE_SECRET_KEY_FILE_ENV_VAR,
@@ -118,6 +123,7 @@ class StorageS3CompatibleTests(TestCase):
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id=_TEST_ACCESS_KEY,
             aws_secret_access_key=_TEST_SECRET_KEY,
+            config=ANY,
         )
 
     @patch.dict(
@@ -168,6 +174,7 @@ class StorageS3CompatibleTests(TestCase):
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id=_TEST_ACCESS_KEY,
             aws_secret_access_key=_TEST_SECRET_KEY,
+            config=ANY,
         )
 
     def test_missing_bucket_name(self):
@@ -275,6 +282,7 @@ class S3CompatibleKeysFromFilesTests(TestCase):
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id="file-access-key",
             aws_secret_access_key="file-secret-key",
+            config=ANY,
         )
 
     @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer.boto3.client")
@@ -319,3 +327,91 @@ class S3CompatibleKeysFromFilesTests(TestCase):
                 S3CompatibleReaderWriter()
         self.assertIn(STORAGE_ACCESS_KEY_FILE_ENV_VAR, str(context.exception))
         self.assertIn(STORAGE_ACCESS_KEY_ENV_VAR, str(context.exception))
+
+
+@patch.dict(
+    os.environ,
+    {
+        STORAGE_BUCKET_NAME_ENV_VAR: "test-bucket",
+        STORAGE_ENDPOINT_URL_ENV_VAR: "https://storage.example.test",
+        STORAGE_ACCESS_KEY_ENV_VAR: "fake-access-key",
+        STORAGE_SECRET_KEY_ENV_VAR: "fake-secret-key",
+        "AWS_DEFAULT_REGION": "us-east-1",
+    },
+)
+class S3CompatibleChecksumTests(TestCase):
+    """
+    boto3 1.36+ sends a CRC32 with every upload, over HTTPS as an aws-chunked trailer, and
+    some S3-compatible storage rejects it. These build real clients: a mocked boto3 can't
+    show what goes on the wire.
+    """
+
+    def test_every_client_sends_checksums_only_when_required(self):
+        rw = S3CompatibleReaderWriter()
+        clients = {
+            "s3_client": rw.s3_client,
+            "s3_regional_client": rw.s3_regional_client,
+            "s3_resource": rw.s3_resource.meta.client,
+            "with_config": rw._get_s3_client_with_config(
+                get_boto_config(connect_timeout=1, max_attempts=1)
+            ),
+        }
+        for name, client in clients.items():
+            with self.subTest(name):
+                config = client.meta.config
+                self.assertEqual("when_required", config.request_checksum_calculation)
+                self.assertEqual("when_required", config.response_checksum_validation)
+
+        self.assertEqual(
+            "s3v4", clients["s3_regional_client"].meta.config.signature_version
+        )
+        self.assertEqual(1, clients["with_config"].meta.config.connect_timeout)
+        self.assertEqual("standard", clients["with_config"].meta.config.retries["mode"])
+
+    def _requests(self, call) -> list:
+        """The HTTP requests `call` makes, answered with an empty 200."""
+        requests = []
+
+        def send(_, request):
+            requests.append(request)
+            raw = Mock(stream=lambda *_, **__: iter([b""]), read=lambda *_: b"")
+            return AWSResponse(request.url, 200, HeadersDict({"ETag": '"x"'}), raw)
+
+        with patch.object(URLLib3Session, "send", send):
+            call(S3CompatibleReaderWriter())
+        return requests
+
+    def _assert_plain_upload(self, request, content: bytes):
+        headers = {k.lower(): _text(v) for k, v in request.headers.items()}
+        self.assertNotIn("content-encoding", headers)
+        self.assertNotIn("transfer-encoding", headers)
+        self.assertEqual([], [k for k in headers if k.startswith("x-amz-checksum")])
+        self.assertNotIn("x-amz-trailer", headers)
+        self.assertNotIn("x-amz-sdk-checksum-algorithm", headers)
+        # without a checksum, the signature is what covers the body
+        self.assertEqual(
+            hashlib.sha256(content).hexdigest(), headers["x-amz-content-sha256"]
+        )
+
+    def test_write_sends_a_plain_body(self):
+        (request,) = self._requests(lambda rw: rw.write("key", b"content"))
+        self.assertEqual("PUT", request.method)
+        self._assert_plain_upload(request, b"content")
+
+    def test_upload_file_sends_a_plain_body(self):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"content")
+            f.flush()
+            (request,) = self._requests(lambda rw: rw.upload_file("key", f.name))
+        self.assertEqual("PUT", request.method)
+        self._assert_plain_upload(request, b"content")
+
+    def test_read_does_not_ask_for_a_checksum(self):
+        (request,) = self._requests(lambda rw: rw.read("key"))
+        self.assertNotIn(
+            "x-amz-checksum-mode", {k.lower() for k in request.headers.keys()}
+        )
+
+
+def _text(value: bytes | str) -> str:
+    return value.decode() if isinstance(value, bytes) else value

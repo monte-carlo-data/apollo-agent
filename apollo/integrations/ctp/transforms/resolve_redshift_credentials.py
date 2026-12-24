@@ -2,7 +2,11 @@ from typing import Any, Optional
 
 import boto3
 
-from apollo.integrations.aws.aws_utils import assume_role, get_boto_config
+from apollo.integrations.aws.aws_utils import (
+    assume_role,
+    create_botocore_session,
+    get_boto_config,
+)
 from apollo.integrations.ctp.errors import CtpPipelineError
 from apollo.integrations.ctp.models import PipelineState, TransformStep
 from apollo.integrations.ctp.template import TemplateEngine
@@ -270,7 +274,9 @@ def _create_session(
     (the global endpoint is unreachable over PrivateLink), else the global one.
     """
     if not assumable_role:
-        return boto3.Session(region_name=aws_region)
+        return boto3.Session(
+            botocore_session=create_botocore_session(), region_name=aws_region
+        )
     try:
         assumed = assume_role(
             assumable_role,

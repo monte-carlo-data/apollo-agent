@@ -101,8 +101,9 @@ class StorageS3Tests(TestCase):
             STORAGE_TYPE_ENV_VAR: "S3",
         },
     )
-    @patch("boto3.client")
-    def test_regional_client(self, mock_boto_client):
+    @patch("apollo.integrations.s3.s3_reader_writer.default_aws_session")
+    def test_regional_client(self, mock_session):
+        mock_boto_client = mock_session.return_value.client
         rw = S3ReaderWriter()
         _ = rw.s3_regional_client
         mock_boto_client.assert_called_with(
