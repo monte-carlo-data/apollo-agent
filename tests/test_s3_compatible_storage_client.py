@@ -1,8 +1,10 @@
 import hashlib
+import io
 import os
 import tempfile
 from unittest import TestCase
-from unittest.mock import patch, ANY, Mock
+from unittest.mock import patch, ANY
+from urllib.parse import urlparse
 
 from botocore.awsrequest import AWSResponse, HeadersDict
 from botocore.httpsession import URLLib3Session
@@ -23,10 +25,12 @@ from apollo.common.agent.env_vars import (
 from apollo.agent.logging_utils import LoggingUtils
 from apollo.common.agent.models import AgentConfigurationError
 from apollo.integrations.aws.aws_utils import get_boto_config
+from apollo.integrations.storage.base_storage_client import BaseStorageClient
 from apollo.integrations.s3_compatible.s3_compatible_reader_writer import (
     STORAGE_ACCESS_KEY_FILE_ENV_VAR,
     STORAGE_SECRET_KEY_FILE_ENV_VAR,
     S3CompatibleReaderWriter,
+    _aws_session,
 )
 
 _TEST_BUCKET_NAME = "test_bucket"
@@ -114,16 +118,15 @@ class StorageS3CompatibleTests(TestCase):
             STORAGE_SECRET_KEY_ENV_VAR: _TEST_SECRET_KEY,
         },
     )
-    @patch("boto3.client")
-    def test_client_configured_with_endpoint_and_credentials(self, mock_boto_client):
+    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer._aws_session")
+    def test_client_configured_with_endpoint_and_credentials(self, mock_session):
         rw = S3CompatibleReaderWriter()
         _ = rw.s3_client
-        mock_boto_client.assert_called_with(
+        mock_session.return_value.client.assert_called_with(
             "s3",
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id=_TEST_ACCESS_KEY,
             aws_secret_access_key=_TEST_SECRET_KEY,
-            config=ANY,
         )
 
     @patch.dict(
@@ -137,11 +140,11 @@ class StorageS3CompatibleTests(TestCase):
             STORAGE_SECRET_KEY_ENV_VAR: _TEST_SECRET_KEY,
         },
     )
-    @patch("boto3.client")
-    def test_regional_client(self, mock_boto_client):
+    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer._aws_session")
+    def test_regional_client(self, mock_session):
         rw = S3CompatibleReaderWriter()
         _ = rw.s3_regional_client
-        mock_boto_client.assert_called_with(
+        mock_session.return_value.client.assert_called_with(
             "s3",
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id=_TEST_ACCESS_KEY,
@@ -149,7 +152,8 @@ class StorageS3CompatibleTests(TestCase):
             config=ANY,
         )
         self.assertEqual(
-            "s3v4", mock_boto_client.call_args[1]["config"].signature_version
+            "s3v4",
+            mock_session.return_value.client.call_args[1]["config"].signature_version,
         )
 
     @patch.dict(
@@ -163,18 +167,15 @@ class StorageS3CompatibleTests(TestCase):
             STORAGE_SECRET_KEY_ENV_VAR: _TEST_SECRET_KEY,
         },
     )
-    @patch("boto3.resource")
-    def test_resource_configured_with_endpoint_and_credentials(
-        self, mock_boto_resource
-    ):
+    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer._aws_session")
+    def test_resource_configured_with_endpoint_and_credentials(self, mock_session):
         rw = S3CompatibleReaderWriter()
         _ = rw.s3_resource
-        mock_boto_resource.assert_called_with(
+        mock_session.return_value.resource.assert_called_with(
             "s3",
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id=_TEST_ACCESS_KEY,
             aws_secret_access_key=_TEST_SECRET_KEY,
-            config=ANY,
         )
 
     def test_missing_bucket_name(self):
@@ -273,27 +274,26 @@ class S3CompatibleKeysFromFilesTests(TestCase):
         env.update(self._env)
         return env
 
-    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer.boto3.client")
-    def test_keys_read_from_files(self, mock_boto_client):
+    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer._aws_session")
+    def test_keys_read_from_files(self, mock_session):
         with patch.dict(os.environ, self._env_without_key_vars(), clear=True):
             S3CompatibleReaderWriter().s3_client
-        mock_boto_client.assert_called_with(
+        mock_session.return_value.client.assert_called_with(
             "s3",
             endpoint_url=_TEST_ENDPOINT_URL,
             aws_access_key_id="file-access-key",
             aws_secret_access_key="file-secret-key",
-            config=ANY,
         )
 
-    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer.boto3.client")
-    def test_new_reader_reads_current_file(self, mock_boto_client):
+    @patch("apollo.integrations.s3_compatible.s3_compatible_reader_writer._aws_session")
+    def test_new_reader_reads_current_file(self, mock_session):
         with patch.dict(os.environ, self._env_without_key_vars(), clear=True):
             S3CompatibleReaderWriter().s3_client
             self._write(self._secret_key_file, "rotated-secret-key")
             S3CompatibleReaderWriter().s3_client
         self.assertEqual(
             "rotated-secret-key",
-            mock_boto_client.call_args.kwargs["aws_secret_access_key"],
+            mock_session.return_value.client.call_args.kwargs["aws_secret_access_key"],
         )
 
     def test_missing_file(self):
@@ -329,26 +329,97 @@ class S3CompatibleKeysFromFilesTests(TestCase):
         self.assertIn(STORAGE_ACCESS_KEY_ENV_VAR, str(context.exception))
 
 
-@patch.dict(
-    os.environ,
-    {
-        STORAGE_BUCKET_NAME_ENV_VAR: "test-bucket",
-        STORAGE_ENDPOINT_URL_ENV_VAR: "https://storage.example.test",
-        STORAGE_ACCESS_KEY_ENV_VAR: "fake-access-key",
-        STORAGE_SECRET_KEY_ENV_VAR: "fake-secret-key",
-        "AWS_DEFAULT_REGION": "us-east-1",
-    },
-)
-class S3CompatibleChecksumTests(TestCase):
+_MB = 1024 * 1024
+_CHECKSUM_CONFIG_ENV = "AWS_REQUEST_CHECKSUM_CALCULATION"
+_VALIDATION_CONFIG_ENV = "AWS_RESPONSE_CHECKSUM_VALIDATION"
+
+
+class _RawBody(io.BytesIO):
+    def stream(self, *_, **__):
+        yield self.read()
+
+
+class _FakeStore:
+    """
+    Answers botocore's HTTP requests from `objects` and records them. Like some S3-compatible
+    storage, it refuses a range on an empty object with a 416 whose code isn't AWS's
+    `InvalidRange`.
+    """
+
+    def __init__(self, objects: dict[str, bytes] | None = None):
+        self._objects = objects or {}
+        self.requests = []
+
+    def send(self, request) -> AWSResponse:
+        self.requests.append(request)
+        headers = {"ETag": '"etag"'}
+        status, body = 200, b""
+        if request.method in ("GET", "HEAD"):
+            key = urlparse(request.url).path.removeprefix("/test-bucket/")
+            if key not in self._objects:
+                status, body = 404, b"<Error><Code>NoSuchKey</Code></Error>"
+            else:
+                status, body = self._get(self._objects[key], request, headers)
+        headers["Content-Length"] = str(len(body))
+        if request.method == "HEAD":
+            body = b""
+        return AWSResponse(request.url, status, HeadersDict(headers), _RawBody(body))
+
+    @staticmethod
+    def _get(content: bytes, request, headers: dict[str, str]) -> tuple[int, bytes]:
+        range_header = _headers(request).get("range")
+        if not range_header:
+            return 200, content
+        first, last = range_header.removeprefix("bytes=").split("-")
+        start = int(first)
+        if start >= len(content):
+            return 416, b"<Error><Code>RangeNotSatisfiable</Code></Error>"
+        part = content[start : int(last) + 1 if last else None]
+        end = start + len(part) - 1
+        headers["Content-Range"] = f"bytes {start}-{end}/{len(content)}"
+        return 206, part
+
+
+def _headers(request) -> dict[str, str]:
+    return {
+        k.lower(): v.decode() if isinstance(v, bytes) else v
+        for k, v in request.headers.items()
+    }
+
+
+class S3CompatibleRequestsTests(TestCase):
     """
     boto3 1.36+ sends a CRC32 with every upload, over HTTPS as an aws-chunked trailer, and
     some S3-compatible storage rejects it. These build real clients: a mocked boto3 can't
     show what goes on the wire.
     """
 
-    def test_every_client_sends_checksums_only_when_required(self):
+    def setUp(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+        env.update(
+            {
+                STORAGE_BUCKET_NAME_ENV_VAR: "test-bucket",
+                STORAGE_ENDPOINT_URL_ENV_VAR: "https://storage.example.test",
+                STORAGE_ACCESS_KEY_ENV_VAR: "fake-access-key",
+                STORAGE_SECRET_KEY_ENV_VAR: "fake-secret-key",
+                "AWS_DEFAULT_REGION": "us-east-1",
+                "AWS_CONFIG_FILE": os.devnull,
+                "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+            }
+        )
+        env_patch = patch.dict(os.environ, env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        _aws_session.cache_clear()
+        self.addCleanup(_aws_session.cache_clear)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._path = os.path.join(tmp.name, "file")
+
+    @staticmethod
+    def _clients() -> dict:
         rw = S3CompatibleReaderWriter()
-        clients = {
+        return {
             "s3_client": rw.s3_client,
             "s3_regional_client": rw.s3_regional_client,
             "s3_resource": rw.s3_resource.meta.client,
@@ -356,33 +427,51 @@ class S3CompatibleChecksumTests(TestCase):
                 get_boto_config(connect_timeout=1, max_attempts=1)
             ),
         }
-        for name, client in clients.items():
+
+    def _assert_checksum_settings(self, calculation: str, validation: str):
+        for name, client in self._clients().items():
             with self.subTest(name):
                 config = client.meta.config
-                self.assertEqual("when_required", config.request_checksum_calculation)
-                self.assertEqual("when_required", config.response_checksum_validation)
+                self.assertEqual(calculation, config.request_checksum_calculation)
+                self.assertEqual(validation, config.response_checksum_validation)
 
+    def test_every_client_uses_checksums_only_when_required(self):
+        self._assert_checksum_settings("when_required", "when_required")
+
+    def test_clients_keep_their_own_config(self):
+        clients = self._clients()
         self.assertEqual(
             "s3v4", clients["s3_regional_client"].meta.config.signature_version
         )
         self.assertEqual(1, clients["with_config"].meta.config.connect_timeout)
         self.assertEqual("standard", clients["with_config"].meta.config.retries["mode"])
 
-    def _requests(self, call) -> list:
-        """The HTTP requests `call` makes, answered with an empty 200."""
-        requests = []
+    def test_checksum_env_vars_win(self):
+        with patch.dict(os.environ, {_CHECKSUM_CONFIG_ENV: "when_supported"}):
+            self._assert_checksum_settings("when_supported", "when_required")
+        with patch.dict(os.environ, {_VALIDATION_CONFIG_ENV: "when_supported"}):
+            self._assert_checksum_settings("when_required", "when_supported")
 
-        def send(_, request):
-            requests.append(request)
-            raw = Mock(stream=lambda *_, **__: iter([b""]), read=lambda *_: b"")
-            return AWSResponse(request.url, 200, HeadersDict({"ETag": '"x"'}), raw)
+    def test_checksum_shared_config_wins(self):
+        with open(self._path, "w") as f:
+            f.write(
+                "[default]\n"
+                "request_checksum_calculation = when_supported\n"
+                "response_checksum_validation = when_supported\n"
+            )
+        with patch.dict(os.environ, {"AWS_CONFIG_FILE": self._path}):
+            self._assert_checksum_settings("when_supported", "when_supported")
 
-        with patch.object(URLLib3Session, "send", send):
+    @staticmethod
+    def _run(call, store: _FakeStore) -> list:
+        with patch.object(
+            URLLib3Session, "send", lambda _, request: store.send(request)
+        ):
             call(S3CompatibleReaderWriter())
-        return requests
+        return store.requests
 
     def _assert_plain_upload(self, request, content: bytes):
-        headers = {k.lower(): _text(v) for k, v in request.headers.items()}
+        headers = _headers(request)
         self.assertNotIn("content-encoding", headers)
         self.assertNotIn("transfer-encoding", headers)
         self.assertEqual([], [k for k in headers if k.startswith("x-amz-checksum")])
@@ -394,24 +483,58 @@ class S3CompatibleChecksumTests(TestCase):
         )
 
     def test_write_sends_a_plain_body(self):
-        (request,) = self._requests(lambda rw: rw.write("key", b"content"))
+        (request,) = self._run(lambda rw: rw.write("key", b"content"), _FakeStore())
         self.assertEqual("PUT", request.method)
         self._assert_plain_upload(request, b"content")
 
     def test_upload_file_sends_a_plain_body(self):
-        with tempfile.NamedTemporaryFile() as f:
+        with open(self._path, "wb") as f:
             f.write(b"content")
-            f.flush()
-            (request,) = self._requests(lambda rw: rw.upload_file("key", f.name))
+        (request,) = self._run(
+            lambda rw: rw.upload_file("key", self._path), _FakeStore()
+        )
         self.assertEqual("PUT", request.method)
         self._assert_plain_upload(request, b"content")
 
+    def test_write_sends_a_checksum_when_the_customer_asks(self):
+        with patch.dict(os.environ, {_CHECKSUM_CONFIG_ENV: "when_supported"}):
+            (request,) = self._run(lambda rw: rw.write("key", b"content"), _FakeStore())
+        self.assertEqual("CRC32", _headers(request)["x-amz-sdk-checksum-algorithm"])
+
     def test_read_does_not_ask_for_a_checksum(self):
-        (request,) = self._requests(lambda rw: rw.read("key"))
-        self.assertNotIn(
-            "x-amz-checksum-mode", {k.lower() for k in request.headers.keys()}
+        (request,) = self._run(lambda rw: rw.read("key"), _FakeStore({"key": b"x"}))
+        self.assertNotIn("x-amz-checksum-mode", _headers(request))
+
+    def test_downloads(self):
+        for method in ("download_file", "managed_download"):
+            for name, content in (
+                ("empty", b""),
+                ("small", b"content"),
+                ("ranged", os.urandom(17 * _MB)),
+            ):
+                with self.subTest(method=method, object=name):
+                    store = _FakeStore({"key": content})
+                    requests = self._run(
+                        lambda rw: getattr(rw, method)("key", self._path), store
+                    )
+                    with open(self._path, "rb") as f:
+                        self.assertEqual(content, f.read())
+                    for request in requests:
+                        self.assertNotIn("x-amz-checksum-mode", _headers(request))
+
+    def test_empty_download_replaces_an_existing_file(self):
+        with open(self._path, "wb") as f:
+            f.write(b"old content")
+        self._run(
+            lambda rw: rw.download_file("key", self._path), _FakeStore({"key": b""})
         )
+        self.assertEqual(0, os.path.getsize(self._path))
 
-
-def _text(value: bytes | str) -> str:
-    return value.decode() if isinstance(value, bytes) else value
+    def test_download_of_a_missing_object(self):
+        for method in ("download_file", "managed_download"):
+            with self.subTest(method), self.assertRaises(
+                BaseStorageClient.NotFoundError
+            ):
+                self._run(
+                    lambda rw: getattr(rw, method)("key", self._path), _FakeStore()
+                )

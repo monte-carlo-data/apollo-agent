@@ -1,5 +1,6 @@
 import os
 import tempfile
+from datetime import timedelta
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
@@ -254,6 +255,10 @@ class TestAmbientCredentialsStsEndpoint(TestCase):
     def _calls():
         return {
             "storage": lambda: S3ReaderWriter().s3_client.list_buckets(),
+            # with an endpoint of its own, so only the regional client gets credentials
+            "storage presigned url": lambda: S3ReaderWriter().generate_presigned_url(
+                "key", timedelta(seconds=60)
+            ),
             "storage resource": lambda: S3ReaderWriter().s3_resource.meta.client.list_buckets(),
             "storage check": lambda: S3ReaderWriter().check_storage_access(),
             "aws connection": lambda: BaseAwsProxyClient(

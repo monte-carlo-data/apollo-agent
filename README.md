@@ -107,14 +107,26 @@ with the following body:
 ```
 
 #### S3-compatible storage and checksums
-With `MCD_STORAGE=S3_COMPATIBLE` (MinIO, Ceph and others) the agent sets boto3's `request_checksum_calculation`
-and `response_checksum_validation` to `when_required`. By default boto3 1.36 and later adds a CRC32 to every upload,
-over HTTPS as an `aws-chunked` trailer, and some S3-compatible storage rejects those requests.
+By default boto3 1.36 and later adds a CRC32 to every upload, over HTTPS as an `aws-chunked` trailer, and asks for a
+checksum on every read. Some S3-compatible storage rejects those requests, so with `MCD_STORAGE=S3_COMPATIBLE` (MinIO,
+Ceph and others) the agent sends checksums only where the API requires one (`when_required`).
 
-The trade-off: the storage gets no separate checksum to verify, and downloads are not checked against one. The request
-signature still covers the uploaded content. Uploads carry no `Content-MD5` either, so storage that insists on a
-checksum header (for example for Object Lock) can refuse them. The `AWS_REQUEST_CHECKSUM_CALCULATION` and
-`AWS_RESPONSE_CHECKSUM_VALIDATION` environment variables don't change this. `MCD_STORAGE=S3` keeps boto3's defaults.
+Uploads then carry neither a checksum nor a `Content-MD5`; the request signature still covers their content. If your
+storage requires one of those headers, for example for Object Lock, turn boto3's checksums back on:
+```shell
+AWS_REQUEST_CHECKSUM_CALCULATION=when_supported
+AWS_RESPONSE_CHECKSUM_VALIDATION=when_supported
+```
+
+`MCD_STORAGE=S3` keeps boto3's defaults, as Amazon S3 supports them. If you use it with other storage, through
+`AWS_ENDPOINT_URL` or `AWS_ENDPOINT_URL_S3`, and that storage rejects the checksums, set both variables to
+`when_required`.
+
+#### STS endpoint
+To assume a role, or to get its own credentials from a web identity token (EKS), the agent calls the global endpoint
+`sts.amazonaws.com` by default in most AWS regions. Set `AWS_STS_REGIONAL_ENDPOINTS=regional` to call the endpoint of
+the agent's region instead (`sts.<region>.amazonaws.com`, from `AWS_DEFAULT_REGION`), for example when the agent
+reaches STS through a VPC endpoint (PrivateLink).
 
 ## Adding new integrations
 You can use `BqProxyClient` as a reference, basically you just need to:

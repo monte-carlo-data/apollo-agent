@@ -20,6 +20,7 @@ from apollo.common.agent.env_vars import (
 )
 from apollo.agent.logging_utils import LoggingUtils
 from apollo.agent.utils import AgentUtils
+from apollo.integrations.aws.aws_utils import default_aws_session, get_boto_config
 from apollo.integrations.s3.s3_reader_writer import S3ReaderWriter
 from apollo.interfaces.cloudrun.metadata_service import (
     GCP_PLATFORM_INFO_KEY_SERVICE_NAME,
@@ -114,3 +115,34 @@ class StorageS3Tests(TestCase):
         self.assertEqual(
             "s3v4", mock_boto_client.call_args[1]["config"].signature_version
         )
+
+    def test_clients_keep_the_sdk_checksum_defaults(self):
+        # S3 needs a checksum or a Content-MD5 to upload under an Object Lock retention.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AWS_")}
+        env.update(
+            {
+                STORAGE_BUCKET_NAME_ENV_VAR: _TEST_BUCKET_NAME,
+                "AWS_ACCESS_KEY_ID": "fake-access-key",
+                "AWS_SECRET_ACCESS_KEY": "fake-secret-key",
+                "AWS_DEFAULT_REGION": "us-east-1",
+                "AWS_CONFIG_FILE": os.devnull,
+                "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+            }
+        )
+        default_aws_session.cache_clear()
+        self.addCleanup(default_aws_session.cache_clear)
+        with patch.dict(os.environ, env, clear=True):
+            rw = S3ReaderWriter()
+            clients = {
+                "s3_client": rw.s3_client,
+                "s3_regional_client": rw.s3_regional_client,
+                "s3_resource": rw.s3_resource.meta.client,
+                "with_config": rw._get_s3_client_with_config(
+                    get_boto_config(connect_timeout=1, max_attempts=1)
+                ),
+            }
+        for name, client in clients.items():
+            with self.subTest(name):
+                config = client.meta.config
+                self.assertEqual("when_supported", config.request_checksum_calculation)
+                self.assertEqual("when_supported", config.response_checksum_validation)
