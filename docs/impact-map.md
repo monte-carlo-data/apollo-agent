@@ -125,9 +125,12 @@ at the same version: the full images have the same packages as before. (A custom
 change when a package moves, because its selection follows the `.in` files; the slim jobs cover
 that.)
 
-**Removing or renaming an integration's `.in` file** is not a fail-open. A package that is gone
-from the lock selects nothing for that integration, which no longer exists. A package that is
-still installed selects whoever needs it in the new lock, like any other.
+**Removing or renaming a `requirements/*.in` file** is not a fail-open. A file that only the base
+lock names, with no manifest entry at head, is treated as a removed integration. A package that
+is still installed selects whoever needs it in the new lock, like any other. A package that is
+gone from the lock selects nothing for that file, even when the file was only renamed. So a PR
+that renames a requirements file and also removes one of its packages does not validate the
+removal: do the rename in its own PR.
 
 ### Known limitations
 
