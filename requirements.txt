@@ -175,7 +175,7 @@ grpc-google-iam-v1==0.14.3
     # via
     #   google-cloud-dataform
     #   google-cloud-secret-manager
-grpcio==1.85.1
+grpcio==1.85.5
     # via
     #   -r requirements/cloud-gcp.in
     #   -r requirements/gcp-dataform.in
