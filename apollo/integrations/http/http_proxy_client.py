@@ -37,10 +37,50 @@ _HTTP_REDACTED_ATTRIBUTES = [
 
 # Response headers never returned via response_headers: naming one would let a
 # remote operation pull session or credential material out of the agent's
-# environment.
-_RESTRICTED_RESPONSE_HEADERS = frozenset(
-    {"authorization", "set-cookie", "www-authenticate"}
+# environment. Matched on substrings of the lowercased name so whole families
+# of credential-bearing headers (Authorization, Set-Cookie, X-Auth-Token,
+# X-CSRF-Token, ...) are blocked without a release per header, while benign
+# ones (Location, Retry-After, ETag, request ids) still get through.
+# Operators extend the list via MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS.
+_DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS = (
+    "cookie",
+    "auth",
+    "token",
+    "secret",
+    "session",
+    "signature",
+    "credential",
+    "api-key",
+    "apikey",
 )
+
+_ENV_RESTRICTED_RESPONSE_HEADER_PARTS = "MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS"
+
+
+def _load_extra_restricted_response_header_parts() -> Tuple[str, ...]:
+    # Comma-separated, lowercased, stripped; blank entries are skipped so a
+    # stray comma never becomes a match-everything empty substring.
+    raw = os.environ.get(_ENV_RESTRICTED_RESPONSE_HEADER_PARTS, "")
+    parts = tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    if parts:
+        _logger.info(
+            "response_headers deny list extended with %d part(s) from %s",
+            len(parts),
+            _ENV_RESTRICTED_RESPONSE_HEADER_PARTS,
+        )
+    return parts
+
+
+_RESTRICTED_RESPONSE_HEADER_PARTS = (
+    _DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS
+    + _load_extra_restricted_response_header_parts()
+)
+
+
+def _is_restricted_response_header(name: str) -> bool:
+    lowered = name.lower()
+    return any(part in lowered for part in _RESTRICTED_RESPONSE_HEADER_PARTS)
+
 
 _RRI = dict(
     tries=2,
@@ -189,8 +229,11 @@ class HttpProxyClient(BaseProxyClient):
             the body. When set, the return value is a dict ``{"body": <parsed body>,
             "headers": {<name>: <value>}}`` where ``headers`` holds only the requested
             names, looked up case-insensitively (keys keep the caller's casing; a name
-            the server did not send is absent). A small set of credential-bearing
-            headers (Authorization, Set-Cookie, WWW-Authenticate) is never returned.
+            the server did not send is absent). Headers whose lowercased name
+            contains a restricted part (Authorization, Set-Cookie, X-Auth-Token,
+            ...) are never returned; operators extend the parts via the
+            ``MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS`` env var (read once at
+            import time).
         :return: the JSON-decoded response (response_format="json") or the raw body string
             (response_format="text"); a successful response with an empty body (e.g. 202/204)
             yields ``None`` (json) / ``""`` (text). With ``response_headers`` set, that body
@@ -265,7 +308,7 @@ class HttpProxyClient(BaseProxyClient):
             "headers": {
                 name: value
                 for name in response_headers
-                if name.lower() not in _RESTRICTED_RESPONSE_HEADERS
+                if not _is_restricted_response_header(name)
                 and (value := response.headers.get(name)) is not None
             },
         }

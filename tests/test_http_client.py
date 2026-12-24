@@ -19,6 +19,7 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_VALUE_REDACTED,
 )
 from apollo.agent.logging_utils import LoggingUtils
+from apollo.integrations.http import http_proxy_client
 from apollo.integrations.http.http_proxy_client import (
     HttpClientError,
     HttpProxyClient,
@@ -810,8 +811,10 @@ class TestHttpClient(TestCase):
 
     @patch("requests.request")
     def test_do_request_response_headers_deny_list(self, mock_request):
-        # Credential-bearing headers (Set-Cookie, Authorization,
-        # WWW-Authenticate) are never returned, even when requested by name.
+        # Credential-bearing headers are never returned, even when requested
+        # by name. The deny list matches on parts of the lowercased name, so
+        # whole families (X-Auth-Token, X-CSRF-Token, X-Amz-Security-Token,
+        # Authentication-Info, Proxy-Authenticate, ...) are covered.
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
         mock_response.content = b'{"ok": true}'
@@ -819,9 +822,21 @@ class TestHttpClient(TestCase):
         mock_response.headers = CaseInsensitiveDict(
             {
                 "Location": "https://test.com/x",
+                "Retry-After": "30",
+                "ETag": '"abc"',
                 "Set-Cookie": "session=secret",
                 "Authorization": "Bearer secret",
                 "WWW-Authenticate": "Basic realm=secret",
+                "X-Auth-Token": "secret",
+                "X-Subject-Token": "secret",
+                "X-CSRF-Token": "secret",
+                "X-Amz-Security-Token": "secret",
+                "Authentication-Info": "secret",
+                "Proxy-Authenticate": "secret",
+                "X-Hub-Signature": "secret",
+                "X-Session-Id": "secret",
+                "X-Api-Key": "secret",
+                "X-Client-Secret": "secret",
             }
         )
 
@@ -829,7 +844,84 @@ class TestHttpClient(TestCase):
         result = client.do_request(
             url="https://test.com/path",
             http_method="GET",
-            response_headers=["Location", "set-cookie", "Authorization"],
+            response_headers=[
+                "Location",
+                "Retry-After",
+                "ETag",
+                "set-cookie",
+                "Authorization",
+                "X-Auth-Token",
+                "X-Subject-Token",
+                "X-CSRF-Token",
+                "X-Amz-Security-Token",
+                "Authentication-Info",
+                "Proxy-Authenticate",
+                "X-Hub-Signature",
+                "X-Session-Id",
+                "X-Api-Key",
+                "X-Client-Secret",
+            ],
+        )
+
+        self.assertEqual(
+            {
+                "body": {"ok": True},
+                "headers": {
+                    "Location": "https://test.com/x",
+                    "Retry-After": "30",
+                    "ETag": '"abc"',
+                },
+            },
+            result,
+        )
+
+    def test_load_extra_restricted_response_header_parts(self):
+        # MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS adds parts on top of the
+        # defaults: comma-separated, lowercased, stripped, blanks skipped (a
+        # blank would match every header name).
+        with patch.dict(
+            os.environ,
+            {
+                "MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS": " Internal , X-Region,, ,secret"
+            },
+        ):
+            self.assertEqual(
+                ("internal", "x-region", "secret"),
+                http_proxy_client._load_extra_restricted_response_header_parts(),
+            )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                (),
+                http_proxy_client._load_extra_restricted_response_header_parts(),
+            )
+
+    @patch("requests.request")
+    @patch.object(
+        http_proxy_client,
+        "_RESTRICTED_RESPONSE_HEADER_PARTS",
+        http_proxy_client._DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS + ("internal",),
+    )
+    def test_do_request_response_headers_deny_list_extended_by_operator(
+        self, mock_request
+    ):
+        # An operator-supplied part blocks its family just like the defaults.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict(
+            {
+                "Location": "https://test.com/x",
+                "X-Internal-State": "secret",
+                "Authorization": "Bearer secret",
+            }
+        )
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://test.com/path",
+            http_method="GET",
+            response_headers=["Location", "x-internal-state", "Authorization"],
         )
 
         self.assertEqual(
