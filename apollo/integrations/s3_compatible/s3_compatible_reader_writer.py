@@ -13,10 +13,7 @@ from apollo.common.agent.env_vars import (
 )
 from apollo.common.agent.models import AgentConfigurationError
 from apollo.integrations.aws.aws_utils import create_botocore_session
-from apollo.integrations.s3.s3_base_reader_writer import (
-    S3BaseReaderWriter,
-    convert_s3_errors,
-)
+from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
 
 # Read the key from a file instead of the env var, e.g. a mounted Kubernetes Secret.
 STORAGE_ACCESS_KEY_FILE_ENV_VAR = f"{STORAGE_ACCESS_KEY_ENV_VAR}_FILE"
@@ -115,31 +112,6 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
             aws_secret_access_key=self._secret_key,
         )
 
-    @convert_s3_errors
-    def download_file(self, key: str, download_path: str) -> None:
-        if self._is_empty(key):
-            _write_empty_file(download_path)
-        else:
-            super().download_file(key, download_path)
-
-    @convert_s3_errors
-    def managed_download(self, key: str, download_path: str):
-        if self._is_empty(key):
-            _write_empty_file(download_path)
-        else:
-            super().managed_download(key, download_path)
-
-    def _is_empty(self, key: str) -> bool:
-        """
-        Without response checksum validation, s3transfer starts every download with a ranged
-        GET. A range on an empty object is a 416, which s3transfer accepts only with AWS's own
-        error code (`InvalidRange`), so empty objects must not get that far.
-        """
-        response = self.s3_client.head_object(
-            Bucket=self._bucket_name, Key=self._apply_prefix(key)
-        )
-        return response["ContentLength"] == 0
-
     def is_bucket_private(self) -> bool:
         """
         For S3-compatible storage, we skip the check and assume the bucket is private.
@@ -159,11 +131,6 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
             aws_secret_access_key=self._secret_key,
             config=config,
         )
-
-
-def _write_empty_file(path: str) -> None:
-    with open(path, "wb"):
-        pass
 
 
 def _read_key(name: str, env_var: str, file_env_var: str) -> str:

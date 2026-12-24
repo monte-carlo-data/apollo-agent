@@ -113,9 +113,9 @@ def get_boto_config(connect_timeout: int, max_attempts: int = 3) -> Config:
     Returns a boto3 client configuration with the specified connection timeout and up to
     `max_attempts` retries after the first attempt, in standard mode (botocore counts the
     first attempt in `total_max_attempts` and `AWS_MAX_ATTEMPTS`, not in `max_attempts`).
-    By default, connect_timeout is 60 seconds and boto3 makes 3 attempts, so it takes around
-    3 minutes to fail if connectivity is not allowed (for example Lambda function configured
-    with no external network access and no VPC endpoints).
+    A client created without a config uses a connect_timeout of 60 seconds and 3 attempts in
+    total, so it takes around 3 minutes to fail if connectivity is not allowed (for example
+    Lambda function configured with no external network access and no VPC endpoints).
     """
     return Config(
         connect_timeout=connect_timeout,
