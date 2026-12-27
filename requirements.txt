@@ -405,8 +405,10 @@ python-dateutil==2.9.0.post0
     #   pandas
     #   salesforce-cdp-connector
     #   trino
-python-dotenv==1.2.4
-    # via pydantic-settings
+python-dotenv==1.2.5
+    # via
+    #   -r requirements/mcp.in
+    #   pydantic-settings
 python-multipart==0.0.32
     # via mcp
 pytz==2024.1

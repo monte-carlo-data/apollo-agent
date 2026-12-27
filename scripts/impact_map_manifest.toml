@@ -229,6 +229,7 @@ tzlocal = { scope = "transitive" }  # optional for clickhouse-connect (local tim
 presto-python-client = { scope = "direct", imports = ["prestodb"], connection_types = ["presto"], areas = ["monitors"] }
 trino = { scope = "direct", connection_types = ["starburst-galaxy", "starburst-enterprise"], areas = ["metadata_collection", "monitors"] }
 protobuf = { scope = "transitive", imports = ["google.protobuf"] }
+python-dotenv = { scope = "transitive" }
 psycopg2-binary = { scope = "direct", imports = ["psycopg2"], connection_types = ["postgres", "redshift"], areas = ["metadata_collection", "query_logs", "monitors"] }
 pyarrow = { scope = "direct", connection_types = ["dremio"], areas = ["metadata_collection", "monitors"] }
 oauthlib = { scope = "transitive" }
