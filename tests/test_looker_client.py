@@ -1,6 +1,12 @@
 import datetime
+import os
+import tempfile
+from urllib.parse import parse_qs, urlsplit
 from unittest import TestCase
 from unittest.mock import patch, create_autospec
+
+import responses
+from looker_sdk.error import SDKError
 
 from looker_sdk.sdk.api40.methods import Looker40SDK
 from looker_sdk.sdk.api40.models import (
@@ -22,6 +28,7 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_VALUE_TYPE_LOOKER_CATEGORY,
 )
 from apollo.agent.logging_utils import LoggingUtils
+from apollo.integrations.looker.looker_proxy_client import LookerProxyClient
 
 
 class LookerTests(TestCase):
@@ -173,3 +180,77 @@ class LookerTests(TestCase):
             },
             response["fields"]["dimensions"][0]["category"],
         )
+
+
+_BASE_URL = "https://example.looker.com"
+_LOGIN_URL = f"{_BASE_URL}/api/4.0/login"
+_CLIENT_ID = "test_client_id"
+_CLIENT_SECRET = "test_client_secret"
+_TOKEN_RESPONSE = {"access_token": "tok", "token_type": "Bearer", "expires_in": 3600}
+
+
+class LookerLoginTests(TestCase):
+    """
+    The connection Test calls login() on the agent. Looker 26.24+ rejects credentials sent in the URL
+    query string with a 404, so the login must send them only in the form-encoded body.
+    """
+
+    def _client(self) -> LookerProxyClient:
+        fd, ini_file_path = tempfile.mkstemp(suffix=".ini")
+        with os.fdopen(fd, "w") as ini_file:
+            ini_file.write(
+                f"[Looker]\nbase_url={_BASE_URL}\nclient_id={_CLIENT_ID}\nclient_secret={_CLIENT_SECRET}\n"
+            )
+        # the proxy client removes the ini file when it's deleted
+        return LookerProxyClient(
+            credentials={
+                "connect_args": {
+                    "ini_file_path": ini_file_path,
+                    "client_id": _CLIENT_ID,
+                    "client_secret": _CLIENT_SECRET,
+                }
+            }
+        )
+
+    def _assert_single_body_login(self) -> None:
+        self.assertEqual(1, len(responses.calls))
+        request = responses.calls[0].request
+        url = urlsplit(request.url)
+        self.assertEqual(_LOGIN_URL, f"{url.scheme}://{url.netloc}{url.path}")
+        self.assertEqual("", url.query)
+        self.assertEqual(
+            "application/x-www-form-urlencoded", request.headers["Content-Type"]
+        )
+        body = parse_qs(request.body.decode("utf-8"))
+        self.assertEqual([_CLIENT_ID], body["client_id"])
+        self.assertEqual([_CLIENT_SECRET], body["client_secret"])
+
+    @responses.activate
+    def test_login_sends_credentials_only_in_body(self):
+        responses.add(responses.POST, _LOGIN_URL, json=_TOKEN_RESPONSE)
+
+        result = self._client().login({"timeout": 5})
+
+        # login() is a remote operation, its result is sent back to the caller: it must not be the token
+        self.assertIsNone(result)
+        self._assert_single_body_login()
+        self.assertEqual(5, responses.calls[0].request.req_kwargs["timeout"])
+
+    @responses.activate
+    def test_login_without_transport_options_sends_credentials_only_in_body(self):
+        # data-collector sends no transport options to the agent
+        responses.add(responses.POST, _LOGIN_URL, json=_TOKEN_RESPONSE)
+
+        self.assertIsNone(self._client().login(None))
+        self._assert_single_body_login()
+
+    @responses.activate
+    def test_login_raises_when_login_rejected(self):
+        responses.add(
+            responses.POST, _LOGIN_URL, json={"message": "Not found"}, status=404
+        )
+
+        with self.assertRaises(SDKError) as context:
+            self._client().login({"timeout": 5})
+
+        self.assertIn("Not found", str(context.exception))
