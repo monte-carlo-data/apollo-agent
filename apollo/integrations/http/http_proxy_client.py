@@ -35,12 +35,14 @@ _HTTP_REDACTED_ATTRIBUTES = [
     "params",
 ]
 
-# Response headers never returned via response_headers: naming one would let a
-# remote operation pull session or credential material out of the agent's
-# environment. Matched on substrings of the lowercased name so whole families
-# of credential-bearing headers (Authorization, Set-Cookie, X-Auth-Token,
-# X-CSRF-Token, ...) are blocked without a release per header, while benign
-# ones (Location, Retry-After, ETag, request ids) still get through.
+# Response headers never returned to a remote operation — via do_request's
+# response_headers, head_bytes or probe_response_headers: naming one would
+# let a remote operation pull session or credential material out of the
+# agent's environment. Matched on substrings of the lowercased name so whole
+# families of credential-bearing headers (Authorization, Set-Cookie,
+# X-Auth-Token, X-CSRF-Token, ...) are blocked without a release per header,
+# while benign ones (Location, Retry-After, ETag, request ids) still get
+# through.
 # Operators extend the list via MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS.
 _DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS = (
     "cookie",
@@ -295,20 +297,31 @@ class HttpProxyClient(BaseProxyClient):
         elif response_format == "json":
             # An empty successful body (e.g. 202/204) has nothing to decode: the
             # body is None, not a JSON decode error raised after the request
-            # already reached the server. Whitespace-only bodies count as empty.
-            body = response.json() if response.content.strip() else None
+            # already reached the server. Whitespace-only bodies count as empty
+            # (``isspace`` is False for ``b""``, hence the emptiness check).
+            body = (
+                response.json()
+                if response.content and not response.content.isspace()
+                else None
+            )
         else:
             raise ValueError(
                 f"Unsupported response_format '{response_format}'; expected 'json' or 'text'"
             )
         if response_headers is None:
             return body
+        dropped = [
+            name for name in response_headers if _is_restricted_response_header(name)
+        ]
+        if dropped:
+            # Names only, never values.
+            _logger.info("response_headers: dropped restricted header(s) %s", dropped)
         return {
             "body": body,
             "headers": {
                 name: value
                 for name in response_headers
-                if not _is_restricted_response_header(name)
+                if name not in dropped
                 and (value := response.headers.get(name)) is not None
             },
         }
@@ -467,8 +480,10 @@ class HttpProxyClient(BaseProxyClient):
         Returns:
             A plain ``dict`` of header name → value. Header names follow the
             case the upstream server sent; callers should match
-            case-insensitively. JSON-serializable so the value survives the
-            ``@agent_operation`` round-trip back to data-collector.
+            case-insensitively. Credential-bearing names (Set-Cookie,
+            Authorization, X-Auth-Token, ...) are filtered out. JSON-serializable
+            so the value survives the ``@agent_operation`` round-trip back to
+            data-collector.
 
         Raises:
             HttpClientError: SSRF guard rejection, transport error,
@@ -483,7 +498,11 @@ class HttpProxyClient(BaseProxyClient):
             op_label="head_bytes",
             method="HEAD",
         ) as response:
-            return dict(response.headers)
+            return {
+                name: value
+                for name, value in response.headers.items()
+                if not _is_restricted_response_header(name)
+            }
 
     def probe_response_headers(
         self,
@@ -526,7 +545,9 @@ class HttpProxyClient(BaseProxyClient):
         Returns:
             A plain ``dict`` of header name → value. Header names follow
             the case the upstream server sent; callers should match
-            case-insensitively. JSON-serializable so the value survives
+            case-insensitively. Credential-bearing names (Set-Cookie,
+            Authorization, X-Auth-Token, ...) are filtered out.
+            JSON-serializable so the value survives
             the ``@agent_operation`` round-trip back to data-collector.
 
         Raises:
@@ -547,7 +568,11 @@ class HttpProxyClient(BaseProxyClient):
             op_label="probe_response_headers",
             method="GET",
         ) as response:
-            return dict(response.headers)
+            return {
+                name: value
+                for name, value in response.headers.items()
+                if not _is_restricted_response_header(name)
+            }
 
     def download_to_storage(
         self,

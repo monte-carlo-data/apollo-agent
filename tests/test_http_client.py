@@ -55,6 +55,7 @@ class TestHttpClient(TestCase):
     def test_http_request(self, mock_request):
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
         expected_result = {
             "ok": True,
         }
@@ -76,8 +77,6 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.strip(),
-                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -209,6 +208,7 @@ class TestHttpClient(TestCase):
         }
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
         expected_result = {
             "ok": True,
         }
@@ -230,8 +230,6 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.strip(),
-                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -251,6 +249,7 @@ class TestHttpClient(TestCase):
         }
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
         expected_result = {
             "ok": True,
         }
@@ -272,8 +271,6 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.strip(),
-                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -284,6 +281,7 @@ class TestHttpClient(TestCase):
     def test_http_request_with_no_auth(self, mock_request):
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
         expected_result = {
             "ok": True,
         }
@@ -304,8 +302,6 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
-                call.content.strip(),
-                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -540,6 +536,7 @@ class TestHttpClient(TestCase):
         """Test that ssl_verify path in connect_args is forwarded to requests as verify."""
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
         expected_result = {"ok": True}
         mock_response.json.return_value = expected_result
 
@@ -572,6 +569,7 @@ class TestHttpClient(TestCase):
         """Test that ssl_options with disabled=True sets verify=False"""
         mock_response = create_autospec(Response)
         mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
         expected_result = {"ok": True}
         mock_response.json.return_value = expected_result
 
@@ -841,27 +839,38 @@ class TestHttpClient(TestCase):
         )
 
         client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
-        result = client.do_request(
-            url="https://test.com/path",
-            http_method="GET",
-            response_headers=[
-                "Location",
-                "Retry-After",
-                "ETag",
-                "set-cookie",
-                "Authorization",
-                "X-Auth-Token",
-                "X-Subject-Token",
-                "X-CSRF-Token",
-                "X-Amz-Security-Token",
-                "Authentication-Info",
-                "Proxy-Authenticate",
-                "X-Hub-Signature",
-                "X-Session-Id",
-                "X-Api-Key",
-                "X-Client-Secret",
-            ],
+        with self.assertLogs(
+            "apollo.integrations.http.http_proxy_client", level="INFO"
+        ) as logs:
+            result = client.do_request(
+                url="https://test.com/path",
+                http_method="GET",
+                response_headers=[
+                    "Location",
+                    "Retry-After",
+                    "ETag",
+                    "set-cookie",
+                    "Authorization",
+                    "X-Auth-Token",
+                    "X-Subject-Token",
+                    "X-CSRF-Token",
+                    "X-Amz-Security-Token",
+                    "Authentication-Info",
+                    "Proxy-Authenticate",
+                    "X-Hub-Signature",
+                    "X-Session-Id",
+                    "X-Api-Key",
+                    "X-Client-Secret",
+                ],
+            )
+
+        # Dropped names are logged so the drop is distinguishable from a header
+        # the server never sent — names only, never values.
+        self.assertTrue(
+            any("dropped restricted header(s)" in line for line in logs.output)
         )
+        self.assertTrue(any("X-Auth-Token" in line for line in logs.output))
+        self.assertFalse(any("secret" in line for line in logs.output))
 
         self.assertEqual(
             {
@@ -991,6 +1000,7 @@ class TestHttpClientSsrfGuard(TestCase):
         mock_resp = MagicMock()
         mock_resp.raise_for_status.return_value = None
         mock_resp.json.return_value = {"ok": True}
+        mock_resp.content = b'{"ok": true}'
         mock_request.return_value = mock_resp
 
         client = HttpProxyClient(credentials={})
@@ -1366,6 +1376,8 @@ class TestHeadBytes(TestCase):
                 "ETag": '"abc123"',
                 "Last-Modified": "Wed, 12 May 2026 18:00:00 GMT",
                 "Content-Length": "12345",
+                "Set-Cookie": "session=secret",
+                "Authorization": "Bearer secret",
             }
         )
 
@@ -1375,6 +1387,8 @@ class TestHeadBytes(TestCase):
         self.assertIsInstance(result, dict)
         self.assertEqual('"abc123"', result["ETag"])
         self.assertEqual("Wed, 12 May 2026 18:00:00 GMT", result["Last-Modified"])
+        self.assertNotIn("Set-Cookie", result)
+        self.assertNotIn("Authorization", result)
 
     @patch("requests.head")
     def test_uses_http_head_not_get(self, mock_head):
@@ -1539,6 +1553,8 @@ class TestProbeResponseHeaders(TestCase):
                 "Last-Modified": "Wed, 12 May 2026 18:00:00 GMT",
                 "Content-Length": "1",
                 "Content-Range": "bytes 0-0/12345",
+                "Set-Cookie": "session=secret",
+                "Authorization": "Bearer secret",
             }
         )
 
@@ -1549,6 +1565,8 @@ class TestProbeResponseHeaders(TestCase):
         self.assertEqual('"abc123"', result["ETag"])
         self.assertEqual("Wed, 12 May 2026 18:00:00 GMT", result["Last-Modified"])
         self.assertEqual("bytes 0-0/12345", result["Content-Range"])
+        self.assertNotIn("Set-Cookie", result)
+        self.assertNotIn("Authorization", result)
 
     @patch("requests.get")
     def test_uses_http_get_not_head(self, mock_get):
@@ -1856,6 +1874,7 @@ class TestMulesoftAgentEndToEnd(TestCase):
         # Stage 2 mock: downstream API GET returns JSON.
         api_resp = create_autospec(Response)
         api_resp.json.return_value = {"orgs": []}
+        api_resp.content = b'{"orgs": []}'
         mock_request.return_value = api_resp
 
         operation = {
@@ -1904,6 +1923,7 @@ class TestMulesoftAgentEndToEnd(TestCase):
         # Stage 2 mock: downstream API GET returns JSON.
         api_resp = create_autospec(Response)
         api_resp.json.return_value = {"orgs": []}
+        api_resp.content = b'{"orgs": []}'
         mock_request.return_value = api_resp
 
         operation = {

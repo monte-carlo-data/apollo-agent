@@ -72,6 +72,7 @@ class TestPowerBiClient(TestCase):
 
     def _run(self, url: str, credentials: dict):
         mock_response = create_autospec(Response)
+        mock_response.content = b'{"ok": true}'
         mock_response.json.return_value = {"ok": True}
         with patch("requests.request", return_value=mock_response) as mock_request:
             response = self._agent.execute_operation(
