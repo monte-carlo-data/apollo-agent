@@ -3,6 +3,7 @@ from unittest import TestCase
 from unittest.mock import MagicMock, create_autospec, patch
 
 from requests import Response
+from requests.structures import CaseInsensitiveDict
 
 from apollo.agent.agent import Agent
 from apollo.agent.logging_utils import LoggingUtils
@@ -43,18 +44,20 @@ _FABRIC_URL = "https://api.fabric.microsoft.com/v1/workspaces"
 _OTHER_URL = "https://example.com/path"
 
 
-def _operation(url: str) -> dict:
+def _operation(url: str, **extra_kwargs) -> dict:
+    kwargs = {
+        "url": url,
+        "http_method": "GET",
+        "payload": {},
+        "additional_headers": {"Content-Type": "application/json"},
+    }
+    kwargs.update(extra_kwargs)
     return {
         "trace_id": "1234",
         "commands": [
             {
                 "method": "do_request",
-                "kwargs": {
-                    "url": url,
-                    "http_method": "GET",
-                    "payload": {},
-                    "additional_headers": {"Content-Type": "application/json"},
-                },
+                "kwargs": kwargs,
             }
         ],
     }
@@ -260,6 +263,33 @@ class TestPowerBiClient(TestCase):
             },
         )
         self._assert_ok(response)
+
+    def test_powerbi_do_request_response_headers_and_empty_body(self):
+        # Power BI's POST .../datasets/{id}/refreshes answers 202 with an empty
+        # body and names the new refresh in the Location header. response_headers
+        # must reach do_request through the agent's verbatim kwargs pass-through,
+        # and the empty body must come back as None rather than raise.
+        location = "https://api.powerbi.com/v1.0/myorg/datasets/abc/refreshes/123"
+        mock_response = create_autospec(Response)
+        mock_response.status_code = 202
+        mock_response.content = b""
+        mock_response.headers = CaseInsensitiveDict({"Location": location})
+        with patch("requests.request", return_value=mock_response):
+            response = self._agent.execute_operation(
+                connection_type="power-bi",
+                operation_name="do_request",
+                operation_dict=_operation(
+                    _POWERBI_URL,
+                    http_method="POST",
+                    response_headers=["Location"],
+                ),
+                credentials=_PRESHAPED_CREDENTIALS,
+            )
+        self.assertEqual(
+            {"body": None, "headers": {"Location": location}},
+            response.result.get(ATTRIBUTE_NAME_RESULT),
+        )
+        mock_response.json.assert_not_called()
 
 
 _DIRECT_CREDS = {"connect_args": _SP_CREDENTIALS}

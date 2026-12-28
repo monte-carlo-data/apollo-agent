@@ -41,15 +41,16 @@ class DatabricksRestProxyClient(BaseProxyClient):
         params: Optional[Dict] = None,
         retry_status_code_ranges: Optional[List[Tuple]] = None,
         **kwargs: Any,
-    ) -> Dict:
+    ) -> Optional[Dict]:
         if not self._databricks_workspace_url:
             raise ValueError(f"Databricks workspace URL not found in credentials")
         url = AgentUtils.normalize_url(
             self._databricks_workspace_url, url
         )  # url is actually the path
-        # This client never requests response_format="text", so the proxy always returns a dict.
+        # This client never requests response_format="text": the proxy returns a
+        # dict, or None for a successful response with an empty body (e.g. 202/204).
         return cast(
-            Dict,
+            Optional[Dict],
             self._http_client.do_request(
                 url=url,
                 http_method=http_method,

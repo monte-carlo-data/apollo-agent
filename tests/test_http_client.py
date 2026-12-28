@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, create_autospec, patch, call, mock_open
 
 import requests
 from requests import Response, HTTPError
+from requests.structures import CaseInsensitiveDict
 
 from apollo.agent.agent import Agent
 from apollo.common.agent.constants import (
@@ -18,6 +19,7 @@ from apollo.common.agent.constants import (
     ATTRIBUTE_VALUE_REDACTED,
 )
 from apollo.agent.logging_utils import LoggingUtils
+from apollo.integrations.http import http_proxy_client
 from apollo.integrations.http.http_proxy_client import (
     HttpClientError,
     HttpProxyClient,
@@ -74,6 +76,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -226,6 +230,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -266,6 +272,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -296,6 +304,8 @@ class TestHttpClient(TestCase):
         mock_response.assert_has_calls(
             [
                 call.raise_for_status(),
+                call.content.strip(),
+                call.content.strip().__bool__(),
                 call.json(),
             ]
         )
@@ -635,6 +645,323 @@ class TestHttpClient(TestCase):
             },
             verify=False,
         )
+
+    @patch("requests.request")
+    def test_do_request_returns_requested_response_headers(self, mock_request):
+        # response_headers opts into a {"body", "headers"} wrapper; the lookup is
+        # case-insensitive (requests' CaseInsensitiveDict) and the returned key
+        # keeps the caller's casing.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict(
+            {"Location": "https://test.com/refresh/123"}
+        )
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://test.com/path",
+            http_method="POST",
+            response_headers=["location"],
+        )
+
+        self.assertEqual(
+            {
+                "body": {"ok": True},
+                "headers": {"location": "https://test.com/refresh/123"},
+            },
+            result,
+        )
+
+    @patch("requests.request")
+    def test_do_request_response_headers_missing_header_absent(self, mock_request):
+        # Only requested names are returned; one the server did not send is
+        # absent from the dict, not null.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict({"ETag": '"abc"'})
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://test.com/path",
+            http_method="GET",
+            response_headers=["etag", "Location"],
+        )
+
+        self.assertEqual(
+            {"body": {"ok": True}, "headers": {"etag": '"abc"'}},
+            result,
+        )
+        self.assertNotIn("Location", result["headers"])
+
+    @patch("requests.request")
+    def test_do_request_without_response_headers_returns_bare_body(self, mock_request):
+        # Regression: with the argument omitted or None the return value is
+        # exactly the parsed body, not wrapped in a dict.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict({"Location": "https://test.com/x"})
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        self.assertEqual(
+            {"ok": True},
+            client.do_request(url="https://test.com/path", http_method="GET"),
+        )
+        self.assertEqual(
+            {"ok": True},
+            client.do_request(
+                url="https://test.com/path", http_method="GET", response_headers=None
+            ),
+        )
+
+    @patch("requests.request")
+    def test_do_request_empty_body_json_returns_none(self, mock_request):
+        # A successful 202/204 with no body has nothing to decode: the body
+        # comes back as None instead of raising a JSON decode error.
+        for status_code in (202, 204):
+            with self.subTest(status_code=status_code):
+                mock_response = create_autospec(Response)
+                mock_request.return_value = mock_response
+                mock_response.status_code = status_code
+                mock_response.content = b""
+                mock_response.raise_for_status.return_value = None
+
+                client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+                self.assertIsNone(
+                    client.do_request(url="https://test.com/path", http_method="POST")
+                )
+                mock_response.json.assert_not_called()
+
+    @patch("requests.request")
+    def test_do_request_empty_body_text_returns_empty_string(self, mock_request):
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 202
+        mock_response.content = b""
+        mock_response.text = ""
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        self.assertEqual(
+            "",
+            client.do_request(
+                url="https://test.com/path", http_method="POST", response_format="text"
+            ),
+        )
+        mock_response.json.assert_not_called()
+
+    @patch("requests.request")
+    def test_do_request_empty_body_with_response_headers(self, mock_request):
+        # Headers come back alongside the empty body: the motivating case is
+        # Power BI's POST .../refreshes, which answers 202 with the refresh id
+        # in Location and no body.
+        location = "https://api.powerbi.com/v1.0/myorg/datasets/abc/refreshes/123"
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 202
+        mock_response.content = b""
+        mock_response.headers = CaseInsensitiveDict({"Location": location})
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://api.powerbi.com/v1.0/myorg/datasets/abc/refreshes",
+            http_method="POST",
+            response_headers=["Location"],
+        )
+
+        self.assertEqual({"body": None, "headers": {"Location": location}}, result)
+        mock_response.json.assert_not_called()
+
+    @patch("requests.request")
+    def test_do_request_client_error_empty_body_still_raises(self, mock_request):
+        # Empty-body handling applies to successful responses only: a 4xx with
+        # no body still raises.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 400
+        mock_response.content = b""
+        mock_response.text = ""
+        mock_response.reason = "BAD REQUEST"
+        mock_response.raise_for_status.side_effect = HTTPError(
+            "failed", response=mock_response
+        )
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        with self.assertRaises(HttpClientError):
+            client.do_request(url="https://test.com/path", http_method="POST")
+
+    @patch("requests.request")
+    def test_do_request_whitespace_only_body_json_returns_none(self, mock_request):
+        # A whitespace-only body has nothing to decode either: it counts as
+        # empty instead of raising a JSON decode error.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 200
+        mock_response.content = b"\n"
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        self.assertIsNone(
+            client.do_request(url="https://test.com/path", http_method="POST")
+        )
+        mock_response.json.assert_not_called()
+
+    @patch("requests.request")
+    def test_do_request_response_headers_deny_list(self, mock_request):
+        # Credential-bearing headers are never returned, even when requested
+        # by name. The deny list matches on parts of the lowercased name, so
+        # whole families (X-Auth-Token, X-CSRF-Token, X-Amz-Security-Token,
+        # Authentication-Info, Proxy-Authenticate, ...) are covered.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict(
+            {
+                "Location": "https://test.com/x",
+                "Retry-After": "30",
+                "ETag": '"abc"',
+                "Set-Cookie": "session=secret",
+                "Authorization": "Bearer secret",
+                "WWW-Authenticate": "Basic realm=secret",
+                "X-Auth-Token": "secret",
+                "X-Subject-Token": "secret",
+                "X-CSRF-Token": "secret",
+                "X-Amz-Security-Token": "secret",
+                "Authentication-Info": "secret",
+                "Proxy-Authenticate": "secret",
+                "X-Hub-Signature": "secret",
+                "X-Session-Id": "secret",
+                "X-Api-Key": "secret",
+                "X-Client-Secret": "secret",
+            }
+        )
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://test.com/path",
+            http_method="GET",
+            response_headers=[
+                "Location",
+                "Retry-After",
+                "ETag",
+                "set-cookie",
+                "Authorization",
+                "X-Auth-Token",
+                "X-Subject-Token",
+                "X-CSRF-Token",
+                "X-Amz-Security-Token",
+                "Authentication-Info",
+                "Proxy-Authenticate",
+                "X-Hub-Signature",
+                "X-Session-Id",
+                "X-Api-Key",
+                "X-Client-Secret",
+            ],
+        )
+
+        self.assertEqual(
+            {
+                "body": {"ok": True},
+                "headers": {
+                    "Location": "https://test.com/x",
+                    "Retry-After": "30",
+                    "ETag": '"abc"',
+                },
+            },
+            result,
+        )
+
+    def test_load_extra_restricted_response_header_parts(self):
+        # MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS adds parts on top of the
+        # defaults: comma-separated, lowercased, stripped, blanks skipped (a
+        # blank would match every header name).
+        with patch.dict(
+            os.environ,
+            {
+                "MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS": " Internal , X-Region,, ,secret"
+            },
+        ):
+            self.assertEqual(
+                ("internal", "x-region", "secret"),
+                http_proxy_client._load_extra_restricted_response_header_parts(),
+            )
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(
+                (),
+                http_proxy_client._load_extra_restricted_response_header_parts(),
+            )
+
+    @patch("requests.request")
+    @patch.object(
+        http_proxy_client,
+        "_RESTRICTED_RESPONSE_HEADER_PARTS",
+        http_proxy_client._DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS + ("internal",),
+    )
+    def test_do_request_response_headers_deny_list_extended_by_operator(
+        self, mock_request
+    ):
+        # An operator-supplied part blocks its family just like the defaults.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.content = b'{"ok": true}'
+        mock_response.json.return_value = {"ok": True}
+        mock_response.headers = CaseInsensitiveDict(
+            {
+                "Location": "https://test.com/x",
+                "X-Internal-State": "secret",
+                "Authorization": "Bearer secret",
+            }
+        )
+
+        client = HttpProxyClient(credentials=_HTTP_CREDENTIALS)
+        result = client.do_request(
+            url="https://test.com/path",
+            http_method="GET",
+            response_headers=["Location", "x-internal-state", "Authorization"],
+        )
+
+        self.assertEqual(
+            {
+                "body": {"ok": True},
+                "headers": {"Location": "https://test.com/x"},
+            },
+            result,
+        )
+
+    @patch("requests.request")
+    def test_do_request_empty_body_over_agent_is_empty_dict(self, mock_request):
+        # Over the agent, an empty successful body reaches the caller as {} in
+        # every format: AgentResponse wraps a falsy result (None or "") in {}.
+        mock_response = create_autospec(Response)
+        mock_request.return_value = mock_response
+        mock_response.status_code = 204
+        mock_response.content = b""
+        mock_response.text = ""
+
+        operation = deepcopy(_HTTP_OPERATION)
+        response = self._agent.execute_operation(
+            "http",
+            "do_request",
+            operation,
+            _HTTP_CREDENTIALS,
+        )
+        self.assertTrue(ATTRIBUTE_NAME_RESULT in response.result)
+        self.assertEqual({}, response.result.get(ATTRIBUTE_NAME_RESULT))
+
+        operation = deepcopy(_HTTP_OPERATION)
+        operation["commands"][0]["kwargs"]["response_format"] = "text"
+        response = self._agent.execute_operation(
+            "http",
+            "do_request",
+            operation,
+            _HTTP_CREDENTIALS,
+        )
+        self.assertTrue(ATTRIBUTE_NAME_RESULT in response.result)
+        self.assertEqual({}, response.result.get(ATTRIBUTE_NAME_RESULT))
 
 
 class TestHttpClientSsrfGuard(TestCase):
