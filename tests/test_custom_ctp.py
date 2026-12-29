@@ -79,7 +79,10 @@ class TestCustomCtpExecution(TestCase):
 
     def _mock_http_success(self, mock_request):
         mock_response = create_autospec(Response)
+        mock_response.status_code = 200
         mock_response.json.return_value = {"result": "ok"}
+        # Real bytes: do_request's empty-body check reads response.content.
+        mock_response.content = b'{"result": "ok"}'
         mock_request.return_value = mock_response
         return mock_response
 

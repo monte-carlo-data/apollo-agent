@@ -86,9 +86,10 @@ intercept the redirect chain at a higher level.
 |---|---|---|
 | `MCD_HTTP_BLOCKED_CIDRS` | _(empty)_ | Comma-separated extra CIDRs to block |
 | `MCD_HTTP_REQUIRE_HTTPS` | `false` | Require HTTPS on the default tier |
+| `MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS` | _(empty)_ | Comma-separated extra substrings; a response header whose lowercased name contains one is never returned via `do_request(response_headers=...)` |
 | `HTTPLIB2_DECODE_LIMIT_RATIO` | `500` | Max gzip amplification for `httplib2_client.py`. Raises httplib2's own 100x default; setting it *below* 500 re-introduces the failures it was raised to fix. Values that would disable the guard (`0`, `inf`, `nan`, negative) are rejected with a warning |
 
-The two `MCD_HTTP_*` variables are read once at import time, so changing them
+The `MCD_HTTP_*` variables are read once at import time, so changing them
 requires a process restart. `HTTPLIB2_DECODE_LIMIT_RATIO` is resolved per client
 build (httplib2's own lowercase spelling wins if both are set).
 

@@ -35,6 +35,55 @@ _HTTP_REDACTED_ATTRIBUTES = [
     "params",
 ]
 
+# Response headers never returned to a remote operation — via do_request's
+# response_headers, head_bytes or probe_response_headers: naming one would
+# let a remote operation pull session or credential material out of the
+# agent's environment. Matched on substrings of the lowercased name so whole
+# families of credential-bearing headers (Authorization, Set-Cookie,
+# X-Auth-Token, X-CSRF-Token, ...) are blocked without a release per header,
+# while benign ones (Location, Retry-After, ETag, request ids) still get
+# through.
+# Operators extend the list via MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS.
+_DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS = (
+    "cookie",
+    "auth",
+    "token",
+    "secret",
+    "session",
+    "signature",
+    "credential",
+    "api-key",
+    "apikey",
+)
+
+_ENV_RESTRICTED_RESPONSE_HEADER_PARTS = "MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS"
+
+
+def _load_extra_restricted_response_header_parts() -> Tuple[str, ...]:
+    # Comma-separated, lowercased, stripped; blank entries are skipped so a
+    # stray comma never becomes a match-everything empty substring.
+    raw = os.environ.get(_ENV_RESTRICTED_RESPONSE_HEADER_PARTS, "")
+    parts = tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    if parts:
+        _logger.info(
+            "response_headers deny list extended with %d part(s) from %s",
+            len(parts),
+            _ENV_RESTRICTED_RESPONSE_HEADER_PARTS,
+        )
+    return parts
+
+
+_RESTRICTED_RESPONSE_HEADER_PARTS = (
+    _DEFAULT_RESTRICTED_RESPONSE_HEADER_PARTS
+    + _load_extra_restricted_response_header_parts()
+)
+
+
+def _is_restricted_response_header(name: str) -> bool:
+    lowered = name.lower()
+    return any(part in lowered for part in _RESTRICTED_RESPONSE_HEADER_PARTS)
+
+
 _RRI = dict(
     tries=2,
     delay=2,
@@ -143,7 +192,8 @@ class HttpProxyClient(BaseProxyClient):
         retry_status_code_ranges: Optional[List[Tuple]] = None,
         data: Optional[str] = None,
         response_format: str = "json",
-    ) -> Union[Dict, str]:
+        response_headers: Optional[List[str]] = None,
+    ) -> Union[Dict, str, None]:
         """
         Executes a single request with no retry, intended to be used for JSON request/response endpoints.
         If the status code is included in `retry_status_code_ranges` then `HttpRetryableError` will be raised.
@@ -177,8 +227,21 @@ class HttpProxyClient(BaseProxyClient):
         :param response_format: "json" (default) decodes the response body as JSON;
             "text" returns the raw response body string (for non-JSON APIs such as SOAP/XML
             that the caller parses itself).
+        :param response_headers: optional list of response header names to return alongside
+            the body. When set, the return value is a dict ``{"body": <parsed body>,
+            "headers": {<name>: <value>}}`` where ``headers`` holds only the requested
+            names, looked up case-insensitively (keys keep the caller's casing; a name
+            the server did not send is absent). Headers whose lowercased name
+            contains a restricted part (Authorization, Set-Cookie, X-Auth-Token,
+            ...) are never returned; operators extend the parts via the
+            ``MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS`` env var (read once at
+            import time).
         :return: the JSON-decoded response (response_format="json") or the raw body string
-            (response_format="text")
+            (response_format="text"); a successful response with an empty body (e.g. 202/204)
+            yields ``None`` (json) / ``""`` (text). With ``response_headers`` set, that body
+            is wrapped in the dict described above. Note: over the agent, an empty body
+            without ``response_headers`` reaches the caller as ``{}`` (the agent wraps
+            falsy operation results).
         """
 
         request_args = {}
@@ -230,12 +293,38 @@ class HttpProxyClient(BaseProxyClient):
         # anything else so a misspelled option fails loudly here instead of as a confusing
         # JSON decode error on a non-JSON body.
         if response_format == "text":
-            return response.text
-        if response_format != "json":
+            body: Union[str, Dict, None] = response.text
+        elif response_format == "json":
+            # An empty successful body (e.g. 202/204) has nothing to decode: the
+            # body is None, not a JSON decode error raised after the request
+            # already reached the server. Whitespace-only bodies count as empty
+            # (``isspace`` is False for ``b""``, hence the emptiness check).
+            body = (
+                response.json()
+                if response.content and not response.content.isspace()
+                else None
+            )
+        else:
             raise ValueError(
                 f"Unsupported response_format '{response_format}'; expected 'json' or 'text'"
             )
-        return response.json()
+        if response_headers is None:
+            return body
+        dropped = [
+            name for name in response_headers if _is_restricted_response_header(name)
+        ]
+        if dropped:
+            # Names only, never values.
+            _logger.info("response_headers: dropped restricted header(s) %s", dropped)
+        return {
+            "body": body,
+            "headers": {
+                name: value
+                for name in response_headers
+                if name not in dropped
+                and (value := response.headers.get(name)) is not None
+            },
+        }
 
     @contextmanager
     def _open_download_response(
@@ -391,8 +480,10 @@ class HttpProxyClient(BaseProxyClient):
         Returns:
             A plain ``dict`` of header name → value. Header names follow the
             case the upstream server sent; callers should match
-            case-insensitively. JSON-serializable so the value survives the
-            ``@agent_operation`` round-trip back to data-collector.
+            case-insensitively. Credential-bearing names (Set-Cookie,
+            Authorization, X-Auth-Token, ...) are filtered out. JSON-serializable
+            so the value survives the ``@agent_operation`` round-trip back to
+            data-collector.
 
         Raises:
             HttpClientError: SSRF guard rejection, transport error,
@@ -407,7 +498,11 @@ class HttpProxyClient(BaseProxyClient):
             op_label="head_bytes",
             method="HEAD",
         ) as response:
-            return dict(response.headers)
+            return {
+                name: value
+                for name, value in response.headers.items()
+                if not _is_restricted_response_header(name)
+            }
 
     def probe_response_headers(
         self,
@@ -450,7 +545,9 @@ class HttpProxyClient(BaseProxyClient):
         Returns:
             A plain ``dict`` of header name → value. Header names follow
             the case the upstream server sent; callers should match
-            case-insensitively. JSON-serializable so the value survives
+            case-insensitively. Credential-bearing names (Set-Cookie,
+            Authorization, X-Auth-Token, ...) are filtered out.
+            JSON-serializable so the value survives
             the ``@agent_operation`` round-trip back to data-collector.
 
         Raises:
@@ -471,7 +568,11 @@ class HttpProxyClient(BaseProxyClient):
             op_label="probe_response_headers",
             method="GET",
         ) as response:
-            return dict(response.headers)
+            return {
+                name: value
+                for name, value in response.headers.items()
+                if not _is_restricted_response_header(name)
+            }
 
     def download_to_storage(
         self,
@@ -608,6 +709,8 @@ class HttpProxyClient(BaseProxyClient):
         `retry_status_code_args` defaults to 429 and 5xx errors
         `retry_args` defaults to: tries=2, delay=2, backoff=2, max_delay=10
         `data` (raw request body) and `response_format` ("json"|"text") are forwarded to `do_request`.
+        `response_headers` is not forwarded: retry callers get the bare body and the
+        empty-body None/"" behavior only.
         """
 
         retry_status_code_ranges = (

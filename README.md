@@ -294,6 +294,13 @@ operators to tune this behaviour:
   permitted in the default tier). The strict download tier always requires HTTPS regardless of this
   setting.
 
+- **`MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS`** — comma-separated name parts; a response header
+  whose lowercased name contains one is never returned to a remote operation by
+  `do_request(response_headers=...)`, `head_bytes` or `probe_response_headers`. This extends the
+  built-in parts (cookie, auth, token, secret, session, signature, credential, api-key, apikey).
+  Entries are trimmed, lowercased and read once at module import time. Example:
+  `MCD_HTTP_RESTRICTED_RESPONSE_HEADER_PARTS=internal,x-tenant`
+
 - **`MCD_MCP_ALLOWED_HOSTS`** — comma-separated host patterns of remote MCP servers the agent may
   connect to, in addition to the built-in `aws-mcp.*.api.aws` (AWS MCP Server regional endpoints).
   `*` matches exactly one DNS label. It also applies to OAuth token endpoints. Set it through

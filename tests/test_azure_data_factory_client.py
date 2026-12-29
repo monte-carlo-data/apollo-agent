@@ -58,7 +58,10 @@ class TestAzureDataFactoryProxyClient(TestCase):
 
     def _run(self, url: str, credentials: dict = _CREDS):
         mock_response = create_autospec(Response)
+        mock_response.status_code = 200
         mock_response.json.return_value = {"ok": True}
+        # Real bytes: do_request's empty-body check reads response.content.
+        mock_response.content = b'{"ok": true}'
         with patch("requests.request", return_value=mock_response) as mock_request:
             response = self._agent.execute_operation(
                 connection_type="azure-data-factory",
@@ -241,7 +244,10 @@ class TestAzureDataFactoryProxyClient(TestCase):
         mock_app.acquire_token_for_client.return_value = {"access_token": "t"}
         client = AzureDataFactoryProxyClient(credentials={"connect_args": _CREDS})
         mock_response = create_autospec(Response)
+        mock_response.status_code = 200
         mock_response.json.return_value = {}
+        # Real bytes: do_request's empty-body check reads response.content.
+        mock_response.content = b"{}"
         with patch("requests.request", return_value=mock_response):
             client.do_request("pipelines", http_method="GET")
             client.do_request("datasets", http_method="GET")
