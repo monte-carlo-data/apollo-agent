@@ -2,7 +2,11 @@ from typing import Any, Dict, Optional
 
 import boto3
 
-from apollo.integrations.aws.aws_utils import AwsSession, assume_role
+from apollo.integrations.aws.aws_utils import (
+    AwsSession,
+    assume_role,
+    create_botocore_session,
+)
 from apollo.integrations.base_proxy_client import BaseProxyClient
 from apollo.integrations.db.base_db_proxy_client import SslOptions
 
@@ -53,7 +57,9 @@ class BaseAwsProxyClient(BaseProxyClient):
                 region_name=aws_region,
             )
         else:
-            session = boto3.Session(region_name=aws_region)
+            session = boto3.Session(
+                botocore_session=create_botocore_session(), region_name=aws_region
+            )
         ca_bundle_path = None
         if ssl_config.ca_data:
             # Write the CA bundle to a unique temp file and register it for

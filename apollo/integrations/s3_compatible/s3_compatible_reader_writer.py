@@ -1,5 +1,5 @@
 import os
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Optional
 
 import boto3
@@ -12,11 +12,29 @@ from apollo.common.agent.env_vars import (
     STORAGE_SECRET_KEY_ENV_VAR,
 )
 from apollo.common.agent.models import AgentConfigurationError
+from apollo.integrations.aws.aws_utils import create_botocore_session
 from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
 
 # Read the key from a file instead of the env var, e.g. a mounted Kubernetes Secret.
 STORAGE_ACCESS_KEY_FILE_ENV_VAR = f"{STORAGE_ACCESS_KEY_ENV_VAR}_FILE"
 STORAGE_SECRET_KEY_FILE_ENV_VAR = f"{STORAGE_SECRET_KEY_ENV_VAR}_FILE"
+
+
+@lru_cache(maxsize=1)
+def _aws_session() -> boto3.Session:
+    """
+    boto3 1.36+ adds a CRC32 to every upload by default, over HTTPS as an aws-chunked trailer,
+    and asks for a checksum on every read. Some S3-compatible storage rejects those requests,
+    so by default send checksums only where the API requires one. The SigV4 signature still
+    covers the body. `AWS_REQUEST_CHECKSUM_CALCULATION` and `AWS_RESPONSE_CHECKSUM_VALIDATION`
+    (or the shared AWS config) win over this default.
+    """
+    return boto3.Session(
+        botocore_session=create_botocore_session(
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+        )
+    )
 
 
 class S3CompatibleReaderWriter(S3BaseReaderWriter):
@@ -59,7 +77,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         Creates a new S3-compatible client configured with the custom endpoint URL
         and the storage keys.
         """
-        return boto3.client(
+        return _aws_session().client(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
@@ -73,7 +91,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         required for pre-signed urls. S3-compatible storage uses the same endpoint for all operations.
         """
         config = Config(signature_version="s3v4")
-        return boto3.client(
+        return _aws_session().client(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
@@ -87,7 +105,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         Creates a new S3-compatible resource configured with the custom endpoint URL
         and the storage keys.
         """
-        return boto3.resource(
+        return _aws_session().resource(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,
@@ -106,7 +124,7 @@ class S3CompatibleReaderWriter(S3BaseReaderWriter):
         with a different connect_timeout and max_attempts when testing connectivity to
         S3-compatible storage endpoints.
         """
-        return boto3.client(
+        return _aws_session().client(
             "s3",
             endpoint_url=self._endpoint_url,
             aws_access_key_id=self._access_key,

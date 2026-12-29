@@ -2,11 +2,11 @@ import os
 from functools import cached_property
 from typing import Optional
 
-import boto3
 from botocore.config import Config
 
 from apollo.common.agent.env_vars import STORAGE_BUCKET_NAME_ENV_VAR
 from apollo.common.agent.models import AgentConfigurationError
+from apollo.integrations.aws.aws_utils import default_aws_session
 from apollo.integrations.s3.s3_base_reader_writer import S3BaseReaderWriter
 
 
@@ -14,6 +14,8 @@ class S3ReaderWriter(S3BaseReaderWriter):
     """
     The implementation of S3 storage client used in the agent, the S3 client and resource are created using the
     default settings supported by boto3 library, which means env vars need to be set with the credentials to use.
+    That includes boto3's checksums (a CRC32 with every upload, validated downloads): S3 requires a checksum
+    or a Content-MD5 to upload under an Object Lock retention.
     """
 
     def __init__(self, prefix: Optional[str] = None):
@@ -29,7 +31,7 @@ class S3ReaderWriter(S3BaseReaderWriter):
         """
         Creates a new S3 client with the default settings and using credentials from the environment
         """
-        return boto3.client("s3")
+        return default_aws_session().client("s3")
 
     @cached_property
     def s3_regional_client(self):
@@ -39,7 +41,7 @@ class S3ReaderWriter(S3BaseReaderWriter):
         see: https://github.com/boto/boto3/issues/3015
         """
         config = Config(signature_version="s3v4")
-        return boto3.client(
+        return default_aws_session().client(
             "s3",
             endpoint_url=self.s3_client.meta.endpoint_url,
             config=config,
@@ -51,7 +53,7 @@ class S3ReaderWriter(S3BaseReaderWriter):
         Creates a new S3 resource with the default settings and using credentials
         from the environment.
         """
-        return boto3.resource("s3")
+        return default_aws_session().resource("s3")
 
     def _get_s3_client_with_config(self, config: Config):
-        return boto3.client("s3", config=config)
+        return default_aws_session().client("s3", config=config)

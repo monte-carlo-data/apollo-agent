@@ -1,6 +1,6 @@
 # tests/ctp/test_redshift_ctp.py
 from unittest import TestCase
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import botocore.exceptions
 
@@ -155,7 +155,9 @@ class TestRedshiftCtpIam(TestCase):
         self.redshift.get_cluster_credentials.assert_called_once_with(
             DbUser="fake_db_user", DbName="fakedb", ClusterIdentifier="fake-cluster"
         )
-        self.mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
+        self.mock_boto3.Session.assert_called_once_with(
+            botocore_session=ANY, region_name="us-east-1"
+        )
         self.mock_assume.assert_not_called()
         self.assertEqual("IAM:fake_db_user", result["user"])
         self.assertEqual("fake-temp-password", result["password"])

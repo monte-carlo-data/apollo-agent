@@ -52,11 +52,11 @@ bitarray==3.10.1
     #   impyla
 blinker==1.9.0
     # via flask
-boto3==1.35.87
+boto3==1.45.8
     # via
     #   agent-base
     #   snowflake-connector-python
-botocore==1.35.99
+botocore==1.45.8
     # via
     #   boto3
     #   s3transfer
@@ -450,7 +450,7 @@ rpds-py==2026.9.1
     #   referencing
 rsa==4.9
     # via google-auth
-s3transfer==0.10.4
+s3transfer==0.19.5
     # via boto3
 salesforce-cdp-connector==1.0.19
     # via -r requirements/salesforce-data-cloud.in

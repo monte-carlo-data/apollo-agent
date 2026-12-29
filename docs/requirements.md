@@ -45,10 +45,15 @@ Rules, checked by `tests/test_requirements.py`:
 To change a version, edit the file that lists the package and recompile `requirements.txt` as
 the [README](../README.md#1-updating-vulnerable-dependencies) describes.
 
-boto3 comes from agent-base, which since v0.0.8 asks only for `boto3>=1.35.87`. Only the lock
-pins boto3, botocore and s3transfer, and an install without the lock gets the newest boto3.
-`tests/test_requirements.py` fails if the lock moves boto3 or botocore past 1.35, until that
-upgrade is made on purpose (YET-4263).
+boto3 comes from agent-base, which asks only for `boto3>=1.35.87`. Only the lock pins boto3,
+botocore and s3transfer, and an install without the lock gets the newest boto3.
+`tests/test_requirements.py` fails if the lock moves botocore below 1.43.117, the first version
+without a distrusted root in its vendored CA bundle. The three move together: pass
+`--upgrade-package` for each of boto3, botocore and s3transfer. The agent sets two boto3 defaults
+itself, so check them when boto3 moves: the S3 checksums of S3-compatible storage
+([README](../README.md#s3-compatible-storage-and-checksums)) and the
+[STS endpoint](../README.md#sts-endpoint). Both go through `create_botocore_session` in
+`apollo/integrations/aws/aws_utils.py`.
 
 ## Package extras
 

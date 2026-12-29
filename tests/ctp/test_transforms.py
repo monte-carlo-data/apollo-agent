@@ -191,7 +191,7 @@ class TestLoadPrivateKeyTransform(TestCase):
 
 
 import base64
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from apollo.integrations.ctp.transforms.oauth import OAuthTransform
 
@@ -816,7 +816,9 @@ class TestResolveRedshiftCredentialsTransform(TestCase):
     def test_ambient_session_uses_region_and_no_sts(self, mock_boto3, mock_assume):
         self._mock_clients(mock_boto3)
         self._execute(_REDSHIFT_RAW)
-        mock_boto3.Session.assert_called_once_with(region_name="us-east-1")
+        mock_boto3.Session.assert_called_once_with(
+            botocore_session=ANY, region_name="us-east-1"
+        )
         mock_assume.assert_not_called()
 
     def test_client_has_a_connect_timeout(self, mock_boto3, mock_assume):
@@ -1255,6 +1257,7 @@ class TestResolveRedshiftCredentialsStubbed(TestCase):
         stubber = Stubber(client)
         stubber.add_response(operation, response, expected_params)
         with stubber, patch(f"{_MODULE}.boto3") as mock_boto3:
+            self.mock_session = mock_boto3.Session
             mock_boto3.Session.return_value.client.return_value = client
             state = PipelineState(raw=raw)
             step = TransformStep(
@@ -1325,9 +1328,11 @@ class TestResolveRedshiftCredentialsStubbed(TestCase):
         )
         self.assertEqual("fake-serverless-password", state.derived["p"])
 
-    def test_assume_role_with_all_digit_external_id(self):
-        # STS through the real aws_utils.assume_role; the external ID is often an
-        # AWS account ID, i.e. all digits.
+    def _run_with_assumed_role(
+        self, target, service, operation, response, expected_params
+    ):
+        """STS through the real aws_utils.assume_role, then `operation` with the assumed
+        role's temporary credentials."""
         sts = _real_client("sts")
         sts_stubber = Stubber(sts)
         sts_stubber.add_response(
@@ -1346,9 +1351,33 @@ class TestResolveRedshiftCredentialsStubbed(TestCase):
                 "ExternalId": "5678901234",
             },
         )
-        redshift = _real_client("redshift")
-        rs_stubber = Stubber(redshift)
-        rs_stubber.add_response(
+        raw = {
+            "auth_type": "iam_assume_role",
+            "aws_region": "us-east-1",
+            "assumable_role": _FAKE_ROLE,
+            "external_id": _ALL_DIGITS["external_id"],
+            "db_name": _ALL_DIGITS["db_name"],
+            **target,
+        }
+        with sts_stubber, patch.object(aws_utils, "get_sts_client", return_value=sts):
+            state = self._run(raw, service, operation, response, expected_params)
+            sts_stubber.assert_no_pending_responses()
+        self.mock_session.assert_called_once_with(
+            aws_access_key_id="fake-access-key-id",
+            aws_secret_access_key="fake-secret-key",
+            aws_session_token="fake-session-token",
+            region_name="us-east-1",
+        )
+        return state
+
+    def test_assume_role_with_all_digit_external_id(self):
+        # The external ID is often an AWS account ID, i.e. all digits.
+        state = self._run_with_assumed_role(
+            {
+                "cluster_identifier": _ALL_DIGITS["cluster_identifier"],
+                "db_user": _ALL_DIGITS["db_user"],
+            },
+            "redshift",
             "get_cluster_credentials",
             {"DbUser": "IAM:3456789012", "DbPassword": "fake-temp-password"},
             {
@@ -1357,24 +1386,15 @@ class TestResolveRedshiftCredentialsStubbed(TestCase):
                 "ClusterIdentifier": "1234567890",
             },
         )
-        raw = {
-            "auth_type": "iam_assume_role",
-            "aws_region": "us-east-1",
-            "assumable_role": _FAKE_ROLE,
-            "external_id": _ALL_DIGITS["external_id"],
-            "cluster_identifier": _ALL_DIGITS["cluster_identifier"],
-            "db_user": _ALL_DIGITS["db_user"],
-            "db_name": _ALL_DIGITS["db_name"],
-        }
-        with sts_stubber, rs_stubber, patch.object(
-            aws_utils, "get_sts_client", return_value=sts
-        ), patch(f"{_MODULE}.boto3") as mock_boto3:
-            mock_boto3.Session.return_value.client.return_value = redshift
-            step = TransformStep(
-                type="resolve_redshift_credentials",
-                input={k: "{{ raw." + k + " }}" for k in raw},
-                output={"user": "u", "password": "p"},
-            )
-            ResolveRedshiftCredentialsTransform().execute(step, PipelineState(raw=raw))
-            sts_stubber.assert_no_pending_responses()
-            rs_stubber.assert_no_pending_responses()
+        self.assertEqual("fake-temp-password", state.derived["p"])
+
+    def test_assume_role_serverless(self):
+        state = self._run_with_assumed_role(
+            {"workgroup_name": _ALL_DIGITS["workgroup_name"]},
+            "redshift-serverless",
+            "get_credentials",
+            {"dbUser": "IAMR:fake-role", "dbPassword": "fake-serverless-password"},
+            {"workgroupName": "2345678901", "dbName": "4567890123"},
+        )
+        self.assertEqual("IAMR:fake-role", state.derived["u"])
+        self.assertEqual("fake-serverless-password", state.derived["p"])
