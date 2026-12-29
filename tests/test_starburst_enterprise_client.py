@@ -49,6 +49,7 @@ class StarburstEnterpriseHttpTests(TestCase):
 
         mock_response = MagicMock()
         mock_response.status_code = 200
+        mock_response.content = b'{"result": "success"}'
         mock_response.text = '{"result": "success"}'
         mock_response.json.return_value = {"result": "success"}
         mock_request.return_value = mock_response
@@ -141,6 +142,7 @@ class StarburstEnterpriseHttpTests(TestCase):
 
         mock_response = MagicMock()
         mock_response.status_code = 201
+        mock_response.content = b'{"id": "new-123"}'
         mock_response.text = '{"id": "new-123"}'
         mock_response.json.return_value = {"id": "new-123"}
         mock_request.return_value = mock_response

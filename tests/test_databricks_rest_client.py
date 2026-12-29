@@ -60,7 +60,10 @@ class TestDatabricksRestProxyClientRequests(TestCase):
 
     def _mock_http_success(self, mock_request, result: dict):
         mock_response = create_autospec(Response)
+        mock_response.status_code = 200
         mock_response.json.return_value = result
+        # Real bytes: do_request's empty-body check reads response.content.
+        mock_response.content = b"{}"
         mock_request.return_value = mock_response
         return mock_response
 
