@@ -542,7 +542,7 @@ werkzeug==3.1.9
     # via
     #   -r requirements/core.in
     #   flask
-zeep==5.0.0
+zeep==5.0.1
     # via
     #   -r requirements/salesforce-crm.in
     #   simple-salesforce
